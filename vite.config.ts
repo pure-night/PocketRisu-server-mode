@@ -4,6 +4,7 @@ import wasm from "vite-plugin-wasm";
 import strip from '@rollup/plugin-strip';
 import tailwindcss from '@tailwindcss/vite'
 import { readFileSync } from 'fs';
+import { fileURLToPath } from 'url';
 
 const pkg = JSON.parse(readFileSync('./package.json', 'utf-8'));
 
@@ -12,6 +13,7 @@ export default defineConfig(({command, mode}) => {
   return {
     define: {
       '__APP_VERSION__': JSON.stringify(pkg.version),
+      '__SERVER_MODE_BUILD__': JSON.stringify(pkg.serverMode?.build ?? 0),
     },
     plugins: [
       svelte({
@@ -50,6 +52,12 @@ export default defineConfig(({command, mode}) => {
       // produce sourcemaps for debug builds
       sourcemap: process.env.TAURI_ENV_DEBUG === 'true',
       chunkSizeWarningLimit: 2000,
+      rollupOptions: {
+        input: {
+          main: fileURLToPath(new URL('./index.html', import.meta.url)),
+          core: fileURLToPath(new URL('./core.html', import.meta.url)),
+        },
+      },
     },
     
     optimizeDeps:{

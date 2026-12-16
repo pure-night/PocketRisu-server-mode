@@ -447,7 +447,7 @@ function deduplicateModuleById(modules:RisuModule[]){
 
 let lastModules = ''
 let lastModuleData:RisuModule[] = []
-export function getModules(){
+export function getModules(refresh = false){
     const currentChat = getCurrentChat()
     const character = getCurrentCharacter()
     const persona = checkPersonaBinded()
@@ -470,7 +470,7 @@ export function getModules(){
     // persona itself has to be part of the cache key or switching personas
     // would keep serving the previous one's module.
     const idsJoined = ids.join('-') + (persona?.embeddedModule ? `|persona:${persona.id ?? persona.name}` : '')
-    if(lastModules === idsJoined){
+    if(!refresh && lastModules === idsJoined){
         return lastModuleData
     }
 

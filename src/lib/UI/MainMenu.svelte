@@ -3,7 +3,8 @@
     import Hub from "./Realm/RealmMain.svelte";
     import { OpenRealmStore, RealmInitialOpenChar, openCharacterManager } from "src/ts/stores.svelte";
     import { dbTransferSizeStore, transferSizeWarningDismissed } from "src/ts/transferSize";
-    import { ArrowLeft, ChevronDown, MailIcon, SendIcon, TriangleAlertIcon, UsersIcon, XIcon } from "@lucide/svelte";
+    import { ArrowLeft, ChevronDown, MailIcon, RefreshCwIcon, SendIcon, TriangleAlertIcon, UsersIcon, XIcon } from "@lucide/svelte";
+    import { reloadAppAndCore } from "src/ts/core/coreClient";
     import GithubIcon from "./GithubIcon.svelte";
     import { getVersionString, openURL } from "src/ts/globalApi.svelte";
     import { language } from "src/lang";
@@ -14,8 +15,8 @@
     import RealmTosGate from "./Realm/RealmTosGate.svelte";
     import { risuTosAccepted } from "src/ts/alert";
     import Title from "./Title.svelte";
-    import { updateInfoStore, updatePopupStore } from "src/ts/update";
-    import { publicStatsStore } from "src/ts/publicStats";
+    import { serverModeVersionStore } from "src/ts/update";
+    import { serverModeVer } from "src/ts/storage/database.svelte";
     import { isSecureContext } from "src/ts/secureContext";
     import { openSettings, SettingsRoute } from "src/ts/routing";
     import ShButton from "./GUI/ShButton.svelte";
@@ -73,36 +74,33 @@
 </script>
 <div class="h-full w-full flex flex-col overflow-y-auto items-center">
     {#if !$OpenRealmStore}
-      <Title />
-      <h3 class="text-textcolor2 mt-1">v{getVersionString()}</h3>
-      {#if $updateInfoStore?.hasUpdate}
+      <!-- Temporary: refresh this page and the server core (plugins may ask for a refresh). -->
+      <div class="relative flex flex-col items-center">
+        <Title />
         <button
-          class="mt-1.5 px-3 py-1 rounded-full text-sm font-medium transition-colors
-            {$updateInfoStore.severity === 'optional'
-              ? 'bg-green-900/30 text-green-400 border border-green-800/50 hover:bg-green-900/50'
-              : 'bg-red-900/30 text-red-400 border border-red-800/50 hover:bg-red-900/50'}"
-          onclick={() => updatePopupStore.set($updateInfoStore)}
+          class="absolute left-full top-[2.75rem] -translate-y-1/2 ml-2 p-2 rounded-full text-textcolor2 hover:text-textcolor hover:bg-darkbutton transition-colors"
+          title="새로고침"
+          aria-label="새로고침"
+          onclick={() => void reloadAppAndCore()}
         >
-          {#if $updateInfoStore.severity === 'outdated'}
-            ⚠ {language.updateOutdated.replace('{{version}}', $updateInfoStore.latestVersion)}
-          {:else if $updateInfoStore.severity === 'required'}
-            ⚠ {language.updateRequired.replace('{{version}}', $updateInfoStore.latestVersion)}
-          {:else}
-            {language.updateAvailable.replace('{{version}}', $updateInfoStore.latestVersion)}
-          {/if}
+          <RefreshCwIcon size={20} />
         </button>
-      {/if}
-      {#if $publicStatsStore}
-      <div class="mt-3 flex gap-2 flex-wrap justify-center">
-        <span class="px-3 py-1 rounded-full text-xs bg-darkbg border border-selected text-textcolor2">
-          👥 {language.statsUsersToday.replace('{{count}}', $publicStatsStore.dau.toLocaleString())}
-          <span class="text-textcolor2/60">({language.statsYesterday.replace('{{count}}', $publicStatsStore.yesterdayDau.toLocaleString())})</span>
-        </span>
-        <span class="px-3 py-1 rounded-full text-xs bg-darkbg border border-selected text-textcolor2">
-          📊 {language.statsVisitsToday.replace('{{count}}', $publicStatsStore.visits.toLocaleString())}
-        </span>
       </div>
-      {/if}
+      <!-- Left: PocketRisu base version only. Right: server mode build and its update. -->
+      <div class="mt-1 flex items-start justify-center gap-6 text-sm text-textcolor2">
+        <span>PocketRisu v{getVersionString()}</span>
+        <div class="flex flex-col items-end">
+          <span>{language.serverModeLabel} v{$serverModeVersionStore?.version ?? serverModeVer}</span>
+          {#if $serverModeVersionStore?.hasUpdate && $serverModeVersionStore.latestVersion}
+            <button
+              class="mt-1 px-3 py-0.5 rounded-full text-xs font-medium bg-green-900/30 text-green-400 border border-green-800/50 hover:bg-green-900/50 transition-colors"
+              onclick={() => { if ($serverModeVersionStore?.url) openURL($serverModeVersionStore.url) }}
+            >
+              {language.serverModeNewVersion.replace('{{version}}', $serverModeVersionStore.latestVersion)}
+            </button>
+          {/if}
+        </div>
+      </div>
     {/if}
     <div class="w-full flex p-4 flex-col text-textcolor max-w-4xl">
       {#if !$OpenRealmStore}

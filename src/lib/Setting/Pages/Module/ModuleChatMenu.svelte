@@ -24,10 +24,12 @@
     function toggleChatScope(moduleId: string) {
         const chat = currentChat()
         if (!chat) return
-        chat.modules ??= []
-        if (chat.modules.includes(moduleId)) chat.modules.splice(chat.modules.indexOf(moduleId), 1)
-        else chat.modules.push(moduleId)
-        chat.modules = chat.modules
+        const modules = chat.modules ?? []
+        // Older syncs could add the same ID twice. One click disables all
+        // copies of this module without changing the order of the others.
+        chat.modules = modules.includes(moduleId)
+            ? modules.filter(id => id !== moduleId)
+            : [...modules, moduleId]
         $ReloadGUIPointer += 1
     }
 

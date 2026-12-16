@@ -86,6 +86,17 @@ describe('chat delta sync — saving', () => {
     }
     const lastSave = (server: ReturnType<typeof fakeServer>) => (server.transport.saveChatContentDelta as any).mock.calls.at(-1)
 
+    test('refuses unloaded chats but still saves a deliberate clear', async () => {
+        const { server, sync, chat } = await opened(4)
+        for (const incomplete of [{ _stub: true }, { _placeholder: true, message: [] }, { message: undefined }]) {
+            await expect(sync.saveChat('char', 0, 'chat', { ...chat, ...incomplete } as any)).rejects.toThrow('unloaded')
+        }
+        expect(server.transport.saveChatContentDelta).not.toHaveBeenCalled()
+        expect(server.stored.message).toHaveLength(4)
+        await sync.saveChat('char', 0, 'chat', { ...chat, message: [] })
+        expect(server.stored.message).toEqual([])
+    })
+
     test('appended messages go out alone and the server ends up with the whole chat', async () => {
         const { server, sync, chat } = await opened()
         chat.message.push(msg(60), msg(61))

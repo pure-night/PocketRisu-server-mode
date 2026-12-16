@@ -371,6 +371,43 @@ export class NodeStorage{
     private static sessionInitialized = false
     private static sessionPending: Promise<void> | null = null
     private refreshPending: Promise<string> | null = null
+    private static coreMode = false
+    private static coreReadOnly = false
+    private static coreBlockRootDbWrites = false
+    private static coreAllowRootDbPatch = false
+    private static coreToken: string | null = null
+    private static coreKey: string | null = null
+
+    static configureCoreMode(opts: {
+        token?: string | null
+        coreKey?: string | null
+        readOnly?: boolean
+        blockRootDbWrites?: boolean
+        allowRootDbPatch?: boolean
+    } = {}) {
+        NodeStorage.coreMode = true
+        NodeStorage.coreReadOnly = opts.readOnly ?? false
+        NodeStorage.coreBlockRootDbWrites = opts.blockRootDbWrites ?? false
+        NodeStorage.coreAllowRootDbPatch = opts.allowRootDbPatch ?? false
+        NodeStorage.coreToken = opts.token ?? null
+        NodeStorage.coreKey = opts.coreKey ?? null
+        NodeStorage.sessionInitialized = true
+    }
+
+    private assertWritable(op: string, key?: string) {
+        if (NodeStorage.coreReadOnly) {
+            throw new Error(`[core] Read-only mode blocked write operation: ${op}`)
+        }
+        if (NodeStorage.coreBlockRootDbWrites) {
+            if (op === 'patchItem') {
+                if (!NodeStorage.coreAllowRootDbPatch) {
+                    throw new Error(`[core] Core mode blocked root database write: ${op}`)
+                }
+            } else if (op === 'claimWriterLock' || key === 'database/database.bin') {
+                throw new Error(`[core] Core mode blocked root database write: ${op}`)
+            }
+        }
+    }
 
     constructor(
         private readonly fetchFn: StorageFetch = defaultStorageFetch,
@@ -393,7 +430,7 @@ export class NodeStorage{
     // Called once after JWT auth is confirmed. Issues a session cookie so that
     // <img src="/api/asset/..."> can be served without JS-injected headers.
     private async initSession() {
-        if (NodeStorage.sessionInitialized) return
+        if (NodeStorage.coreMode || NodeStorage.sessionInitialized) return
         if (NodeStorage.sessionPending) return NodeStorage.sessionPending
         NodeStorage.sessionPending = this._doInitSession()
         return NodeStorage.sessionPending
@@ -614,7 +651,11 @@ export class NodeStorage{
         await this.checkAuth()
         const headers = new Headers(init.headers)
         headers.set('risu-auth', await this.createAuth())
-        headers.set('x-session-id', NodeStorage.sessionId)
+        if (!NodeStorage.coreMode) {
+            headers.set('x-session-id', NodeStorage.sessionId)
+        } else if (NodeStorage.coreKey) {
+            headers.set('x-core-key', NodeStorage.coreKey)
+        }
         if (isUserActive()) headers.set('x-user-active', '1')
 
         const response = await this.fetchFn(input, {
@@ -622,7 +663,7 @@ export class NodeStorage{
             headers
         })
 
-        if (response.status === 423) {
+        if (response.status === 423 && !NodeStorage.coreMode) {
             // ACCOUNT_IMPORT_ACTIVE: a RisuAI account import blocks every write.
             let code: string | null = null
             try {
@@ -674,7 +715,8 @@ export class NodeStorage{
     }
 
     /** saveDeadline: an autosave write, cut off like the other save requests (SAVE_RESPONSE_BASE_MS). */
-    async setItem(key:string, value:Uint8Array, etag?:string, options?: { saveDeadline?: boolean }) {
+    async setItem(key:string, value:Uint8Array, etag?:string, options?: { saveDeadline?: boolean; keepalive?: boolean }) {
+        this.assertWritable('setItem', key)
         const headers: Record<string, string> = {
             'content-type': 'application/octet-stream',
             'file-path': Buffer.from(key, 'utf-8').toString('hex')
@@ -685,6 +727,7 @@ export class NodeStorage{
         const init: RequestInit = {
             method: "POST",
             body: value as any,
+            ...(options?.keepalive ? { keepalive: true } : {}),
             headers
         }
         const da = options?.saveDeadline
@@ -765,6 +808,7 @@ export class NodeStorage{
         return data.content
     }
     async removeItem(key:string){
+        this.assertWritable('removeItem', key)
         const da = await this.authFetch('/api/remove', {
             method: "GET",
             headers: {
@@ -801,9 +845,13 @@ export class NodeStorage{
         if(!this.authChecked){
             const data = await authRequest('/api/test_auth',{
                 headers: {
-                    'risu-auth': this.cachedJwt?.token ?? ''
+                    'risu-auth': this.cachedJwt?.token ?? NodeStorage.coreToken ?? ''
                 }
             }, (res) => res.json())
+
+            if (NodeStorage.coreMode && (data.status === 'unset' || data.status === 'incorrect')) {
+                throw new Error(`Core authentication failed: server returned '${data.status}'`)
+            }
 
             if(data.status === 'unset'){
                 const input = await digestPassword(await alertInput(language.setNodePassword, undefined, undefined, { hideText: true }))
@@ -848,6 +896,26 @@ export class NodeStorage{
         this._lastDbEtag = etag
     }
 
+    /** True when the server's database.bin is still the revision this client
+     *  holds. A HEAD read with If-None-Match: the server answers 304 when it
+     *  matches and sends no body either way. Any doubt answers false. */
+    async isDbUnchanged(): Promise<boolean> {
+        const etag = this._lastDbEtag
+        if (!etag) return false
+        try {
+            const res = await this.authFetch('/api/read', {
+                method: 'HEAD',
+                headers: {
+                    'file-path': Buffer.from('database/database.bin', 'utf-8').toString('hex'),
+                    'if-none-match': etag,
+                },
+            })
+            return res.status === 304
+        } catch {
+            return false
+        }
+    }
+
     /** Writer-lock state of THIS session (side-effect free; reload-on-return
      *  check). 'stale' = another device wrote after this page booted — our
      *  in-memory copy is outdated and must reload before writing again. */
@@ -868,6 +936,7 @@ export class NodeStorage{
      *  locked out. False when the server did not take the claim: the reload
      *  then takes the lock with its first action as before. */
     async claimWriterLock(): Promise<boolean> {
+        this.assertWritable('claimWriterLock')
         const nextId = mintWriterSessionId()
         let claimed = false
         try {
@@ -893,6 +962,7 @@ export class NodeStorage{
     }
 
     async patchItem(key: string, patchData: { patch: any[], expectedHash: string }): Promise<PatchItemResult> {
+        this.assertWritable('patchItem', key)
         const body = JSON.stringify(patchData)
         const da = await this.authFetchForSave('/api/patch', {
             method: "POST",
@@ -986,6 +1056,10 @@ export class NodeStorage{
     }
 
     async setItems(entries: {key: string, value: Uint8Array}[]) {
+        this.assertWritable('setItems')
+        for (const entry of entries) {
+            this.assertWritable('setItems', entry.key)
+        }
         for (let i = 0; i < entries.length; i += NodeStorage.BULK_WRITE_CLIENT_BATCH) {
             const batch = entries.slice(i, i + NodeStorage.BULK_WRITE_CLIENT_BATCH)
             const body = batch.map(e => ({
@@ -1096,6 +1170,7 @@ export class NodeStorage{
         expectedManifestId: string,
         operations: AssetManifestOperation[],
     ): Promise<AssetManifestDescriptor> {
+        this.assertWritable('editAssetManifest')
         const da = await this.authFetch(
             `/api/asset-manifests/owner/${encodeURIComponent(ownerKind)}/${encodeURIComponent(ownerId)}`,
             {
@@ -1113,6 +1188,11 @@ export class NodeStorage{
             throw error
         }
         if (!da.ok) throw new Error(`asset manifest edit error: ${da.status}`)
+        const etagBefore = da.headers.get('x-db-etag-before')
+        const etag = da.headers.get('x-db-etag')
+        if (etag && etagBefore && this._lastDbEtag === etagBefore) {
+            this._lastDbEtag = etag
+        }
         return await da.json()
     }
 
@@ -1498,6 +1578,7 @@ export class NodeStorage{
      * the server could not verify the prefix (the caller then saves in full).
      */
     async saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: { count: number, fp: string } | null): Promise<'ok' | 'base-mismatch'> {
+        this.assertWritable('saveChatContentDelta')
         const encoded = encodeRisuSaveLegacy(chat)
         const headers: Record<string, string> = {
             'content-type': 'application/octet-stream',
@@ -1527,6 +1608,7 @@ export class NodeStorage{
     }
 
     async saveChatContent(chaId: string, chatIndex: number, chatId: string, chat: any): Promise<void> {
+        this.assertWritable('saveChatContent')
         const encoded = encodeRisuSaveLegacy(chat)
         const da = await this.authFetch(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, {
             method: 'POST',

@@ -26,6 +26,14 @@ export function createNewCharacter() {
     return db.characters.length - 1
 }
 
+// Icon-size image (sidebar avatars). On the node server it asks for a small
+// copy; elsewhere it is the plain image.
+export async function getCharThumb(loc:string) {
+    const src = await getCharImage(loc, 'plain')
+    if (!(globalThis as any).__NODE__ || typeof src !== 'string' || !src.startsWith('/api/asset/')) return src
+    return `${src}?thumb=1`
+}
+
 export async function getCharImage(loc:string, type:'plain'|'css'|'contain'|'lgcss') {
     const db = getDatabase()
     

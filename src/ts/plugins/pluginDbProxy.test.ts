@@ -200,4 +200,19 @@ describe('installApprovedPlugins', () => {
             expect(state.plugins.map((plugin) => plugin.name)).toEqual(['base', 'B', 'C'])
         }
     })
+
+    test('updates retain undeclared saves without resurrecting removed settings or clobbering new values', async () => {
+        const { installApprovedPlugins } = await import('./pluginDbProxy')
+        const old = {
+            ...p('demo'), arguments: { removed: 'string' as const },
+            realArg: { removed: 'old', 'custom::save': 'progress', score: 0, mode: 'custom', updated: 'old' },
+        }
+        const update = {
+            ...p('demo', 'updated'), arguments: { mode: 'int' as const }, realArg: { mode: 2, updated: 'new' },
+        }
+        const { state, list } = holder<typeof old | typeof update>([old])
+        await installApprovedPlugins<typeof old | typeof update>([update], approveAll, list)
+        expect(state.plugins[0].realArg).toEqual({ 'custom::save': 'progress', score: 0, mode: 2, updated: 'new' })
+        expect(update.realArg).toEqual({ mode: 2, updated: 'new' })
+    })
 })

@@ -108,7 +108,11 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
 
     async function saveChatNow(chaId: string, chatIndex: number, chatId: string, chat: Chat): Promise<void> {
         const key = chatCopyKey(chaId, chatId)
-        const messages = chat.message ?? []
+        // A stub has no body. An explicit [] on a loaded chat is a valid clear.
+        if (chat._placeholder || ('_stub' in chat && chat._stub === true) || !Array.isArray(chat.message)) {
+            throw new Error('Cannot save an unloaded chat')
+        }
+        const messages = chat.message
         // Fingerprints, delta body and encoding are all taken synchronously
         // below, so they describe the same chat content even if it keeps
         // changing (streaming) while the request is in flight.

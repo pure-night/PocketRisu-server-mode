@@ -2,6 +2,11 @@
   "name": "pocketrisu",
   "private": true,
   "version": "1.19.0",
+  "serverMode": {
+    "build": 1,
+    "repo": "pure-night/PocketRisu-server-mode",
+    "branch": "server-mode"
+  },
   "packageManager": "pnpm@10.34.1",
   "engines": {
     "node": ">=22.12.0"

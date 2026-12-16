@@ -16,6 +16,8 @@ let tick: () => Promise<void>
 vi.doMock('./stores.svelte', async () => ({
     DBState: { get db() { return state.db }, set db(value: Db) { state.db = value } },
     selectedCharID: (await import('svelte/store')).writable(-1),
+    chatDeselected: (await import('svelte/store')).writable(false),
+    selIdState: { selId: -1 },
 }))
 vi.doMock('./storage/database.svelte', () => ({
     getDatabase: () => state.db,
@@ -29,7 +31,7 @@ for (const id of [
     './observer.svelte', './characters', './hotkey', './process/modules', './log', './requestLog',
 ]) vi.doMock(id, () => ({}))
 vi.doMock('./util', () => ({ sleep: (ms: number) => new Promise(r => setTimeout(r, ms)) }))
-vi.doMock('./platform', () => ({ supportsPatchSync: true }))
+vi.doMock('./platform', () => ({ supportsPatchSync: true, isNodeServer: true }))
 
 type Route = 'patch' | 'write' | 'read'
 /**

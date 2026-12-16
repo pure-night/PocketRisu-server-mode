@@ -135,3 +135,24 @@ async function waitForServerRestart(expectedVersion: string, timeoutMs = 60000):
     }
     throw new Error('Server did not restart within timeout')
 }
+
+export interface ServerModeVersionInfo {
+    base: string
+    version: string
+    hasUpdate: boolean
+    latestVersion?: string
+    url?: string
+}
+
+/** Server mode version and whether the fork has a newer one — home screen only. */
+export const serverModeVersionStore = writable<ServerModeVersionInfo | null>(null)
+
+export async function checkServerModeUpdate(): Promise<void> {
+    try {
+        const res = await fetch('/api/server-mode/version')
+        if (!res.ok) return
+        serverModeVersionStore.set(await res.json())
+    } catch {
+        // The home screen falls back to the build's own version.
+    }
+}

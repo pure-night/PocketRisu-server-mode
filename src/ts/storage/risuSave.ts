@@ -4,6 +4,7 @@ import * as fflate from "fflate";
 import { createBotPresetTemplate, getDatabase, type Database } from "./database.svelte";
 import { forageStorage } from "../globalApi.svelte";
 import { chatToStub } from "./chatStorage";
+import { isCoreRuntime } from "../core/coreFlag";
 
 const packr = new Packr({
     useRecords:false
@@ -1248,6 +1249,172 @@ export class RisuSavePatcher {
         return true
     }
 
+    /**
+     * Advance the baseline by applying a server-accepted JSON Patch received
+     * from another writer. Updates only the affected top-level entries and
+     * caches when the patch does not change array structure; falls back to
+     * init() for structural/root ops.
+     */
+    async applyRemotePatch(patch: any[]): Promise<boolean> {
+        if (!this.lastSyncedDb) return false
+        if (!Array.isArray(patch) || patch.length === 0) return true
+        const { applyPatch } = await import('fast-json-patch')
+        const decodeToken = (token: string) => token.replace(/~1/g, '/').replace(/~0/g, '~')
+
+        let fullReinit = false
+        const touchedRootKeys = new Set<string>()
+        const touchedCharIndices = new Set<number>()
+        const touchedModuleIndices = new Set<number>()
+        let touchedBotPresets = false
+
+        for (const op of patch) {
+            if (!op || typeof op !== 'object' || typeof op.path !== 'string') {
+                throw new Error('Invalid remote patch operation')
+            }
+            if (op.path === '' || op.op === 'move' || op.op === 'copy' || !op.path.startsWith('/')) {
+                fullReinit = true
+                break
+            }
+            const parts = op.path.slice(1).split('/').map(decodeToken)
+            const topKey = parts[0]
+            if (topKey === 'pluginCustomStorage') {
+                fullReinit = true
+                break
+            }
+            if (topKey === 'characters') {
+                if (parts.length === 1 || (parts.length === 2 && op.op !== 'replace')) {
+                    fullReinit = true
+                    break
+                }
+                const idx = Number(parts[1])
+                if (!Number.isInteger(idx) || idx < 0 || idx >= (this.lastSyncedDb.characters?.length ?? 0)) {
+                    fullReinit = true
+                    break
+                }
+                touchedCharIndices.add(idx)
+            } else if (topKey === 'modules') {
+                if (parts.length === 1 || (parts.length === 2 && op.op !== 'replace')) {
+                    fullReinit = true
+                    break
+                }
+                const idx = Number(parts[1])
+                if (!Number.isInteger(idx) || idx < 0 || idx >= (this.lastSyncedDb.modules?.length ?? 0)) {
+                    fullReinit = true
+                    break
+                }
+                touchedModuleIndices.add(idx)
+            } else if (topKey === 'botPresets') {
+                touchedBotPresets = true
+            } else {
+                touchedRootKeys.add(topKey)
+            }
+        }
+
+        if (fullReinit) {
+            const clone = structuredClone(this.lastSyncedDb)
+            const result = applyPatch(clone, structuredClone(patch), true, true)
+            const next = result.newDocument
+            if (!next || typeof next !== 'object' || Array.isArray(next)) {
+                throw new Error('Remote patch produced invalid root document')
+            }
+            await this.init(next)
+            return true
+        }
+
+        const next: any = { ...this.lastSyncedDb }
+        if (touchedCharIndices.size > 0) {
+            next.characters = this.lastSyncedDb.characters.slice()
+            for (const idx of touchedCharIndices) {
+                next.characters[idx] = structuredClone(next.characters[idx])
+            }
+        }
+        if (touchedModuleIndices.size > 0) {
+            next.modules = this.lastSyncedDb.modules.slice()
+            for (const idx of touchedModuleIndices) {
+                next.modules[idx] = structuredClone(next.modules[idx])
+            }
+        }
+        if (touchedBotPresets) {
+            next.botPresets = structuredClone(this.lastSyncedDb.botPresets)
+        }
+        for (const key of touchedRootKeys) {
+            if (Object.hasOwn(this.lastSyncedDb, key)) {
+                next[key] = structuredClone(this.lastSyncedDb[key])
+            }
+        }
+
+        const result = applyPatch(next, structuredClone(patch), true, true)
+        const updated = result.newDocument
+        if (!updated || typeof updated !== 'object' || Array.isArray(updated)) {
+            throw new Error('Remote patch produced invalid root document')
+        }
+
+        for (const idx of touchedCharIndices) {
+            const prevId = this.lastSyncedDb.characters[idx]?.chaId
+            const nextChar = updated.characters?.[idx]
+            if (!nextChar || typeof nextChar.chaId !== 'string' || !nextChar.chaId || nextChar.chaId !== prevId) {
+                await this.init(updated)
+                return true
+            }
+        }
+        for (const idx of touchedModuleIndices) {
+            const prevId = this.lastSyncedDb.modules[idx]?.id
+            const nextMod = updated.modules?.[idx]
+            if (!nextMod || typeof nextMod.id !== 'string' || !nextMod.id || nextMod.id !== prevId) {
+                await this.init(updated)
+                return true
+            }
+        }
+
+        for (const key of touchedRootKeys) {
+            if (!Object.hasOwn(updated, key)) {
+                delete this.hashBlocks[key]
+                this.lastRootKeyJsons.delete(key)
+                continue
+            }
+            const normVal = normalizeJSON(updated[key])
+            if (normVal === undefined) {
+                delete updated[key]
+                delete this.hashBlocks[key]
+                this.lastRootKeyJsons.delete(key)
+                continue
+            }
+            updated[key] = normVal
+            this.hashBlocks[key] = calculateHash(normVal)
+            this.lastRootKeyJsons.set(key, JSON.stringify(normVal))
+        }
+        for (const idx of touchedCharIndices) {
+            const rawChar = updated.characters[idx]
+            const normChar = normalizeJSON({ ...rawChar, chats: (rawChar.chats || []).map((c: any) => chatToStub(c)) })
+            updated.characters[idx] = normChar
+            this.hashBlocks[normChar.chaId] = calculateHash(normChar)
+            this.lastCharJsons.set(normChar.chaId, JSON.stringify(normChar))
+        }
+        if (touchedModuleIndices.size > 0) {
+            for (const idx of touchedModuleIndices) {
+                const normMod = normalizeJSON(updated.modules[idx])
+                updated.modules[idx] = normMod
+                this.lastModuleJsons.set(normMod.id, JSON.stringify(normMod))
+                this.moduleItemHashes.set(normMod.id, calculateHash(normMod))
+            }
+            let modulesHash = SEED_ARRAY
+            for (const m of (Array.isArray(updated.modules) ? updated.modules : [])) {
+                const cached = (typeof m?.id === 'string') ? this.moduleItemHashes.get(m.id) : undefined
+                modulesHash = (Math.imul(modulesHash, PRIME_MULTIPLIER) + (cached ?? calculateHash(m))) >>> 0
+            }
+            this.hashBlocks['modules'] = modulesHash
+        }
+        if (touchedBotPresets) {
+            const normPresets = normalizeJSON(updated.botPresets) ?? []
+            updated.botPresets = normPresets
+            this.hashBlocks['botPresets'] = calculateHash(normPresets)
+            this.presetBytes = utf8ByteLength(JSON.stringify(normPresets))
+        }
+
+        this.lastSyncedDb = updated
+        return true
+    }
+
     async set(data: any, toSave: toSaveType): Promise<{ patch: any[]; expectedHash: string }> {
         const { compare } = await import('fast-json-patch')
         const expectedHash: string = this.hash();
@@ -1341,7 +1508,11 @@ export class RisuSavePatcher {
 
         if (toSave.botPreset) {
             const normBotPresets = normalizeJSON(curBotPresets) ?? []
-            const ops = diffArrayWithIdGuard(compare, '/botPresets', lastBotPresets, normBotPresets, 'id')
+            // A legacy database may not have this key yet. A strict JSON
+            // Patch receiver rejects "replace" on an absent property.
+            const ops = Array.isArray(lastBotPresets)
+                ? diffArrayWithIdGuard(compare, '/botPresets', lastBotPresets, normBotPresets, 'id')
+                : [{ op: 'add', path: '/botPresets', value: normBotPresets }]
             for (const op of ops) patch.push(op)
             this.hashBlocks['botPresets'] = calculateHash(normBotPresets);
             this.lastSyncedDb.botPresets = normBotPresets;
@@ -1355,7 +1526,7 @@ export class RisuSavePatcher {
             // module should pay normalize + protocol hash + diff.
             const lastModulesArr: any[] = Array.isArray(lastModules) ? lastModules : []
             const curModulesArr: any[] = Array.isArray(curModules) ? curModules : []
-            let structural = lastModulesArr.length !== curModulesArr.length
+            let structural = !Array.isArray(lastModules) || lastModulesArr.length !== curModulesArr.length
             if (!structural) {
                 const lastModIds = lastModulesArr.map((m: any) => m?.id)
                 const curModIds = curModulesArr.map((m: any) => m?.id)
@@ -1368,10 +1539,9 @@ export class RisuSavePatcher {
             }
 
             if (structural) {
-                // Structural change → single whole-array replace, exactly like
-                // diffArrayWithIdGuard, and rebuild the per-module baselines.
+                // Initialize missing arrays before subsequent indexed edits.
                 const normModules = normalizeJSON(curModulesArr) ?? []
-                patch.push({ op: 'replace', path: '/modules', value: normModules })
+                patch.push({ op: lastModules === undefined ? 'add' : 'replace', path: '/modules', value: normModules })
                 this.hashBlocks['modules'] = calculateHash(normModules);
                 this.lastSyncedDb.modules = normModules;
                 this.lastModuleJsons = new JsonSizeMap();
@@ -1419,15 +1589,34 @@ export class RisuSavePatcher {
         const structuralChange = lastIds.length !== curIds.length ||
             lastIds.some((id: string, i: number) => id !== curIds[i])
 
-        // Replace chats with stubs for patch diff — full chat data lives server-side
-        function withStubs(char: any) {
+        const ignoreChatPage = isCoreRuntime()
+        // Replace chats with stubs for patch diff — full chat data lives server-side.
+        // Pin each existing character's reloadKeys (device-local UI counter) — and,
+        // in core mode, chatPage — to the baseline so they never emit patch ops.
+        function withStubs(char: any, baselineChar?: any) {
             if (!char) return char
-            return { ...char, chats: (char.chats || []).map((c: any) => chatToStub(c)) }
+            const stubbed: any = { ...char, chats: (char.chats || []).map((c: any) => chatToStub(c)) }
+            if (baselineChar) {
+                if (Object.hasOwn(baselineChar, 'reloadKeys')) {
+                    stubbed.reloadKeys = baselineChar.reloadKeys
+                } else {
+                    delete stubbed.reloadKeys
+                }
+                if (ignoreChatPage) {
+                    if (Object.hasOwn(baselineChar, 'chatPage')) {
+                        stubbed.chatPage = baselineChar.chatPage
+                    } else {
+                        delete stubbed.chatPage
+                    }
+                }
+            }
+            return stubbed
         }
 
         if (structuralChange) {
             // Structural change → replace entire characters array (safe for deletions/additions)
-            const normChars = normalizeJSON(curCharacters.map(withStubs))
+            const lastCharById = new Map(lastCharacters.filter((c: any) => c?.chaId).map((c: any) => [c.chaId, c]))
+            const normChars = normalizeJSON(curCharacters.map((c: any) => withStubs(c, lastCharById.get(c?.chaId))))
             patch.push({ op: 'replace', path: '/characters', value: normChars })
             // Update all character hashes
             const previousCharHashes = new Map<string, number>()
@@ -1462,13 +1651,14 @@ export class RisuSavePatcher {
                 // Cheap pre-check: identical JSON ⇒ identical data ⇒ stored
                 // hash, baseline and (empty) diff are all still valid — skip
                 // the normalize + protocol hash + compare entirely.
+                const stubbedChar = withStubs(curChar, lastChar)
                 let curJson: string | null = null
-                try { curJson = JSON.stringify(withStubs(curChar)) } catch { curJson = null }
+                try { curJson = JSON.stringify(stubbedChar) } catch { curJson = null }
                 if (!trackedBySave && curCharId && curJson !== null && curJson === this.lastCharJsons.get(curCharId)) {
                     continue
                 }
 
-                const normChar = normalizeJSON(withStubs(curChar))
+                const normChar = normalizeJSON(stubbedChar)
                 const curCharHash = curCharId ? calculateHash(normChar) : undefined
                 const changedByHash = !!(curCharId && curCharHash !== this.hashBlocks[curCharId])
 

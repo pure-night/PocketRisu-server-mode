@@ -3,17 +3,24 @@ import { get } from 'svelte/store'
 import {
     addBadge,
     appendText,
+    applyRemoteRequestStatus,
+    clearRemoteRequestStatuses,
+    clearRemoteRequestStatusesForChat,
     clearStatus,
     computeTokPerSec,
     endStatus,
     isTerminalPhase,
     markPhase,
+    prepareRetryStatus,
     recomputeEntry,
+    reconcileRemoteRequestStatuses,
     requestStatuses,
+    sanitizeRequestStatusSnapshot,
     setStatusTokenCounter,
     startStatus,
     startStatusTimer,
     stopStatusTimer,
+    toRequestStatusSnapshot,
     trimSamples,
     type RequestStatusEntry,
     STALL_THRESHOLD_MS,
@@ -341,5 +348,126 @@ describe('render timer', () => {
         vi.advanceTimersByTime(STATUS_ABANDON_MS + 60_000)
         // Still there — the reattached job's own poll deadline is its GC.
         expect(get(requestStatuses).get('g1')?.phase).toBe('background')
+    })
+})
+
+describe('remote status snapshot & reconciliation (server mode)', () => {
+    it('strips raw text buffers and arbitrary secret/request fields from snapshots', () => {
+        startStatus('g1', { kind: 'main', label: 'Claude Sonnet', chatId: 'chat-1', now: 1000 })
+        appendText('g1', { thinking: 'secret chain of thought', response: 'private reply body' }, 1100)
+        addBadge('g1', { key: 'cache', text: 'hit 12k' })
+        const raw = {
+            ...toRequestStatusSnapshot(get(requestStatuses).get('g1')!),
+            thinkingText: 'secret',
+            responseText: 'private',
+            apiKey: 'sk-secret',
+            headers: { authorization: 'Bearer secret' },
+            messages: [{ role: 'user', content: 'hi' }],
+        }
+        const snap = sanitizeRequestStatusSnapshot(raw)!
+        expect(snap).toMatchObject({
+            id: 'g1',
+            kind: 'main',
+            label: 'Claude Sonnet',
+            chatId: 'chat-1',
+            phase: 'responding',
+            badges: [{ key: 'cache', text: 'hit 12k' }],
+        })
+        const json = JSON.stringify(snap)
+        expect(json).not.toContain('secret')
+        expect(json).not.toContain('private')
+        expect(json).not.toContain('authorization')
+        expect(json).not.toContain('messages')
+    })
+
+    it('respects manual dismiss for the same run, allows newer runs, and reconciles stale live statuses', () => {
+        startStatus('local', { kind: 'translate', label: 'local', now: 100 })
+        const snap = sanitizeRequestStatusSnapshot({
+            id: 'r1', kind: 'main', label: 'Model A', chatId: 'chat-1',
+            phase: 'responding', thinkingTokens: 10, responseTokens: 42, tokPerSec: 18.5,
+            startedAt: 5000, lastChunkAt: 5500, retryAttempt: 2,
+            badges: [{ key: 'cache', text: 'hit 4k' }],
+        })!
+        applyRemoteRequestStatus(snap, 5500)
+        expect(get(requestStatuses).get('r1')).toMatchObject({
+            label: 'Model A', responseTokens: 42, tokPerSec: 18.5, retryAttempt: 2,
+            badges: [{ key: 'cache', text: 'hit 4k' }],
+        })
+
+        // Manual dismiss suppresses further updates for the same startedAt, but a newer run reappears.
+        clearStatus('r1')
+        applyRemoteRequestStatus({ ...snap, responseTokens: 50 }, 5600)
+        expect(get(requestStatuses).has('r1')).toBe(false)
+        applyRemoteRequestStatus({ ...snap, startedAt: 6000, responseTokens: 5 }, 6100)
+        expect(get(requestStatuses).get('r1')?.responseTokens).toBe(5)
+
+        // Terminal remote status survives live reconciliation; stale live remote status is dropped; local stays.
+        const doneSnap = sanitizeRequestStatusSnapshot({
+            id: 'r-done', kind: 'main', label: 'Done', chatId: 'chat-2',
+            phase: 'done', thinkingTokens: 0, responseTokens: 12, tokPerSec: 0,
+            startedAt: 5000, lastChunkAt: 5200, badges: [],
+        })!
+        applyRemoteRequestStatus(doneSnap, 5200)
+        reconcileRemoteRequestStatuses(new Set())
+        expect(get(requestStatuses).has('r1')).toBe(false)
+        expect(get(requestStatuses).has('r-done')).toBe(true)
+        expect(get(requestStatuses).has('local')).toBe(true)
+
+        // Chat-scoped and full remote clear leave local entries intact.
+        applyRemoteRequestStatus({ ...snap, startedAt: 7000 }, 7100)
+        clearRemoteRequestStatusesForChat('chat-1')
+        expect(get(requestStatuses).has('r1')).toBe(false)
+        clearRemoteRequestStatuses({ includeTerminal: true })
+        expect(get(requestStatuses).has('r-done')).toBe(false)
+        expect(get(requestStatuses).has('local')).toBe(true)
+    })
+
+    it('excludes remote entries from local 400ms tick recomputation, stall flips, abandon GC, and timer survival', () => {
+        vi.useFakeTimers()
+        const clearSpy = vi.spyOn(globalThis, 'clearInterval')
+        const t0 = Date.now()
+
+        // Mirror a live remote entry with empty local tokenSamples and non-zero core tok/s.
+        const remoteSnap = sanitizeRequestStatusSnapshot({
+            id: 'remote-1', kind: 'main', label: 'Remote Model', chatId: 'chat-r',
+            phase: 'responding', thinkingTokens: 4, responseTokens: 32, tokPerSec: 27.5,
+            startedAt: t0 - 5000, lastChunkAt: t0 - 4000, badges: [],
+        })!
+        applyRemoteRequestStatus(remoteSnap, t0)
+
+        // Start a local request so the 400ms tick timer runs while the remote entry is present.
+        startStatus('local-1', { kind: 'translate', label: 'Local', now: t0 })
+
+        // Advance well past STALL_THRESHOLD_MS: remote entry must keep its phase and tokPerSec.
+        vi.advanceTimersByTime(STALL_THRESHOLD_MS + 1000)
+        const afterStall = get(requestStatuses).get('remote-1')!
+        expect(afterStall.phase).toBe('responding')
+        expect(afterStall.tokPerSec).toBe(27.5)
+
+        // Advance past STATUS_ABANDON_MS: local hung entry is GC'd, remote entry survives untouched,
+        // and the local timer stops even though the remote entry is still non-terminal.
+        vi.advanceTimersByTime(STATUS_ABANDON_MS + 1000)
+        expect(get(requestStatuses).has('local-1')).toBe(false)
+        const afterAbandon = get(requestStatuses).get('remote-1')!
+        expect(afterAbandon.phase).toBe('responding')
+        expect(afterAbandon.tokPerSec).toBe(27.5)
+        expect(clearSpy).toHaveBeenCalled()
+    })
+
+    it('prepareRetryStatus updates label and clears attempt buffers while preserving startedAt and retryAttempt', () => {
+        startStatus('g-retry', { kind: 'main', label: 'Primary', now: 1000 })
+        appendText('g-retry', { response: 'partial' }, 1100)
+        addBadge('g-retry', { key: 'cache', text: 'hit 1k' })
+        markPhase('g-retry', 'retrying', 1200)
+        prepareRetryStatus('g-retry', { label: 'Fallback', now: 1300 })
+
+        const e = get(requestStatuses).get('g-retry')!
+        expect(e.label).toBe('Fallback')
+        expect(e.startedAt).toBe(1000)
+        expect(e.phase).toBe('retrying')
+        expect(e.retryAttempt).toBe(1)
+        expect(e.responseText).toBe('')
+        expect(e.responseTokens).toBe(0)
+        expect(e.badges).toEqual([])
     })
 })

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { SandboxHost } from './factory'
+import { awaitPluginCall, SandboxHost } from './factory'
 
 // collectTransferables() checks `instanceof ImageBitmap`, which happy-dom lacks.
 if (typeof ImageBitmap === 'undefined') vi.stubGlobal('ImageBitmap', class {})
@@ -75,6 +75,18 @@ test('a guest can detect optional root methods without breaking available method
 })
 
 describe('SandboxHost.terminate', () => {
+    test('cancelling one input hook releases only its pending callback', async () => {
+        const { host, callback, postMessage } = hostWithCallback()
+        const controller = new AbortController()
+        const input = awaitPluginCall(callback('input'), controller.signal)
+        const settings = callback('settings')
+        controller.abort()
+        await expect(input).rejects.toBe(controller.signal.reason)
+        expect([...host['pendingCallbacks'].keys()]).toEqual([postMessage.mock.calls[1][0].reqId])
+        host.terminate()
+        await expect(settings).rejects.toThrow('Sandbox terminated')
+    })
+
     test('rejects a callback still waiting on the iframe', async () => {
         const { host, callback, postMessage } = hostWithCallback()
         const call = callback('x')

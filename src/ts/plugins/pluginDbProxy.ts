@@ -7,6 +7,7 @@
 // route the key through mergePluginCustomStorage.
 
 import * as pluginStorageStore from "./pluginStorageStore";
+import type { RisuPlugin } from "./plugins.svelte";
 
 export const PLUGIN_CUSTOM_STORAGE_KEY = "pluginCustomStorage";
 
@@ -78,6 +79,19 @@ export function applyPluginDbKey(key: string, value: unknown): boolean {
     return true;
 }
 
+type PluginArguments = Partial<Pick<RisuPlugin, 'arguments' | 'realArg'>>
+
+// setArgument can store data outside the declared settings. Never revive
+// removed settings or overwrite a new declaration or an explicit replacement.
+export function retainRuntimeArguments(previous: PluginArguments, next: PluginArguments) {
+    for (const [key, value] of Object.entries(previous.realArg ?? {})) {
+        if (Object.hasOwn(previous.arguments ?? {}, key) || Object.hasOwn(next.arguments ?? {}, key)) continue
+        if (Object.hasOwn(next.realArg ?? {}, key)) continue
+        next.realArg ??= {}
+        Object.defineProperty(next.realArg, key, { value, enumerable: true, writable: true, configurable: true })
+    }
+}
+
 // `db.plugins` from a plugin's setDatabase(): only installs are honored.
 // `approve` filters the list down to the plugins the user just approved
 // (handlePluginInstallViaPlugin), so assigning that result dropped every plugin
@@ -87,7 +101,7 @@ export function applyPluginDbKey(key: string, value: unknown): boolean {
 // The list is read, merged and written in one synchronous step after the
 // approval: another setDatabase() may have installed a plugin while this one
 // waited, and concurrent prompts can be answered by the same click.
-export async function installApprovedPlugins<T extends { name: string }>(
+export async function installApprovedPlugins<T extends { name: string } & PluginArguments>(
     requested: T[],
     approve: (plugins: T[]) => Promise<T[]>,
     list: { get(): T[]; set(plugins: T[]): void },
@@ -97,7 +111,12 @@ export async function installApprovedPlugins<T extends { name: string }>(
     for (const plugin of approved) {
         const index = next.findIndex((p) => p.name === plugin.name);
         if (index === -1) next.push(plugin);
-        else next[index] = plugin;
+        else {
+            const replacement = { ...plugin }
+            if (plugin.realArg) replacement.realArg = { ...plugin.realArg }
+            retainRuntimeArguments(next[index], replacement)
+            next[index] = replacement
+        }
     }
     list.set(next);
 }

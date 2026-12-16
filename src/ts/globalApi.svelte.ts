@@ -6,6 +6,8 @@ import streamSaver from 'streamsaver';
 import { setDatabase, type Database, defaultSdDataFunc, getDatabase, appVer, nodeOnlyVer, getCurrentCharacter, loadTogglesFromChat } from "./storage/database.svelte";
 import { checkRisuUpdate } from "./update";
 import { MobileGUI, botMakerMode, selectedCharID, loadedStore, DBState, LoadingStatusState, selIdState, ReloadGUIPointer, bodyIntercepterStore, claimLoadingOverlay, chatDeselected } from "./stores.svelte";
+import { activeChatKey, activeChatWriter } from "./core/activeChat";
+import { isNodeServer } from "./platform";
 import { recordDbTransferSize } from "./transferSize";
 import { newSaveTiming, recordSaveSample, type SaveOutcome, type SaveTiming } from "./storage/saveMetrics";
 import { loadPlugins } from "./plugins/plugins.svelte";
@@ -14,7 +16,7 @@ import { hasher } from "./parser/parser.svelte";
 import { characterURLImport, hubURL } from "./characterCards";
 import { defaultJailbreak, defaultMainPrompt, oldJailbreak, oldMainPrompt } from "./storage/defaultPrompts";
 import { decodeRisuSave, encodeRisuSaveLegacy, findDangerousChatOps, normalizeJSON, RisuSaveEncoder, RisuSavePatcher, type RisuSavePatcherSnapshot, type toSaveType } from "./storage/risuSave";
-import { isHydrating, saveChatToServer, ensureChatHydrated, chatToStub, classifyChat, convertStubsToPlaceholders } from "./storage/chatStorage";
+import { isHydrating, saveChatToServer, ensureChatHydrated, chatToStub, applyWithChatStubs, classifyChat, convertStubsToPlaceholders, isChatSaveBlockedByCore, noteCoreBlockedEdit, registerClearTrackedChatHandler } from "./storage/chatStorage";
 import { AutoStorage } from "./storage/autoStorage";
 import {
     ConflictError,
@@ -59,6 +61,7 @@ import { createManifestItemsLoader, getCachedFullAssetManifest } from './storage
 import { resolveNamesLocally } from './storage/assetNameLocalResolver';
 import { createAssetNameResolver, createBatchedResolve, type AssetNameHit } from './storage/assetNameResolver'
 import { addLog } from './log'
+import { isCoreRuntime } from './core/coreFlag'
 
 export const forageStorage = new AutoStorage()
 
@@ -426,10 +429,34 @@ let requestImmediateSaveImpl: ((options?: {
     forceFullWrite?: boolean
 }) => Promise<void> | void) = () => {}
 let flushSavesImpl: () => Promise<boolean> = async () => false
+let isSessionDeactivatedImpl: () => boolean = () => false
 let trackCharacterForSaveImpl: (chaId: string) => void = () => {}
 let trackChatForSaveImpl: (chaId: string, chatId: string) => void = () => {}
 let patchSyncBaseline: Database | null = null
 let activeSavePatcher: RisuSavePatcher | null = null
+
+export type RemoteDbEvent =
+    | {
+        type: 'db-patch'
+        origin?: string
+        etagBefore?: string | null
+        etag?: string | null
+        patch: any[]
+    }
+    | {
+        type: 'asset-manifest'
+        origin?: string
+        kind: 'module' | 'character' | 'persona-module'
+        ownerId: string
+        descriptor: AssetManifestDescriptor
+        etagBefore?: string | null
+        etag?: string | null
+    }
+
+const pendingRemoteDbEvents: RemoteDbEvent[] = []
+let applyPendingRemoteDbEventsImpl: () => Promise<void> = async () => {}
+let saveDbReadyPromise: Promise<void> | null = null
+let saveDbReadyResolve: (() => void) | null = null
 
 // Surfaces server-side persist failures (Stage 1 visibility — see issues.md).
 // The same failure is re-attached on every patch response until cleared, so we
@@ -546,6 +573,10 @@ export function flushSaves(): Promise<boolean> {
     return flushSavesImpl()
 }
 
+export function isSessionDeactivated(): boolean {
+    return isSessionDeactivatedImpl()
+}
+
 /** Include this character in the next save even if nothing tracked it. */
 export function trackCharacterForSave(chaId: string) {
     trackCharacterForSaveImpl(chaId)
@@ -564,11 +595,52 @@ export function setPatchSyncBaseline(data: Database | null) {
     patchSyncBaseline = data ? safeStructuredClone(data) as Database : null
 }
 
+export function enqueueRemoteDbEvent(ev: RemoteDbEvent): void {
+    if (!ev || typeof ev !== 'object') return
+    if (isCoreRuntime()) {
+        if (ev.origin === 'core') return
+    } else {
+        const mySessionId = forageStorage.realStorage?.getSessionId?.()
+        if (typeof ev.origin === 'string' && mySessionId && ev.origin === mySessionId) {
+            return
+        }
+    }
+    pendingRemoteDbEvents.push(ev)
+}
+
+export function requestRootDbResync(etag: string): boolean {
+    if (!etag) return false
+    const localEtag = forageStorage.getDbEtag()
+    if (localEtag === etag) return false
+    pendingRemoteDbEvents.push({
+        type: 'db-patch',
+        etagBefore: null,
+        etag,
+        patch: [],
+        origin: 'resync',
+    })
+    return true
+}
+
+export async function applyPendingRemoteDbEvents(): Promise<void> {
+    if (saveDbReadyPromise) {
+        await saveDbReadyPromise
+    }
+    await applyPendingRemoteDbEventsImpl()
+}
+
 export async function saveDb() {
+    saveDbReadyPromise = new Promise<void>((resolve) => {
+        saveDbReadyResolve = resolve
+    })
+    const coreMode = isCoreRuntime()
     let changed = false
     let gotChannel = false
+    isSessionDeactivatedImpl = () => gotChannel
     const sessionID = v4()
     let saveInFlight: Promise<void> | null = null
+    let remoteApplyInFlight: Promise<void> | null = null
+    let applyingRemoteEvent = false
     // Save attempts are numbered as they start; lastSavedSeq is the latest one
     // that ended 'saved'. flushSaves compares the two.
     let saveSeq = 0
@@ -587,8 +659,8 @@ export async function saveDb() {
                 new Set((character.chats ?? []).map(chat => chat?.id).filter(Boolean)),
             ])
     )
-    let channel: BroadcastChannel
-    if (window.BroadcastChannel) {
+    let channel: BroadcastChannel | undefined
+    if (!coreMode && window.BroadcastChannel) {
         channel = new BroadcastChannel('risu-db')
     }
     // Every way this tab loses the writer role ends here. Saving stops first
@@ -727,22 +799,45 @@ export async function saveDb() {
     // be saved — so it stays an explicit blocking modal, never an automatic
     // reload that would eat the user's action without a word. Its OK claims
     // the lock for this tab (claimAndReload).
-    window.addEventListener('risu-session-deactivated', handOffSession)
+    if (!coreMode) {
+        window.addEventListener('risu-session-deactivated', handOffSession)
+    }
+    if (isNodeServer && !coreMode) {
+        // Subscribe before async patch initialization; the user can already
+        // navigate while the first database baseline is being calculated.
+        $effect.root(() => {
+            let deselected = $state(false)
+            chatDeselected.subscribe(value => { deselected = value })
+            const remember = activeChatWriter(async target => {
+                if (gotChannel) return
+                await forageStorage.setItem(activeChatKey, new TextEncoder().encode(JSON.stringify(target)), undefined,
+                    { saveDeadline: true, keepalive: true })
+            }, () => {
+                if (!gotChannel) notifyError(language.activeChatSaveFailed)
+            })
+            const rememberSelection = () => {
+                const index = selIdState.selId
+                const char = DBState.db.characters[index]
+                const chat = char?.chats?.[char.chatPage]
+                if (gotChannel || applyingRemoteEvent) return
+                if (deselected || index === -1) {
+                    void remember(null)
+                } else if (char?.chaId && !char.trashTime && chat?.id) {
+                    void remember({ chaId: char.chaId, chatId: chat.id })
+                }
+            }
+            $effect(rememberSelection)
+            window.addEventListener('online', rememberSelection)
+        })
+    }
 
-    // Reload-on-return: while this tab was hidden, another device may have
-    // taken the writer lock and changed data. Check the moment the user comes
-    // BACK — right then nothing is in progress, so a refresh costs nothing —
-    // instead of at the next write, where a 423 would eat the very change
-    // being saved. Only 'stale' reloads (the other device actually wrote);
-    // 'fresh' means our copy is still current and the next user action simply
-    // takes the lock back with no reload at all.
+    // Check on return: while this tab was hidden, a page opened later on
+    // another device may have taken the writer lock.
+    // Show the deactivated-tab dialog the moment the user comes BACK, as a
+    // second tab in the same browser does, instead of at the next write,
+    // where a 423 would eat the very change being saved. Its OK takes the
+    // lock back (claimAndReload).
     let lastLockReturnCheck = 0
-    // When the previous page life ended in a reload-on-return. Stale again
-    // soon after one means something keeps saving elsewhere (a tab left open
-    // on another device): another silent reload would only repeat, so the
-    // user is asked instead, and confirming takes the lock (claimAndReload).
-    const RETURN_RELOAD_REPEAT_MS = 60_000
-    let returnReloadAt = 0
     const checkWriterLockOnReturn = () => {
         const nowMs = Date.now()
         if (nowMs - lastLockReturnCheck < 5000) return
@@ -759,29 +854,29 @@ export async function saveDb() {
                 return
             }
             const state = await forageStorage.getWriterLockState()
-            // Holding the lock ends a run of stale returns. 'fresh' does not:
-            // the other device may simply not have saved again yet.
-            if (state === 'active') returnReloadAt = 0
             if (state !== 'stale' || gotChannel) return
             gotChannel = true
-            await resolveSessionHandoff(Date.now() - returnReloadAt < RETURN_RELOAD_REPEAT_MS ? 'tab' : 'return')
+            await resolveSessionHandoff('tab')
         })().catch(() => { /* status check failed — do nothing, write path 423 still guards */ })
     }
-    window.addEventListener('focus', checkWriterLockOnReturn)
-    document.addEventListener('visibilitychange', () => {
-        if (document.visibilityState === 'visible') checkWriterLockOnReturn()
-    })
+    if (!coreMode) {
+        window.addEventListener('focus', checkWriterLockOnReturn)
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') checkWriterLockOnReturn()
+        })
+    }
 
     // Post-handoff notice from a reload-on-return in the previous page life.
     // Delayed so the toast container is mounted before it fires.
-    try {
-        const handoffReload = sessionStorage.getItem('risu-session-handoff-reload')
-        if (handoffReload) {
-            sessionStorage.removeItem('risu-session-handoff-reload')
-            returnReloadAt = Number(handoffReload) || 0
-            setTimeout(() => notifyInfo(language.sessionHandoffReload), 1500)
-        }
-    } catch { /* storage unavailable — skip the notice */ }
+    if (!coreMode) {
+        try {
+            const handoffReload = sessionStorage.getItem('risu-session-handoff-reload')
+            if (handoffReload) {
+                sessionStorage.removeItem('risu-session-handoff-reload')
+                setTimeout(() => notifyInfo(language.sessionHandoffReload), 1500)
+            }
+        } catch { /* storage unavailable — skip the notice */ }
+    }
 
     const changeTracker: toSaveType = {
         character: [],
@@ -905,6 +1000,7 @@ export async function saveDb() {
                 didInitRootEffect = true
                 return
             }
+            if (applyingRemoteEvent) return
             changeTracker.root = true
             saveTimeoutExecute()
         })
@@ -918,6 +1014,7 @@ export async function saveDb() {
                 didInitBotPresetEffect = true
                 return
             }
+            if (applyingRemoteEvent) return
             changeTracker.botPreset = true
             saveTimeoutExecute()
         })
@@ -930,6 +1027,7 @@ export async function saveDb() {
                 didInitModulesEffect = true
                 return
             }
+            if (applyingRemoteEvent) return
             changeTracker.modules = true
             saveTimeoutExecute()
         })
@@ -939,6 +1037,7 @@ export async function saveDb() {
                 didInitPluginsEffect = true
                 return
             }
+            if (applyingRemoteEvent) return
             changeTracker.plugins = true
             saveTimeoutExecute()
         })
@@ -950,19 +1049,21 @@ export async function saveDb() {
             deepTouch(currentCharacterIds)
 
             const currentCharacterIdSet = new Set<string>(currentCharacterIds)
-            for (const previousCharacterId of knownCharacterIds) {
-                if (!currentCharacterIdSet.has(previousCharacterId)) {
-                    changeTracker.character = [previousCharacterId, ...changeTracker.character.filter((v) => v !== previousCharacterId)]
+            if (!applyingRemoteEvent) {
+                for (const previousCharacterId of knownCharacterIds) {
+                    if (!currentCharacterIdSet.has(previousCharacterId)) {
+                        changeTracker.character = [previousCharacterId, ...changeTracker.character.filter((v) => v !== previousCharacterId)]
+                    }
                 }
-            }
-            // A character added without being opened (an import) must be
-            // tracked too: chat bodies are uploaded only for tracked
-            // characters, so its chats would otherwise reach the server as
-            // bodiless stubs. Appended, so the selected-character slot at the
-            // head of the list keeps its meaning.
-            for (const currentCharacterId of currentCharacterIdSet) {
-                if (!knownCharacterIds.has(currentCharacterId) && !changeTracker.character.includes(currentCharacterId)) {
-                    changeTracker.character.push(currentCharacterId)
+                // A character added without being opened (an import) must be
+                // tracked too: chat bodies are uploaded only for tracked
+                // characters, so its chats would otherwise reach the server as
+                // bodiless stubs. Appended, so the selected-character slot at the
+                // head of the list keeps its meaning.
+                for (const currentCharacterId of currentCharacterIdSet) {
+                    if (!knownCharacterIds.has(currentCharacterId) && !changeTracker.character.includes(currentCharacterId)) {
+                        changeTracker.character.push(currentCharacterId)
+                    }
                 }
             }
             knownCharacterIds = currentCharacterIdSet
@@ -970,7 +1071,7 @@ export async function saveDb() {
             if (DBState?.db?.characters?.[selIdState]) {
                 for (const key in DBState.db.characters[selIdState]) {
                     // Exclude chats — chat changes are tracked via chat-specific server save, not database.bin
-                    if (key !== 'chats') {
+                    if (key !== 'chats' && key !== 'reloadKeys' && !(coreMode && key === 'chatPage')) {
                         deepTouch(DBState.db.characters[selIdState][key])
                     }
                 }
@@ -981,7 +1082,7 @@ export async function saveDb() {
                     lastDate: c.lastDate,
                     folderId: c.folderId,
                 })))
-                if (changeTracker.character[0] !== DBState.db.characters[selIdState]?.chaId) {
+                if (!applyingRemoteEvent && changeTracker.character[0] !== DBState.db.characters[selIdState]?.chaId) {
                     changeTracker.character.unshift(DBState.db.characters[selIdState]?.chaId)
                 }
             }
@@ -991,6 +1092,7 @@ export async function saveDb() {
                 changeTracker.chat = []
                 return
             }
+            if (applyingRemoteEvent) return
             saveTimeoutExecute()
         })
         $effect(() => {
@@ -1015,9 +1117,14 @@ export async function saveDb() {
                 return
             }
 
-            if (isHydrating(activeChaId, activeChatId)) {
+            if (applyingRemoteEvent) return
+            // The core keeps edits made while it works on this chat (also
+            // when this chat was just loaded or reloaded meanwhile).
+            if (isChatSaveBlockedByCore(activeChatId)) {
+                noteCoreBlockedEdit(activeChaId, activeChatId)
                 return
             }
+            if (isHydrating(activeChaId, activeChatId)) return
 
             if (
                 changeTracker.chat[0]?.[0] !== activeChaId ||
@@ -1051,6 +1158,7 @@ export async function saveDb() {
         const seen = new Set<string>()
         const pushChat = (chaId: string, chatId: string) => {
             if (!chaId || !chatId) return
+            if (isHydrating(chaId, chatId) || isChatSaveBlockedByCore(chatId)) return
             const key = `${chaId}|${chatId}`
             if (seen.has(key)) return
             seen.add(key)
@@ -1188,6 +1296,7 @@ export async function saveDb() {
     async function rebaseTrackedLocalChangesOnLatestServerDb(
         conflictEtag: string | null, db: Database, toSave: toSaveType, syncedArchivedIds: ReadonlySet<string>,
         syncedBaselineDb: Database | null,
+        options?: { suppressDirtyEffects?: boolean },
     ) {
         const etagBeforeRebase = forageStorage.getDbEtag()
         forageStorage.setDbEtag(conflictEtag ?? null)
@@ -1254,7 +1363,17 @@ export async function saveDb() {
         }
         const { mergedDb, skippedArchivedCharIds } = merged
         const selectedChaId = getCurrentCharacter()?.chaId
-        setDatabase(mergedDb)
+        if (options?.suppressDirtyEffects) {
+            applyingRemoteEvent = true
+            try {
+                setDatabase(mergedDb)
+                await tick()
+            } finally {
+                applyingRemoteEvent = false
+            }
+        } else {
+            setDatabase(mergedDb)
+        }
         // The server's data is in place: the attempt is settled, and the
         // patcher is re-seeded from it below.
         unconfirmedAttempt = null
@@ -1264,7 +1383,8 @@ export async function saveDb() {
         if (selectedChaId && !skippedArchivedCharIds.includes(selectedChaId)) {
             const idx = (mergedDb.characters ?? []).findIndex((char) => char?.chaId === selectedChaId)
             if (idx === -1) {
-                deselectCharacter()
+                if (coreMode) selectedCharID.set(-1)
+                else deselectCharacter()
             } else if (idx !== get(selectedCharID)) {
                 selectedCharID.set(idx)
             }
@@ -1285,7 +1405,8 @@ export async function saveDb() {
             })
             notifyError(language.rebaseSkippedArchived(names))
             if (selectedChaId && skippedArchivedCharIds.includes(selectedChaId)) {
-                deselectCharacter()
+                if (coreMode) selectedCharID.set(-1)
+                else deselectCharacter()
             }
         }
 
@@ -1297,8 +1418,262 @@ export async function saveDb() {
             await patcher.init(latestDb)
             activeSavePatcher = patcher
         }
-        requeueTrackedChanges(toSave)
-        changed = true
+        if (!options?.suppressDirtyEffects || hasTrackedChanges(toSave)) {
+            requeueTrackedChanges(toSave)
+            changed = true
+        }
+    }
+
+    async function rebaseFromRemoteEvent(targetEtag: string | null) {
+        // Any older queued events will already be reflected in the fresh DB
+        // read below; dropping them avoids repeated full downloads.
+        pendingRemoteDbEvents.length = 0
+        const db = getDatabase()
+        const currentTracked = safeStructuredClone(changeTracker)
+        const syncedArchivedIds = supportsPatchSync ? patcher.baselineArchivedCharacterIds() : new Set<string>()
+        const syncedBaselineDb = supportsPatchSync ? patcher.baselineDb() : null
+        await rebaseTrackedLocalChangesOnLatestServerDb(
+            targetEtag, db, currentTracked, syncedArchivedIds, syncedBaselineDb,
+            { suppressDirtyEffects: true },
+        )
+    }
+
+    async function applyOneRemoteDbEvent(ev: RemoteDbEvent): Promise<void> {
+        const localEtag = forageStorage.getDbEtag()
+        if (ev.etag && localEtag === ev.etag) {
+            return
+        }
+        if (ev.type === 'db-patch') {
+            if (!Array.isArray(ev.patch)) return
+            if (ev.patch.length === 0 && !ev.etag) return
+            if (
+                !supportsPatchSync ||
+                !activeSavePatcher ||
+                !ev.etagBefore ||
+                localEtag !== ev.etagBefore ||
+                ev.patch.some((op) => !op || typeof op !== 'object' || typeof op.path !== 'string' || op.path === '')
+            ) {
+                await rebaseFromRemoteEvent(ev.etag ?? null)
+                return
+            }
+            if (ev.patch.length === 0) {
+                if (ev.etag) {
+                    forageStorage.setDbEtag(ev.etag)
+                }
+                return
+            }
+            const snap = patcher.snapshot()
+            try {
+                const { applyPatch } = await import('fast-json-patch')
+                const appliedBaseline = await patcher.applyRemotePatch(ev.patch)
+                if (!appliedBaseline) {
+                    patcher.restore(snap)
+                    await rebaseFromRemoteEvent(ev.etag ?? null)
+                    return
+                }
+                const touchesChars = ev.patch.some((op) =>
+                    typeof op?.path === 'string' && (op.path === '/characters' || op.path.startsWith('/characters/'))
+                )
+                const selectedChaId = touchesChars ? getCurrentCharacter()?.chaId : undefined
+                const hydratedByChar = new Map<string, Map<string, any>>()
+                const generatingChatIds = new Map<string, string>()
+                if (touchesChars) {
+                    const generating = coreMode ? generatingCharacters(DBState.db) : null
+                    for (const char of Array.isArray(DBState.db.characters) ? DBState.db.characters : []) {
+                        if (!char?.chaId) continue
+                        const selectedChatId = char.chats?.[char.chatPage]?.id
+                        if (coreMode && selectedChatId && (generating?.has(char.chaId) || isChatSaveBlockedByCore(selectedChatId))) {
+                            generatingChatIds.set(char.chaId, selectedChatId)
+                        }
+                        if (!Array.isArray(char.chats)) continue
+                        for (const chat of char.chats) {
+                            if (chat?.id && !chat._placeholder && !(chat as any)._stub) {
+                                let map = hydratedByChar.get(char.chaId)
+                                if (!map) {
+                                    map = new Map()
+                                    hydratedByChar.set(char.chaId, map)
+                                }
+                                map.set(chat.id, chat)
+                            }
+                        }
+                    }
+                }
+                applyingRemoteEvent = true
+                // The patch was computed against the server's stub view of each
+                // chats array. Apply it to stubs too: applied to a loaded chat,
+                // an index shift (a chat inserted at the front) rewrites that
+                // chat's id/name in place, and the restore below would then put
+                // the same object in two slots — the shifted chat vanishes.
+                // Loaded chats come back by id right after.
+                try {
+                    const apply = () => applyPatch(DBState.db, safeStructuredClone(ev.patch), true, true)
+                    if (touchesChars) {
+                        applyWithChatStubs(DBState.db.characters, snap.baselineDb.characters, ev.patch, apply)
+                    } else {
+                        apply()
+                    }
+                    if (touchesChars) {
+                        for (const char of Array.isArray(DBState.db.characters) ? DBState.db.characters : []) {
+                            if (!char) continue
+                            if (Array.isArray(char.chats)) {
+                                const hydratedMap = char.chaId ? hydratedByChar.get(char.chaId) : undefined
+                                let needsConversion = false
+                                for (let i = 0; i < char.chats.length; i++) {
+                                    const c = char.chats[i] as any
+                                    if (!c) continue
+                                    if (c._stub === true && !Array.isArray(c.message)) {
+                                        const prevHydrated = c.id ? hydratedMap?.get(c.id) : undefined
+                                        if (prevHydrated) {
+                                            prevHydrated.name = c.name ?? prevHydrated.name
+                                            if ('lastDate' in c) prevHydrated.lastDate = c.lastDate
+                                            if ('folderId' in c) prevHydrated.folderId = c.folderId
+                                            if ('modules' in c) prevHydrated.modules = c.modules
+                                            char.chats[i] = prevHydrated
+                                        } else {
+                                            needsConversion = true
+                                        }
+                                    } else if (c._stub === true && Array.isArray(c.message)) {
+                                        needsConversion = true
+                                    }
+                                }
+                                if (needsConversion) {
+                                    char.chats = convertStubsToPlaceholders(char.chats)
+                                }
+                                if (char.chaId) {
+                                    knownChatIdsByCharacter.set(
+                                        char.chaId,
+                                        new Set(char.chats.map((ch: any) => ch?.id).filter(Boolean)),
+                                    )
+                                }
+                            }
+                            const pinnedId = generatingChatIds.get(char.chaId)
+                            if (pinnedId) {
+                                const index = char.chats?.findIndex(chat => chat?.id === pinnedId)
+                                if (index >= 0) char.chatPage = index
+                            }
+                        }
+                        if (selectedChaId) {
+                            const idx = (DBState.db.characters ?? []).findIndex((char) => char?.chaId === selectedChaId)
+                            if (idx === -1) {
+                                if (coreMode) selectedCharID.set(-1)
+                                else deselectCharacter()
+                            } else if (idx !== get(selectedCharID)) {
+                                selectedCharID.set(idx)
+                            }
+                        }
+                    }
+                } finally {
+                    // Rollback also schedules effects. Never feed it back as an edit.
+                    try { await tick() } finally { applyingRemoteEvent = false }
+                }
+                if (ev.etag) {
+                    forageStorage.setDbEtag(ev.etag)
+                }
+            } catch (err) {
+                patcher.restore(snap)
+                await rebaseFromRemoteEvent(ev.etag ?? null)
+            }
+            return
+        }
+
+        if (ev.type === 'asset-manifest') {
+            const { kind, ownerId, descriptor } = ev
+            if (!kind || !ownerId || !descriptor) return
+            if (!supportsPatchSync || !activeSavePatcher || !ev.etagBefore || localEtag !== ev.etagBefore) {
+                await rebaseFromRemoteEvent(ev.etag ?? null)
+                return
+            }
+            const enriched: AssetManifestDescriptor = { ...descriptor, ownerKind: kind, ownerId }
+            let updatedLive = false
+            applyingRemoteEvent = true
+            try {
+                if (kind === 'character') {
+                    const chars = Array.isArray(DBState.db.characters) ? DBState.db.characters : []
+                    const idx = chars.findIndex((c: any) => c?.chaId === ownerId || c?.additionalAssetManifest?.ownerId === ownerId)
+                    if (idx >= 0) {
+                        chars[idx].additionalAssetManifest = enriched
+                        updatedLive = true
+                    }
+                } else if (kind === 'module') {
+                    const mods = Array.isArray(DBState.db.modules) ? DBState.db.modules : []
+                    const idx = mods.findIndex((m: any) => m?.id === ownerId || m?.assetManifest?.ownerId === ownerId)
+                    if (idx >= 0) {
+                        mods[idx].assetManifest = enriched
+                        updatedLive = true
+                    }
+                } else if (kind === 'persona-module') {
+                    const personas = Array.isArray(DBState.db.personas) ? DBState.db.personas : []
+                    const idx = personas.findIndex((p: any) =>
+                        p?.id === ownerId || p?.personaId === ownerId || p?.embeddedModule?.assetManifest?.ownerId === ownerId
+                    )
+                    if (idx >= 0) {
+                        personas[idx].embeddedModule = {
+                            ...(personas[idx].embeddedModule ?? {}),
+                            assetManifest: enriched,
+                        }
+                        updatedLive = true
+                    }
+                }
+                await tick()
+            } finally {
+                applyingRemoteEvent = false
+            }
+            const updatedBaseline = activeSavePatcher.updateAssetManifestBaseline(kind, ownerId, enriched)
+            if (!updatedLive || !updatedBaseline) {
+                await rebaseFromRemoteEvent(ev.etag ?? null)
+                return
+            }
+            if (ev.etag) {
+                forageStorage.setDbEtag(ev.etag)
+            }
+        }
+    }
+
+    async function drainRemoteDbEvents(): Promise<void> {
+        if (remoteApplyInFlight) {
+            await remoteApplyInFlight
+            if (pendingRemoteDbEvents.length === 0) return
+        }
+        while (saveInFlight) {
+            await saveInFlight.catch(() => {})
+        }
+        if (pendingRemoteDbEvents.length === 0) return
+        if (remoteApplyInFlight) {
+            await remoteApplyInFlight
+            return
+        }
+        remoteApplyInFlight = (async () => {
+            try {
+                while (pendingRemoteDbEvents.length > 0) {
+                    const ev = pendingRemoteDbEvents.shift()!
+                    try {
+                        await applyOneRemoteDbEvent(ev)
+                    } catch (err) {
+                        console.error('[RemoteSync] Failed to apply remote DB event:', err)
+                    }
+                }
+            } finally {
+                remoteApplyInFlight = null
+            }
+        })()
+        await remoteApplyInFlight
+    }
+
+    function isApplicableRemoteDbEvent(ev: RemoteDbEvent): boolean {
+        if (!ev || typeof ev !== 'object') return false
+        if (typeof ev.etagBefore !== 'string' || !ev.etagBefore) return false
+        if (typeof ev.etag !== 'string' || !ev.etag) return false
+        if (ev.type === 'db-patch') {
+            // A whole-array /characters replace would overwrite this device's
+            // unsaved character edits (remote wins); leave that case to rebase.
+            return Array.isArray(ev.patch) && !ev.patch.some(
+                (op) => !op || typeof op !== 'object' || typeof op.path !== 'string' || op.path === '' || op.path === '/characters'
+            )
+        }
+        if (ev.type === 'asset-manifest') {
+            return Boolean(ev.kind && ev.ownerId && ev.descriptor)
+        }
+        return false
     }
 
     async function persistTrackedChanges(
@@ -1643,6 +2018,16 @@ export async function saveDb() {
             }
         }
         if (!saved) {
+            if (coreMode) {
+                console.warn('[Save] Core mode cannot full-write root DB; rebasing on latest server DB...')
+                await rebaseTrackedLocalChangesOnLatestServerDb(
+                    forageStorage.getDbEtag(), db,
+                    attemptedIdsAmbiguous ? toSave : withTrackedCharacters(toSave, attemptedChangedCharIds),
+                    syncedArchivedIds, syncedBaselineDb,
+                )
+                await sleep(Math.min(500 * (savetrys + 1), 3000))
+                return 'retry'
+            }
             if (supportsPatchSync && !options?.forceFullWrite) {
                 console.warn('[Save] Patch conflict, falling through to full write...')
             }
@@ -1706,6 +2091,9 @@ export async function saveDb() {
         forceFullWrite?: boolean
         skipBroadcast?: boolean
     }) {
+        while (remoteApplyInFlight) {
+            await remoteApplyInFlight.catch(() => {})
+        }
         if (saveInFlight) {
             return saveInFlight
         }
@@ -1740,14 +2128,6 @@ export async function saveDb() {
                     savedEditSeq = Math.max(savedEditSeq, editSeqAtStart)
                     savetrys = 0
                     consecutiveRetries = 0
-                    // Holding the lock ends a run of stale returns, as in the
-                    // return check. A save also passes from a fresh page that
-                    // does not hold it, so ask the server.
-                    if (returnReloadAt) {
-                        void forageStorage.getWriterLockState().then((state) => {
-                            if (state === 'active') returnReloadAt = 0
-                        }).catch(() => {})
-                    }
                 } else if (result === 'retry') {
                     // A rebase requeued the changes; a conflict that never
                     // settles must surface instead of re-downloading forever.
@@ -1823,6 +2203,9 @@ export async function saveDb() {
                 if (lastAttemptTimedOut) return false
                 continue
             }
+            if (pendingRemoteDbEvents.length > 0) {
+                await drainRemoteDbEvents()
+            }
             if (gotChannel) return false // this tab no longer saves
             const before = saveSeq
             await triggerSave()
@@ -1845,6 +2228,22 @@ export async function saveDb() {
         changeTracker.chat.push([chaId, chatId])
     }
 
+    registerClearTrackedChatHandler((chaId, chatId) => {
+        if (!chaId || !chatId) return
+        changeTracker.chat = changeTracker.chat.filter(([c, id]) => !(c === chaId && id === chatId))
+        const known = knownChatIdsByCharacter.get(chaId) ?? new Set<string>()
+        known.add(chatId)
+        knownChatIdsByCharacter.set(chaId, known)
+    })
+
+    applyPendingRemoteDbEventsImpl = drainRemoteDbEvents
+    saveDbReadyResolve?.()
+    saveDbReadyResolve = null
+
+    if (!coreMode) {
+        void import('./core/coreClient').then((m) => m.startCoreClient()).catch(() => {})
+    }
+
     let savetrys = 0
     // After repeated failures the loop waits until this time before retrying.
     let saveRetryAt = 0
@@ -1852,7 +2251,91 @@ export async function saveDb() {
     let consecutiveRetries = 0
 
     const MAX_CONSECUTIVE_SAVE_RETRIES = 5
+
+    // Back from dormancy (hidden 5+ minutes: the phone app in the background,
+    // the screen off): take the server's settings and plugin values again,
+    // as on first open, without reloading the page (the composer text and
+    // the open chat stay). The server holds the truth: a save that failed or
+    // never got its answer while the page was asleep is dropped, and what
+    // the server core changed meanwhile (its events never arrived) shows up.
+    // Chats need nothing here: only this page writes them while it holds the
+    // lock, and a generation it started that ended meanwhile is reloaded by
+    // the core client's status check. A page another device took over gets
+    // the deactivated-tab dialog instead (checkWriterLockOnReturn).
+    const DORMANT_RESYNC_MS = 5 * 60_000
+    let hiddenSince = 0
+    let dormantResyncing = false
+    const resyncAfterDormancy = async () => {
+        const { doingChat } = await import("./process/index.svelte")
+        if (get(doingChat)) return // a running generation keeps its state
+        const lockState = await forageStorage.getWriterLockState().catch(() => null)
+        if (lockState === 'stale' || gotChannel) return
+        // Nothing of this page left unsaved and the server still at the
+        // revision it holds: the settings are already the server's, so the
+        // root DB is not downloaded again. Edits made after the return are
+        // the user's new ones and stay.
+        const hadUnsaved = editSeq > savedEditSeq || savetrys > 0
+        const dbCurrent = !hadUnsaved && await forageStorage.isDbUnchanged()
+        // A save already on its way lands (or fails) first.
+        while (saveInFlight || remoteApplyInFlight) {
+            await (saveInFlight ?? remoteApplyInFlight)!.catch(() => {})
+        }
+        if (gotChannel) return
+        if (!dbCurrent) await resyncRootDbFromServer()
+        await resyncPluginsFromServer()
+    }
+    // Drop what never reached the server, then take the server's copy.
+    // Nothing is awaited between the caller's wait and the rebase taking
+    // remoteApplyInFlight, so no save starts in between.
+    const resyncRootDbFromServer = async () => {
+        changeTracker.character = []
+        changeTracker.chat = []
+        changeTracker.root = false
+        changeTracker.botPreset = false
+        changeTracker.modules = false
+        changeTracker.plugins = false
+        changed = false
+        savetrys = 0
+        saveRetryAt = 0
+        consecutiveRetries = 0
+        savedEditSeq = editSeq
+        pluginListBefore = JSON.stringify(getDatabase().plugins ?? [])
+        remoteApplyInFlight = rebaseFromRemoteEvent(null).finally(() => { remoteApplyInFlight = null })
+        await remoteApplyInFlight
+    }
+    // Plugin values the server core changed while this page slept. Plugins
+    // load again only when a value (or the plugin list) differs.
+    let pluginListBefore: string | null = null
+    const resyncPluginsFromServer = async () => {
+        const listChanged = pluginListBefore !== null && JSON.stringify(getDatabase().plugins ?? []) !== pluginListBefore
+        pluginListBefore = null
+        const pluginStore = await import('./plugins/pluginStorageStore')
+        const storageChanged = await pluginStore.reloadFromServer()
+        if (storageChanged || listChanged) {
+            const { loadPlugins } = await import('./plugins/plugins.svelte')
+            await loadPlugins()
+        }
+    }
+    if (!coreMode) {
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'hidden') {
+                hiddenSince = Date.now()
+                return
+            }
+            const hiddenFor = hiddenSince ? Date.now() - hiddenSince : 0
+            hiddenSince = 0
+            if (hiddenFor < DORMANT_RESYNC_MS || dormantResyncing) return
+            dormantResyncing = true
+            resyncAfterDormancy()
+                .catch((err) => console.error('[Resync] after dormancy failed:', err))
+                .finally(() => { dormantResyncing = false })
+        })
+    }
+
     while (true) {
+        if (pendingRemoteDbEvents.length > 0) {
+            await drainRemoteDbEvents()
+        }
         if (!changed || Date.now() < saveRetryAt) {
             await sleep(200)
             continue
@@ -3545,6 +4028,7 @@ export function changeChatTo(IdOrIndex: string | number) {
     const char = DBState.db.characters[selIdState.selId]
     char.chatPage = index
     const newChat = char.chats[index]
+    void import('./core/coreClient').then((m) => m.syncActiveChatEmotion()).catch(() => {})
     if(newChat){
         if(newChat._placeholder){
             const capturedIndex = index

@@ -259,6 +259,20 @@ const emptyToSave = () => ({
 })
 
 describe('RisuSavePatcher.set — modules path', () => {
+    test.each([false, true])('initializes absent preset and module arrays before edits (nonempty: %s)', async populated => {
+        const patcher = new RisuSavePatcher()
+        const baseline = { characters: [] }
+        await patcher.init(baseline)
+        const db = { ...baseline, botPresets: populated ? [{ id: 'p' }] : [], modules: populated ? [makeMod('a')] : [] }
+        const flags = { ...emptyToSave(), modules: true, botPreset: true }
+        const { patch } = await patcher.set(db, flags)
+        const received = applyPatch(structuredClone(baseline), patch, true).newDocument
+        expect(received).toEqual(db)
+        const next = { ...db, modules: [makeMod('a', { name: 'edited' })] }
+        const delta = await patcher.set(next, flags)
+        expect(applyPatch(received, delta.patch, true).newDocument).toEqual(next)
+    })
+
     test('deleting a front-loaded module emits a single replace op, no RangeError', async () => {
         const patcher = new RisuSavePatcher()
         const initialModules = [makeMod('a'), makeMod('b'), makeMod('c'), makeMod('d')]

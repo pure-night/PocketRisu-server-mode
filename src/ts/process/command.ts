@@ -1,15 +1,45 @@
 import { get } from "svelte/store";
 import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentChat, setDatabase } from "../storage/database.svelte";
 import { selectedCharID } from "../stores.svelte";
-import { alertInput, alertMd, alertNormal, alertSelect } from "../alert";
+import { alertInput, alertMd, alertNormal, alertSelect, notifyError } from "../alert";
 import { sayTTS } from "./tts";
 import { risuChatParser } from "../parser/parser.svelte";
 import { sendChat } from "./index.svelte";
 import { chatGenKey, endGeneration } from "./generationState";
 import { loadLoreBookV3Prompt } from "./lorebook.svelte";
 import { runTrigger } from "./triggers";
+import { isCoreRuntime } from "../core/coreFlag";
+import { isServerCoreEnabled, sendBatch, sendTrigger } from "../core/coreClient";
+import { isNodeServer } from "../platform";
 
-export async function processMultiCommand(command:string) {
+export interface ComposerDraftSnapshot {
+    chaId: string
+    chatId: string
+    input: string
+    translate: string
+}
+
+export function applyCommandDraftOutcome(
+    commandResult: false | null | string | undefined,
+    submitted: ComposerDraftSnapshot,
+    current: ComposerDraftSnapshot,
+): 'fallthrough' | 'preserve' | 'clear' {
+    if (commandResult === false) return 'fallthrough'
+    if (commandResult === null) return 'preserve'
+    if (
+        current.chaId === submitted.chaId &&
+        current.chatId === submitted.chatId &&
+        current.input === submitted.input &&
+        current.translate === submitted.translate
+    ) {
+        return 'clear'
+    }
+    return 'preserve'
+}
+
+type StageCommand = () => ReturnType<typeof import('../storage/chatDraft').stageChatDraft>
+
+export async function processMultiCommand(command:string, stage?: StageCommand): Promise<false | null | string> {
     let pipe = ''
     const splited:string[] = []
     let lastIndex = 0
@@ -20,6 +50,11 @@ export async function processMultiCommand(command:string) {
             quoteDepth = !quoteDepth
         }
         else if(char === '|' && quoteDepth === false){
+            // Preserve `|||` delimiter used by `/multisend` instead of splitting it as STScript pipes.
+            if (command[i + 1] === '|' && command[i + 2] === '|') {
+                i += 2
+                continue
+            }
             splited.push(command.slice(lastIndex, i))
             lastIndex = i+1
         }
@@ -27,10 +62,14 @@ export async function processMultiCommand(command:string) {
     splited.push(command.slice(lastIndex))
     console.log(splited)
     for(let i = 0; i<splited.length; i++){
-        const result = await processCommand(splited[i].trim(), pipe)
+        const result = await processCommand(splited[i].trim(), pipe, i < splited.length - 1,
+            splited.length === 1 ? stage : undefined)
         console.log(pipe)
         if(result === false){
             return false
+        }
+        if(result === null){
+            return null
         }
         else{
             pipe = result
@@ -40,7 +79,7 @@ export async function processMultiCommand(command:string) {
 }
 
 
-async function processCommand(command:string, pipe:string):Promise<false | string>{
+async function processCommand(command:string, pipe:string, hasNext: boolean, stage?: StageCommand):Promise<false | string | null>{
     const db = getDatabase()
     const currentChar = db.characters[get(selectedCharID)]
     const currentChat = currentChar.chats[currentChar.chatPage]
@@ -157,11 +196,37 @@ async function processCommand(command:string, pipe:string):Promise<false | strin
             return pipe
         }
         case 'multisend':{
+            if (!arg) {
+                return ''
+            }
             const splited = arg.split('|||')
             let clearMode = false
             if(splited[0] && splited[0].trim() === 'clear'){
                 clearMode = true
                 splited.shift()
+            }
+            if (splited.length === 0 || (clearMode && splited.length === 1 && splited[0] === '')) {
+                return ''
+            }
+            if (!isCoreRuntime() && (isNodeServer || isServerCoreEnabled())) {
+                const draft = stage?.()
+                try {
+                    await draft?.ready
+                    await sendBatch({
+                        ...(draft ? { submissionId: draft.submissionId } : {}),
+                        kind: 'multisend',
+                        chaId: currentChar.chaId,
+                        chatId: currentChat.id,
+                        clearMode,
+                        items: splited,
+                    })
+                } catch (err) {
+                    notifyError(err)
+                    return null
+                } finally {
+                    draft?.release()
+                }
+                return ''
             }
             for(const e of splited){
                 if(clearMode){
@@ -228,7 +293,18 @@ async function processCommand(command:string, pipe:string):Promise<false | strin
             return JSON.stringify(p)
         }
         case 'trigger':{
-            const currentChar = getCurrentCharacter()
+            if (!isCoreRuntime() && (isNodeServer || isServerCoreEnabled())) {
+                const draft = stage?.()
+                try {
+                    await sendTrigger(currentChar.chaId, currentChat.id, { kind: 'manual', key: arg }, { draft, waitForResult: hasNext })
+                    return
+                } catch (err) {
+                    notifyError(err)
+                    return null
+                } finally {
+                    draft?.release()
+                }
+            }
             const triggerResult = await runTrigger(currentChar, 'manual', {
                 chat: getCurrentChat(),
                 manualName: arg

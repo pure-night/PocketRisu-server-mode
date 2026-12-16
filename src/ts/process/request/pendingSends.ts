@@ -1,6 +1,7 @@
 import { writable } from 'svelte/store'
 import { getDatabase } from 'src/ts/storage/database.svelte'
 import { authHeader } from './jobFetch'
+import { isCoreRuntime } from '../../core/coreFlag'
 
 // Resumable sends (design note §C): a send registers a per-chat tombstone on
 // the server when it starts and clears it when it concludes. If the tab dies
@@ -44,7 +45,8 @@ function chained<T>(chatId: string, op: () => Promise<T>, fallback: T): Promise<
 }
 
 export function registerPendingSend(chatId: string, generationId: string): void {
-    if (!enabled()) return
+    // This marker tells a browser to re-send. It must never race the core.
+    if (isCoreRuntime() || !enabled()) return
     void chained(chatId, async () => {
         await fetch('/api/pending-sends', {
             method: 'POST',
@@ -58,6 +60,7 @@ export function registerPendingSend(chatId: string, generationId: string): void 
  *  NOT gated on the toggle: a record made before the toggle was switched off
  *  must still be clearable. */
 export function clearPendingSend(chatId: string): void {
+    if (isCoreRuntime()) return
     resumableSends.update((m) => {
         if (!m.has(chatId)) return m
         const next = new Map(m)

@@ -72,6 +72,21 @@ beforeEach(() => {
     store._resetForTests()
 })
 
+test('core reloads on a read key, including a miss, but not on unrelated saves', async () => {
+    store.beginCoreStorageTracking(false)
+    expect(await store.getItem('missing')).toBeNull()
+    expect(store.needsCorePluginReload(['game'])).toBe(false)
+    expect(store.needsCorePluginReload(['game', 'missing'])).toBe(true)
+    store.key(0)
+    expect(store.needsCorePluginReload(['game'])).toBe(true)
+    store.beginCoreStorageTracking(false)
+    expect(store.needsCorePluginReload(['missing'])).toBe(false)
+    await store.snapshotAll()
+    expect(store.needsCorePluginReload(['game'])).toBe(true)
+    store.beginCoreStorageTracking(true)
+    expect(store.needsCorePluginReload(['new'])).toBe(true)
+})
+
 describe('key encoding', () => {
     test('matches persistentKv base64url scheme (no padding, - and _)', () => {
         // Chosen so plain base64 yields both '+'/'/' and '=' padding.
@@ -647,5 +662,49 @@ describe('snapshotAll', () => {
         expect(Object.prototype.hasOwnProperty.call(snap, '__proto__')).toBe(true)
         expect(Object.getPrototypeOf(snap)).toBe(Object.prototype)
         expect(JSON.parse(JSON.stringify(snap))['__proto__']).toEqual({ p: 1 })
+    })
+})
+
+describe('reloadFromServer (back from dormancy)', () => {
+    test('preloaded: takes changed and new values, drops removed keys, keeps a queued local write', async () => {
+        seed('same', 1)
+        seed('toggled', 0)
+        seed('gone', 'x')
+        seed('mine', 'old')
+        await store.preloadAll()
+        // While the page slept, other writers changed the server.
+        seed('toggled', 1)
+        seed('added', 'new')
+        kv.delete(store.kvKeyFor('gone'))
+        // A write of this page still on its way keeps its value.
+        let release!: () => void
+        mockState.holdNextSet = new Promise<void>((r) => { release = r })
+        store.setItemSync('mine', 'local')
+        seed('mine', 'server')
+
+        expect(await store.reloadFromServer()).toBe(true)
+        expect(store.isPreloaded()).toBe(true)
+        expect(store.getItemSync('same')).toBe(1)
+        expect(store.getItemSync('toggled')).toBe(1)
+        expect(store.getItemSync('added')).toBe('new')
+        expect(store.getItemSync('gone')).toBeNull()
+        expect(store.getItemSync('mine')).toBe('local')
+        release()
+    })
+
+    test('preloaded: nothing changed on the server reports no change', async () => {
+        seed('a', 1)
+        seed('b', { x: 2 })
+        await store.preloadAll()
+        expect(await store.reloadFromServer()).toBe(false)
+        expect(store.getItemSync('b')).toEqual({ x: 2 })
+    })
+
+    test('not preloaded: cached reads are dropped and read again from the server', async () => {
+        seed('k', 'a')
+        expect(await store.getItem('k')).toBe('a')
+        seed('k', 'b')
+        expect(await store.reloadFromServer()).toBe(true)
+        expect(await store.getItem('k')).toBe('b')
     })
 })

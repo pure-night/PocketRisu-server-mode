@@ -30,6 +30,7 @@ vi.mock('../globalApi.svelte', () => ({
 
 const {
     loadChatDraft,
+    stageChatDraft,
     flushChatDraft,
     removeChatDraft,
     sweepOrphanDrafts,
@@ -46,6 +47,42 @@ beforeEach(() => {
 // between cases.
 
 describe('chatDraft write ordering', () => {
+    test('page hide cannot resurrect an acknowledged draft, but new edits still persist', async () => {
+        const text = { m: 'hello', t: '' }
+        const key = chatDraftKey('hide', 'chat')
+        const draft = stageChatDraft('hide', 'chat', text, 'submission')
+        await draft.ready
+        expect(JSON.parse(new TextDecoder().decode(mockStore.get(key)))).toMatchObject({ submissionId: 'submission' })
+        mockStore.delete(key)
+        flushChatDraft('hide', 'chat', text)
+        expect(await loadChatDraft('hide', 'chat')).toBeNull()
+        flushChatDraft('hide', 'chat', { ...text, t: 'new translation' })
+        draft.release()
+        expect(await loadChatDraft('hide', 'chat')).toEqual({ ...text, t: 'new translation' })
+    })
+
+    test('a restored submission survives blur with its original ID until edited', async () => {
+        const text = { m: 'pending', t: '' }
+        const stage = stageChatDraft('return', 'chat', text, 'ticket')
+        await stage.ready
+        stage.release()
+        expect(await loadChatDraft('return', 'chat')).toEqual({ ...text, submissionId: 'ticket' })
+        flushChatDraft('return', 'chat', text)
+        expect((await loadChatDraft('return', 'chat'))?.submissionId).toBe('ticket')
+        flushChatDraft('return', 'chat', { m: 'next', t: '' })
+        expect(await loadChatDraft('return', 'chat')).toEqual({ m: 'next', t: '' })
+    })
+
+    test('a failed submission keeps the draft and does not block a later save', async () => {
+        mockState.setItemThrowsAfterStore = true
+        const draft = stageChatDraft('failed', 'chat', { m: 'keep', t: '' }, 'submission')
+        await expect(draft.ready).rejects.toThrow('response lost')
+        draft.release()
+        mockState.setItemThrowsAfterStore = false
+        flushChatDraft('failed', 'chat', { m: 'keep', t: '' })
+        expect(await loadChatDraft('failed', 'chat')).toEqual({ m: 'keep', t: '' })
+    })
+
     test('a delayed save cannot resurrect a draft a later remove deleted', async () => {
         mockState.setItemDelay = 50 // make the save land well after the remove would
         flushChatDraft('ser', 'c1', { m: 'hello', t: '' })

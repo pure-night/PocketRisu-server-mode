@@ -1,13 +1,13 @@
 import { get } from "svelte/store"
-import { alertClear, alertMd, alertSelect, alertWait, doingAlert } from "./alert"
+import { alertClear, alertMd, alertSelect, alertWait, doingAlert, notifyError } from "./alert"
 import { getDatabase, getCurrentCharacter, getCurrentChat } from "./storage/database.svelte"
 import { setChatMemoryPreset } from "./process/memory/memoryPresets"
 import { alertStore, DBState, MobileGUIStack, MobileSideBar, openPersonaList, personaSelectCallback, openPresetList, openModelPresetList, openMemoryPresetList, memoryPresetSelectCallback, openThemePresetList, OpenRealmStore, PlaygroundStore, QuickSettings, SafeModeStore, selectedCharID, settingsOpen } from "./stores.svelte"
 import { language } from "src/lang"
 import { updateTextThemeAndCSS } from "./gui/colorscheme"
 import { defaultHotkeys } from "./defaulthotkeys"
-import { doingChat, previewBody, sendChat } from "./process/index.svelte"
-import { endAllGenerations } from "./process/generationState"
+import { doingChat } from "./process/index.svelte"
+import { previewCurrentChat } from "./core/coreClient"
 import { RISU_SIDEBAR_DRAG_TYPE } from "./dragTypes"
 import { openSettings, SettingsRoute, SystemTab } from "./routing"
 import { deselectCharacter } from "./characters"
@@ -151,10 +151,8 @@ export function initHotkey(){
                     ev.preventDefault()
                     ev.stopPropagation()
                     try {
-                        const ok = await sendChat(-1, {
-                            previewPrompt: true
-                        })
-                        if(ok === false){
+                        const result = await previewCurrentChat()
+                        if(result?.kind !== 'body'){
                             // sendChat reported the failure itself (error
                             // alert or inlay). Only the "Loading..." dialog
                             // must not be left behind.
@@ -164,7 +162,7 @@ export function initHotkey(){
 
                         let md = ''
                         md += '### Prompt\n'
-                        md += '```json\n' + JSON.stringify(JSON.parse(previewBody), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
+                        md += '```json\n' + JSON.stringify(result.prompt, null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
                         alertMd(md)
                     } catch (error) {
                         // alertWait above opens a deliberately non-closable dialog
@@ -172,11 +170,7 @@ export function initHotkey(){
                         // alertMd replaces it, but a throw would otherwise leave the
                         // user trapped in it until a reload.
                         alertClear()
-                        throw error
-                    } finally {
-                        // Without this a throw from sendChat/JSON.parse left the
-                        // generation state locked.
-                        endAllGenerations()
+                        notifyError(error)
                     }
                     return
                 }

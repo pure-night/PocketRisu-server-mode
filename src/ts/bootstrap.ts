@@ -4,9 +4,8 @@ import { v4 as uuidv4 } from 'uuid';
 import { get } from "svelte/store";
 import { setDatabase, defaultSdDataFunc, getDatabase, changeToThemePreset } from "./storage/database.svelte";
 import { chatDraftKey, sweepOrphanDrafts } from "./storage/chatDraft";
-import { checkRisuUpdate } from "./update";
-import { fetchPublicStats } from "./publicStats";
-import { MobileGUI, botMakerMode, selectedCharID, loadedStore, DBState, LoadingStatusState, bootBackupPromptStore, accountImportBlocking } from "./stores.svelte";
+import { checkServerModeUpdate } from "./update";
+import { MobileGUI, MobileGUIStack, botMakerMode, selectedCharID, loadedStore, DBState, LoadingStatusState, bootBackupPromptStore, accountImportBlocking } from "./stores.svelte";
 import { recordDbTransferSize } from "./transferSize";
 import { loadPlugins } from "./plugins/plugins.svelte";
 import { alertError, alertMd, waitAlert, alertConfirm, alertInput } from "./alert";
@@ -32,6 +31,8 @@ import { registerModelDynamic } from "./model/modellist";
 import { initModelJobRecovery } from "./process/request/jobRecovery";
 import { convertStubsToPlaceholders } from "./storage/chatStorage";
 import { isChatStub, purgeUnsupportedGroupChats } from "./storage/database.svelte";
+import { isNodeServer } from "./platform";
+import { activeChatKey, resolveActiveChat, type ActiveChat } from "./core/activeChat";
 
 /**
  * Loads the application data.
@@ -179,32 +180,32 @@ export async function loadData() {
             } catch (err) {
                 console.warn('[bootstrap] boot backup reminder failed:', err)
             }
-            loadedStore.set(true)
-
             selectedCharID.set(-1)
-
-            // Keep PocketRisu's normal clean boot (-1), then restore through
-            // the canonical changeChar path so lazy chat hydration, toggles,
-            // and chat UI initialization still run normally.
             try {
-                const lastChaId = db.nodeOnlyRestoreLastChat
-                    ? localStorage.getItem('risu-last-active-character')
-                    : null
-                const restoreIndex = lastChaId
-                    ? DBState.db.characters.findIndex((char) => char?.chaId === lastChaId)
-                    : -1
-
-                if (restoreIndex >= 0) {
-                    setTimeout(() => {
+                if (isNodeServer) {
+                    if (get(MobileGUI)) MobileGUIStack.set(1)
+                    const raw = await forageStorage.getItem(activeChatKey, { saveDeadline: true })
+                    const saved: ActiveChat | null = raw ? JSON.parse(new TextDecoder().decode(raw)) : null
+                    const target = resolveActiveChat(db.characters, saved)
+                    if (target && get(selectedCharID) === -1) {
+                        target.char.chatPage = target.chatIdx
+                        changeChar(target.charIdx)
+                    }
+                } else if (db.nodeOnlyRestoreLastChat) {
+                    const lastChaId = localStorage.getItem('risu-last-active-character')
+                    const index = lastChaId ? db.characters.findIndex(c => c?.chaId === lastChaId) : -1
+                    if (index >= 0) setTimeout(() => {
                         try {
-                            changeChar(restoreIndex)
-
+                            changeChar(index)
                         } catch (error) {
                             console.warn('[MobileResume] restore failed:', error)
                         }
                     }, 100)
                 }
-            } catch { /* best effort only */ }
+            } catch (error) {
+                console.warn('[bootstrap] could not reopen last chat:', error)
+            }
+            loadedStore.set(true)
 
             startObserveDom()
             assignIds()
@@ -215,8 +216,8 @@ export async function loadData() {
             setTimeout(() => {
                 cleanChunks().catch(console.error)
             }, 5_000)
-            checkRisuUpdate()
-            fetchPublicStats()
+            // PocketRisu itself shows only its version; only server mode offers updates.
+            checkServerModeUpdate()
             // Server-side model-job recovery (jobRecovery.ts): slot journaled
             // responses from disconnected generations back into their chats.
             // Installs the return triggers (visibility / online) and runs the
@@ -595,4 +596,42 @@ function assignIds() {
             assignedIds.add(chat.id)
         }
     }
+}
+
+/**
+ * Headless boot for core.html (server-mode stage 1). Loads the database and
+ * the enabled plugins the same way loadData does, minus everything that needs
+ * a person or a screen (dialogs, theme/GUI, mobile gestures, last-chat
+ * restore), that writes (fresh DB, backup reminder, saveDb loop, chunk sweep,
+ * job recovery), or that talks to the outside (update check, public stats).
+ * The in-memory steps that shape the data (format update, stub conversion,
+ * id assignment, model/module registration) still run, so the core sees the
+ * same state a client does.
+ */
+export async function loadCoreData() {
+    if (get(loadedStore)) return
+    applyEarlyLanguage()
+    await forageStorage.Init()
+    if ((await forageStorage.getRisuAccountImportStatus()).blocking) {
+        throw new Error('RisuAI account import is in progress')
+    }
+
+    const gotStorage = await forageStorage.getItem('database/database.bin') as unknown as Uint8Array
+    if (checkNullish(gotStorage)) {
+        throw new Error('No database on the server (the core never creates one)')
+    }
+    const decoded = await decodeRisuSave(gotStorage)
+    setPatchSyncBaseline(decoded)
+    setDatabase(decoded)
+
+    await loadPlugins()
+    await checkNewFormat()
+    for (const char of getDatabase().characters) {
+        char.chats = convertStubsToPlaceholders(char.chats)
+    }
+    selectedCharID.set(-1)
+    loadedStore.set(true)
+    assignIds()
+    registerModelDynamic()
+    moduleUpdate()
 }

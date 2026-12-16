@@ -492,6 +492,21 @@ async function loadDbCacheIfMissing({ createBackup = false } = {}) {
     return true;
 }
 
+// Current root DB etag for the core's reconnect check (same value /api/read and /api/patch use).
+async function getCurrentDbEtag() {
+    if (dbEtag) return dbEtag;
+    try {
+        if (!dbCache[DB_HEX_KEY]) {
+            const loaded = await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: false }));
+            if (!loaded || !dbCache[DB_HEX_KEY]) return null;
+        }
+        dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY])));
+        return dbEtag;
+    } catch {
+        return null;
+    }
+}
+
 function invalidateDbCache() {
     delete dbCache[DB_HEX_KEY];
     fullChatStore = null;
@@ -1332,6 +1347,22 @@ app.use(compression({
     filter: shouldCompress,
 }));
 // Vite 산출물은 해시 파일명이므로 /assets는 장기 캐시 안전
+// Server mode: the headless core page needs the same runtime globals the
+// main page gets (patch sync, node-server flag), so serve it with them
+// injected before the static handler would send the bare file.
+app.get('/core.html', async (req, res, next) => {
+    try {
+        const coreIndex = await fs.readFile(path.join(process.cwd(), 'dist', 'core.html'))
+        const root = htmlparser.parse(coreIndex)
+        const head = root.querySelector('head')
+        head.innerHTML = `<script>globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = ${enablePatchSync}</script>` + head.innerHTML
+        res.setHeader('Cache-Control', 'no-store')
+        res.send(root.toString())
+    } catch (error) {
+        next(error)
+    }
+})
+
 app.use('/assets', express.static(path.join(process.cwd(), 'dist/assets'), {
     maxAge: '1y',
     immutable: true,
@@ -2189,6 +2220,9 @@ function readStoredSessionHolder() {
     }
 }
 const sessionLock = createSessionLock({
+    // The page opened last wins; an older one shows the deactivated-tab
+    // dialog when the user comes back to it (or at its next save).
+    takeOverOnBoot: true,
     initialActive: readStoredSessionHolder(),
     onActiveChange: (holder) => {
         try {
@@ -2218,6 +2252,11 @@ async function whenSessionWritesIdle(onIdle) {
     return true;
 }
 
+const { createCoreHost } = require('./core-host.cjs');
+const { createCoreLauncher } = require('./core-launcher.cjs');
+let coreHost = null;
+let coreLauncher = null;
+
 function checkActiveSession(req, res, { allowDuringAccountImport = false, changesData = true, replacesData = false } = {}) {
     // A started RisuAI account import will replace all data: nothing may
     // write until it ends. Its own routes work from any open import screen.
@@ -2226,12 +2265,26 @@ function checkActiveSession(req, res, { allowDuringAccountImport = false, change
         res.status(423).json({ error: 'A RisuAI account import is in progress', code: 'ACCOUNT_IMPORT_ACTIVE' })
         return false
     }
-    const clientSessionId = req.headers['x-session-id']
-    // The client attaches x-user-active only when a real user gesture happened
-    // recently — automatic writes (boot housekeeping, flush-on-hide) carry no
-    // gesture and must never move the lock (session-lock.cjs rules).
-    const userActive = req.headers['x-user-active'] === '1'
-    const result = sessionLock.checkWrite(typeof clientSessionId === 'string' ? clientSessionId : '', userActive)
+    let result
+    if (coreHost && coreHost.hasCoreKeyHeader(req)) {
+        if (!coreHost.isCoreRequest(req)) {
+            res.status(403).json({ error: 'Invalid core key', code: 'CORE_KEY_INVALID' })
+            return false
+        }
+        if (coreHost.isRootDbWriteRequest(req)) {
+            res.status(403).json({ error: 'Core cannot write root database', code: 'CORE_ROOT_DB_FORBIDDEN' })
+            return false
+        }
+        // Core bypasses the client session lock without taking ownership of it.
+        result = { ok: true }
+    } else {
+        const clientSessionId = req.headers['x-session-id']
+        // The client attaches x-user-active only when a real user gesture happened
+        // recently — automatic writes (boot housekeeping, flush-on-hide) carry no
+        // gesture and must never move the lock (session-lock.cjs rules).
+        const userActive = req.headers['x-user-active'] === '1'
+        result = sessionLock.checkWrite(typeof clientSessionId === 'string' ? clientSessionId : '', userActive)
+    }
     if (result.tookOver) {
         console.log('[Session] Write lock taken over by a freshly-booted session')
     }
@@ -2724,6 +2777,9 @@ function setupProxyStreamWebSocket(server) {
     server.on('upgrade', async (req, socket, head) => {
         try {
             const reqUrl = new URL(req.url, `http://${req.headers.host}`);
+            if (reqUrl.pathname === '/api/core/ws' || reqUrl.pathname === '/api/plugin-ui/ws') {
+                return;
+            }
             if (!reqUrl.pathname.startsWith('/proxy-stream-jobs/') || !reqUrl.pathname.endsWith('/ws')) {
                 socket.destroy();
                 return;
@@ -4188,6 +4244,39 @@ const THUMB_IMAGE_EXTS = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp']);
 // of the same thumbnail finds it cached instead of building it again.
 let thumbnailQueue = Promise.resolve();
 
+// Icon-size copies of stored assets, kept in memory by key and version.
+// Animated GIFs and non-images keep their original.
+const assetThumbCache = new Map();
+const ASSET_THUMB_CACHE_MAX = 300;
+
+async function getAssetThumbnail(key, version, binary, contentType) {
+    if (!/^image\/(png|jpe?g|webp)$/i.test(contentType || '')) return null;
+    const cacheKey = `${key}\0${version}`;
+    const hit = assetThumbCache.get(cacheKey);
+    if (hit) {
+        assetThumbCache.delete(cacheKey);
+        assetThumbCache.set(cacheKey, hit);
+        return hit;
+    }
+    const build = thumbnailQueue.then(() => assetThumbCache.get(cacheKey) ?? generateThumbnail(binary));
+    thumbnailQueue = build.catch(() => {});
+    try {
+        const small = await build;
+        // Never serve a "thumbnail" larger than its source.
+        const result = small && small.length < binary.length ? small : null;
+        if (result) {
+            assetThumbCache.set(cacheKey, result);
+            while (assetThumbCache.size > ASSET_THUMB_CACHE_MAX) {
+                assetThumbCache.delete(assetThumbCache.keys().next().value);
+            }
+        }
+        return result;
+    } catch (error) {
+        logger.warn('[Asset] Thumbnail failed, sending original:', error?.message ?? error);
+        return null;
+    }
+}
+
 async function getInlayThumbnail(id, sourcePath, version) {
     const thumbPath = getInlayThumbPath(id, version);
     const readCached = () => fs.readFile(thumbPath).catch(() => null);
@@ -4273,7 +4362,10 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
         const updatedAt = kvGetUpdatedAt(key)
         if (updatedAt === null) return res.status(404).set('Cache-Control', 'no-store').end()
 
-        const etag = `"${updatedAt}"`
+        // ?thumb=1: a small copy for icons (sidebar avatars). Full-size
+        // originals at 56px cost a phone ~100MB of decoded images.
+        const thumb = req.query.thumb === '1'
+        const etag = thumb ? `"thumb-${updatedAt}"` : `"${updatedAt}"`
         if (req.headers['if-none-match'] === etag) {
             return res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable').end()
         }
@@ -4282,6 +4374,17 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
         if (!data) return res.status(404).set('Cache-Control', 'no-store').end()
 
         const { binary, contentType } = resolveAssetPayload(key, data)
+        if (thumb) {
+            const small = await getAssetThumbnail(key, updatedAt, binary, contentType)
+            if (small) {
+                res.set({
+                    'Content-Type': 'image/webp',
+                    'Cache-Control': 'public, max-age=31536000, immutable',
+                    'ETag': etag,
+                })
+                return res.send(small)
+            }
+        }
         res.set({
             'Content-Type': contentType,
             'Cache-Control': 'public, max-age=31536000, immutable',
@@ -4517,6 +4620,15 @@ app.get('/api/plugin-storage/all', async (req, res, next) => {
     }
 });
 
+// Plugins keep what they read from plugin storage in memory, and every page
+// caches values. Tell the other pages and the core which key changed: pages
+// drop their cached copy, the core also reloads its plugins before the next
+// job, so a toggle set on the phone reaches the generation that runs here.
+function notifyPluginStorageChanged(req, key) {
+    if (typeof key !== 'string' || !key.startsWith('plugin-storage/')) return;
+    coreHost?.broadcastDbEvent({ type: 'plugin-storage', keys: [key] }, coreHost.getRequestOrigin(req));
+}
+
 app.get('/api/remove', async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
@@ -4555,6 +4667,7 @@ app.get('/api/remove', async (req, res, next) => {
         }
         kvDel(key);
         res.send({ success: true });
+        notifyPluginStorageChanged(req, key);
     } catch (error) {
         next(error);
     }
@@ -4851,6 +4964,7 @@ app.post('/api/write', async (req, res, next) => {
                 }
             } else {
                 kvSet(key, fileContent);
+                if (key === 'config/active-chat') coreHost?.notifyActiveChat();
             }
 
             // Update ETag, backup, and invalidate cache after database.bin write
@@ -4878,6 +4992,7 @@ app.post('/api/write', async (req, res, next) => {
                 etag: key === 'database/database.bin' ? dbEtag : undefined,
                 ...(key === 'database/database.bin' && persistedHashes ? persistedHashes : {}),
             });
+            notifyPluginStorageChanged(req, key);
         });
     } catch (error) {
         next(error);
@@ -5103,6 +5218,15 @@ app.post('/api/patch', async (req, res, next) => {
             // string ceiling on large databases (RangeError: Invalid string
             // length), which rejected every patch. The cache is normalized to
             // plain JSON values at load, so the clone semantics are identical.
+            let etagBefore;
+            if (decodedKey === 'database/database.bin') {
+                if (!dbEtag) {
+                    try {
+                        dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                    } catch {}
+                }
+                etagBefore = dbEtag;
+            }
             patchStage = 'clone';
             const snapshot = decodedKey === 'database/database.bin'
                 ? clonePatchSnapshot(dbCache[filePath], patch)
@@ -5242,6 +5366,15 @@ app.post('/api/patch', async (req, res, next) => {
             if (persistWarning) {
                 responsePayload.persistWarning = persistWarning;
             }
+            if (decodedKey === 'database/database.bin' && Array.isArray(patch) && patch.length > 0) {
+                const origin = coreHost?.getRequestOrigin(req) ?? 'unknown';
+                coreHost?.broadcastDbEvent({
+                    type: 'db-patch',
+                    etagBefore,
+                    etag: dbEtag,
+                    patch,
+                }, origin);
+            }
             res.send(responsePayload);
         });
     } catch (error) {
@@ -5323,12 +5456,19 @@ app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) =>
     if (!await checkAuth(req, res)) return;
     if (!checkActiveSession(req, res)) return;
     try {
-        const descriptor = await queueStorageOperation(async () => {
+        const result = await queueStorageOperation(async () => {
             const currentDb = await ensureDatabaseCache();
             // Validate that the owner exists in the canonical cache before the
             // SQLite live pointer advances. This keeps a malformed request from
             // creating a manifest revision the database cannot reference.
             const location = locateAssetManifestOwner(currentDb, req.params.kind, req.params.ownerId);
+            let etagBefore = dbEtag;
+            if (!etagBefore) {
+                try {
+                    etagBefore = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(currentDb)));
+                    dbEtag = etagBefore;
+                } catch {}
+            }
             if (!location || location.index < 0) {
                 const error = new Error(`Asset manifest owner not found: ${req.params.kind}/${req.params.ownerId}`);
                 error.code = 'MANIFEST_VALIDATION';
@@ -5362,9 +5502,20 @@ app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) =>
             // inline asset list over this manifest revision.
             dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(nextDatabase)));
             scheduleDatabasePersist('asset-manifest');
-            return enriched;
+            const origin = coreHost?.getRequestOrigin(req) ?? 'unknown';
+            coreHost?.broadcastDbEvent({
+                type: 'asset-manifest',
+                kind: req.params.kind,
+                ownerId: req.params.ownerId,
+                descriptor: enriched,
+                etagBefore,
+                etag: dbEtag,
+            }, origin);
+            return { descriptor: enriched, etagBefore, etag: dbEtag };
         });
-        res.json({ ...descriptor, ownerKind: req.params.kind, ownerId: req.params.ownerId });
+        if (result.etagBefore) res.setHeader('x-db-etag-before', result.etagBefore);
+        if (result.etag) res.setHeader('x-db-etag', result.etag);
+        res.json({ ...result.descriptor, ownerKind: req.params.kind, ownerId: req.params.ownerId });
     } catch (error) {
         if (error?.code === 'MANIFEST_CONFLICT') {
             return res.status(409).json({
@@ -6637,6 +6788,12 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
                 return res.status(400).json({ error: 'Chat data and x-chat-id required' });
             }
 
+            // Metadata-only slots must never replace the stored chat body.
+            // An actual empty array is valid for both clears and delta saves.
+            if (chatData._stub === true || chatData._placeholder || !Array.isArray(chatData.message)) {
+                return res.status(400).json({ error: 'Chat content requires a loaded chat with messages' });
+            }
+
             await ensureChatStore();
 
             // Delta save: the body holds only the messages after a prefix the
@@ -6707,12 +6864,34 @@ app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
                 else if (failed) retryDatabasePersistLater('chat-content');
             }, SAVE_INTERVAL);
 
+            const chatId = typeof expectedChatId === 'string' && expectedChatId
+                ? expectedChatId
+                : (typeof chatData.id === 'string' ? chatData.id : '');
+            const origin = coreHost?.getRequestOrigin(req) ?? 'unknown';
+            coreHost?.broadcastDbEvent({
+                type: 'chat-updated',
+                chaId,
+                chatId,
+                chatIndex,
+            }, origin);
+
             res.json({ success: true });
         });
     } catch (error) {
         next(error);
     }
 });
+
+coreHost = createCoreHost({
+    savePath,
+    checkAuth,
+    draftStore: { get: kvGet, remove: kvDel },
+    getActiveChat: () => kvGet('config/active-chat'),
+    logger: console,
+    getDbEtag: getCurrentDbEtag,
+    getLauncherStatus: () => coreLauncher?.getStatus() ?? null,
+});
+coreHost.attachRoutes(app);
 
 // ── Save-folder migration endpoints ──────────────────────────────────────────
 const migrationMarkerPath = path.join(savePath, '.migrated_to_sqlite');
@@ -8989,6 +9168,64 @@ app.get('/api/supporters', async (req, res) => {
     }
 });
 
+// ── Server mode version ──────────────────────────────────────────────────────
+// Version = PocketRisu base (package.json "version") + server mode build
+// ("serverMode.build"), shown as 1.19.0.1. The newest one is the package.json
+// on the configured fork branch, so raising the build and pushing is a release.
+const SERVER_MODE_CHECK_TTL_MS = 60 * 60 * 1000;
+let serverModeLatestCache = null; // { key, at, latest }
+
+function readServerModeInfo(pkg) {
+    const base = typeof pkg?.version === 'string' ? pkg.version : '0.0.0';
+    const build = Number.isInteger(pkg?.serverMode?.build) && pkg.serverMode.build >= 0 ? pkg.serverMode.build : 0;
+    const repo = typeof pkg?.serverMode?.repo === 'string' ? pkg.serverMode.repo.trim() : '';
+    const branch = typeof pkg?.serverMode?.branch === 'string' && pkg.serverMode.branch.trim() ? pkg.serverMode.branch.trim() : 'server-mode';
+    return { base, build, version: `${base}.${build}`, repo, branch };
+}
+
+function compareServerModeVersions(a, b) {
+    const pa = a.base.split('.').map(n => parseInt(n, 10) || 0);
+    const pb = b.base.split('.').map(n => parseInt(n, 10) || 0);
+    for (let i = 0; i < 3; i++) {
+        if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
+    }
+    return a.build - b.build;
+}
+
+app.get('/api/server-mode/version', async (req, res) => {
+    let pkg = null;
+    try { pkg = JSON.parse(readFileSync(path.join(process.cwd(), 'package.json'), 'utf-8')); } catch {}
+    const current = readServerModeInfo(pkg);
+    const out = { base: current.base, version: current.version, hasUpdate: false };
+    if (UPDATE_CHECK_DISABLED || !/^[\w.-]+\/[\w.-]+$/.test(current.repo)) {
+        res.json(out);
+        return;
+    }
+    out.url = `https://github.com/${current.repo}/tree/${encodeURIComponent(current.branch)}`;
+    const key = `${current.repo}#${current.branch}`;
+    let latest = serverModeLatestCache?.key === key && Date.now() - serverModeLatestCache.at < SERVER_MODE_CHECK_TTL_MS
+        ? serverModeLatestCache.latest
+        : undefined;
+    if (latest === undefined) {
+        latest = null;
+        try {
+            const r = await fetch(`https://raw.githubusercontent.com/${current.repo}/${encodeURIComponent(current.branch)}/package.json`, {
+                signal: AbortSignal.timeout(10_000),
+            });
+            if (r.ok) latest = readServerModeInfo(await r.json());
+        } catch (e) {
+            logger.error('[ServerMode] Failed to check for updates:', e.message);
+        }
+        // A failed check is cached too, so a home visit never waits on GitHub again within the hour.
+        serverModeLatestCache = { key, at: Date.now(), latest };
+    }
+    if (latest) {
+        out.latestVersion = latest.version;
+        out.hasUpdate = compareServerModeVersions(latest, current) > 0;
+    }
+    res.json(out);
+});
+
 // ── Update check endpoint ────────────────────────────────────────────────────
 app.get('/api/update-check', async (req, res) => {
     const currentVersion = getCurrentVersion();
@@ -9596,6 +9833,17 @@ async function getHttpsOptions() {
     }
 }
 
+function startCoreLauncher(proto, port) {
+    coreLauncher = createCoreLauncher({
+        getCoreUrl: () => `${proto}://localhost:${port}/core.html`,
+        mintToken: createServerJwt,
+        coreKey: coreHost.getCoreKey(),
+        isCoreConnected: coreHost.isCoreConnected,
+        logger: console,
+    });
+    coreLauncher.start();
+}
+
 async function startServer() {
     try {
         await migrateInlaysToFilesystem();
@@ -9608,17 +9856,21 @@ async function startServer() {
             // HTTPS
             server = https.createServer(httpsOptions, app);
             setupProxyStreamWebSocket(server);
+            coreHost.attachWebSocket(server);
             server.listen(port, () => {
                 console.log("[Server] HTTPS server is running.");
                 console.log(`[Server] https://localhost:${port}/`);
+                startCoreLauncher('https', port);
             });
         } else {
             // HTTP
             server = http.createServer(app);
             setupProxyStreamWebSocket(server);
+            coreHost.attachWebSocket(server);
             server.listen(port, () => {
                 console.log("[Server] HTTP server is running.");
                 console.log(`[Server] http://localhost:${port}/`);
+                startCoreLauncher('http', port);
             });
         }
     } catch (error) {

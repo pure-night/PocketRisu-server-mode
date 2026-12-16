@@ -9,6 +9,8 @@
     import { getTriggerOrigin, setTriggerOriginChat } from 'src/ts/process/triggerOrigin'
     import { risuChatParser } from "src/ts/process/scripts"
     import { runTrigger } from 'src/ts/process/triggers'
+    import { useServerTriggers, sendTrigger, type CoreTriggerRequest } from 'src/ts/core/coreClient'
+    import { chatDisplayLookup } from 'src/ts/core/pluginUiClient'
     import { sayTTS } from "src/ts/process/tts"
     import { DBState, ReloadChatPointer, CurrentTriggerIdStore, popupStore } from 'src/ts/stores.svelte'
 
@@ -17,7 +19,7 @@
     import { type Unsubscriber } from "svelte/store"
     import { v4 as uuidv4, v4 } from 'uuid'
     import { language } from "../../lang"
-    import { alertClear, alertConfirm, alertConfirmMulti, alertInput, alertRequestData, alertWait, notifyInfo, notifySuccess, type AlertAction } from "../../ts/alert"
+    import { alertClear, alertConfirm, alertConfirmMulti, alertError, alertInput, alertRequestData, alertWait, notifyInfo, notifySuccess, type AlertAction } from "../../ts/alert"
     import { ParseMarkdown, type CbsConditions, type simpleCharacterArgument } from "../../ts/parser/parser.svelte"
     import { getLLMCache, setLLMCache } from "../../ts/translator/translator"
     import { getCurrentCharacter, type MessageGenerationInfo, type StreamingDisplayOptimizationMode } from "../../ts/storage/database.svelte"
@@ -41,6 +43,34 @@
     let editTranslationKey: string | null = null
     let chatBodyRevision = $state(0)
     let bodyRoot:HTMLElement|null = $state(null)
+
+    // A chat image that fails to load (often one that has not reached this
+    // page yet) is loaded again at once, twice more a little later, and a
+    // last time 5 seconds after that. Then it is left as it is.
+    $effect(() => {
+        const root = bodyRoot
+        if (!root) return
+        const onImageError = (event: Event) => {
+            const img = event.target
+            if (!(img instanceof HTMLImageElement) || img.hasAttribute('noimage')) return
+            const original = img.dataset.originalSrc ?? img.getAttribute('src') ?? ''
+            if (!original || original.startsWith('data:')) return
+            const tries = Number(img.dataset.reloadTries ?? 0)
+            if (tries >= 4) return
+            img.dataset.originalSrc = original
+            img.dataset.reloadTries = String(tries + 1)
+            const reload = () => {
+                if (!img.isConnected) return
+                img.src = original.startsWith('blob:')
+                    ? original
+                    : `${original}${original.includes('?') ? '&' : '?'}reload=${Date.now()}`
+            }
+            if (tries === 0) reload()
+            else setTimeout(reload, tries === 3 ? 5000 : tries * 1500)
+        }
+        root.addEventListener('error', onImageError, true)
+        return () => root.removeEventListener('error', onImageError, true)
+    })
     interface Props {
         message?: string;
         name?: string;
@@ -252,10 +282,9 @@
         if(DBState.db.translateBeforeHTMLFormatting){
             return msgDisplay
         }
-        if(!DBState.db.legacyTranslation){
-            return await ParseMarkdown(msgDisplay, character, 'pretranslate', idx, getCbsCondition())
-        }
-        return await ParseMarkdown(msgDisplay, character, 'notrim', idx, getCbsCondition())
+        const display = chatDisplayLookup(typeof character === 'string' ? character : character?.chaId, idx)
+        const mode = DBState.db.legacyTranslation ? 'notrim' : 'pretranslate'
+        return await ParseMarkdown(msgDisplay, character, mode, idx, getCbsCondition(), display)
     }
 
     async function loadTranslationForEdit() {
@@ -335,6 +364,16 @@
         }
     }
 
+    // In server mode a chat's buttons and forms run in the core, like a send,
+    // so they finish and are saved even if this device goes away.
+    async function runTriggerOnServer(chaId: string, chatId: string | undefined, trigger: CoreTriggerRequest) {
+        try {
+            await sendTrigger(chaId, chatId, trigger)
+        } catch (error) {
+            alertError(error)
+        }
+    }
+
     async function handleButtonTriggerWithin(event: UIEvent) {
         const currentChar = getCurrentCharacter()
         if(!currentChar){
@@ -351,6 +390,13 @@
         const triggerId = origin.getAttribute('risu-id')
         const btnEvent = origin.getAttribute('risu-btn')
         const triggerOrigin = getTriggerOrigin(currentChar)
+
+        if (useServerTriggers() && (triggerName || btnEvent)) {
+            await runTriggerOnServer(currentChar.chaId, triggerOrigin.chat?.id, triggerName ?
+                { kind: 'manual', key: triggerName, ...(triggerId ? { triggerId } : {}) } :
+                { kind: 'button', key: btnEvent })
+            return
+        }
 
         const triggerResult =
             triggerName ?
@@ -412,6 +458,12 @@
         }
 
         const triggerOrigin = getTriggerOrigin(currentChar)
+        if (useServerTriggers()) {
+            // The script gets the same JSON a local run would give it.
+            const sent = JSON.parse(JSON.stringify(data)) as Record<string, unknown>
+            await runTriggerOnServer(currentChar.chaId, triggerOrigin.chat?.id, { kind: 'form', key: formEvent, data: sent })
+            return
+        }
         const triggerResult = await runLuaInteractionTrigger('form', currentChar, formEvent, { data }, triggerOrigin.chat)
 
         if(triggerResult && setTriggerOriginChat(triggerOrigin, triggerResult.chat)) {

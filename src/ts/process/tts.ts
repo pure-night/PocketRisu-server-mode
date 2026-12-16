@@ -5,6 +5,7 @@ import { globalFetch, loadAsset } from "../globalApi.svelte";
 import { language } from "src/lang";
 import { sleep } from "../util";
 import { runVITS } from "./transformers";
+import { isCoreRuntime } from "../core/coreFlag";
 import {
     getTTSPreprocessors,
     getTTSPostprocessors,
@@ -14,6 +15,81 @@ import {
     type AfterTTSContext,
     type AfterTTSResult,
 } from "./ttsHooks";
+
+export type DeviceSynthesisTTSMode = 'webspeech' | 'vits'
+export type ExternalApiTTSMode = 'elevenlab' | 'VOICEVOX' | 'openai' | 'novelai' | 'huggingface' | 'gptsovits' | 'fishspeech'
+
+const DEVICE_SYNTHESIS_TTS_MODES = new Set<string>(['webspeech', 'vits'])
+const EXTERNAL_API_TTS_MODES = new Set<string>(['elevenlab', 'VOICEVOX', 'openai', 'novelai', 'huggingface', 'gptsovits', 'fishspeech'])
+
+export function isDeviceSynthesisTTSMode(mode: string | undefined): mode is DeviceSynthesisTTSMode {
+    return typeof mode === 'string' && DEVICE_SYNTHESIS_TTS_MODES.has(mode)
+}
+
+export function isExternalApiTTSMode(mode: string | undefined): mode is ExternalApiTTSMode {
+    return typeof mode === 'string' && EXTERNAL_API_TTS_MODES.has(mode)
+}
+
+export type CoreTtsDispatchPayload =
+    | {
+        kind: 'device'
+        ttsMode: DeviceSynthesisTTSMode
+        characterId: string
+        text: string
+        voice?: string
+    }
+    | {
+        kind: 'audio'
+        ttsMode: string
+        characterId: string
+        audio: ArrayBuffer
+        mimeType: string
+        volume?: number
+    }
+
+type CoreTtsHandler = (payload: CoreTtsDispatchPayload) => Promise<void> | void
+type CoreTtsErrorHandler = (error: string) => void
+type CoreTtsAvailabilityCheck = () => boolean
+
+let coreTtsHandler: CoreTtsHandler | null = null
+let coreTtsErrorHandler: CoreTtsErrorHandler | null = null
+let coreTtsAvailabilityCheck: CoreTtsAvailabilityCheck | null = null
+
+export function setCoreTtsHandlers(
+    handler: CoreTtsHandler | null,
+    onError: CoreTtsErrorHandler | null = null,
+    canDispatch: CoreTtsAvailabilityCheck | null = null,
+): () => void {
+    coreTtsHandler = handler
+    coreTtsErrorHandler = onError
+    coreTtsAvailabilityCheck = canDispatch
+    return () => {
+        if (coreTtsHandler === handler) coreTtsHandler = null
+        if (coreTtsErrorHandler === onError) coreTtsErrorHandler = null
+        if (coreTtsAvailabilityCheck === canDispatch) coreTtsAvailabilityCheck = null
+    }
+}
+
+function hasCoreTtsReceiver(): boolean {
+    if (!coreTtsHandler) return false
+    return coreTtsAvailabilityCheck ? coreTtsAvailabilityCheck() : true
+}
+
+function reportTtsError(message: string): void {
+    if (isCoreRuntime()) {
+        console.warn('[core] TTS error:', message)
+        coreTtsErrorHandler?.(message)
+        return
+    }
+    notifyError(message)
+}
+
+function toArrayBuffer(data: ArrayBuffer | Uint8Array): ArrayBuffer {
+    if (data instanceof Uint8Array) {
+        return data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength) as ArrayBuffer
+    }
+    return data
+}
 
 let sourceNode:AudioBufferSourceNode = null
 
@@ -65,16 +141,82 @@ async function runPostprocessorPipeline(
     return { audio: currentAudio, mimeType: currentMime, skip: false };
 }
 
-async function playAudio(audio: ArrayBuffer, mimeType: string, ctx: { ttsMode: string; characterId: string }): Promise<void> {
+export async function playSynthesizedAudio(
+    audio: ArrayBuffer, _mimeType: string, volume?: number, canPlay?: () => boolean,
+): Promise<void> {
+    if (isCoreRuntime()) return
+    const audioContext = new AudioContext();
+    const decoded = await audioContext.decodeAudioData(audio.slice(0));
+    if (canPlay && !canPlay()) {
+        await audioContext.close()
+        return
+    }
+    sourceNode = audioContext.createBufferSource();
+    sourceNode.buffer = decoded;
+    if (volume !== undefined && Number.isFinite(volume) && volume !== 1.0) {
+        const gainNode = audioContext.createGain();
+        gainNode.gain.value = volume;
+        sourceNode.connect(gainNode);
+        gainNode.connect(audioContext.destination);
+    } else {
+        sourceNode.connect(audioContext.destination);
+    }
+    sourceNode.start();
+}
+
+export async function playDeviceSynthesizedTTS(
+    character: character | null | undefined,
+    ttsMode: DeviceSynthesisTTSMode,
+    text: string,
+    voice?: string,
+    canPlay?: () => boolean,
+): Promise<void> {
+    if (isCoreRuntime() || !text || (canPlay && !canPlay())) return
+    if (ttsMode === 'webspeech') {
+        if (typeof speechSynthesis !== 'undefined' && typeof SpeechSynthesisUtterance !== 'undefined') {
+            const utterThis = new SpeechSynthesisUtterance(text);
+            const voices = speechSynthesis.getVoices();
+            const preferredVoice = voice ?? character?.ttsSpeech
+            let voiceIndex = 0
+            for (let i = 0; i < voices.length; i++) {
+                if (voices[i].name === preferredVoice) {
+                    voiceIndex = i
+                }
+            }
+            if (voices[voiceIndex]) {
+                utterThis.voice = voices[voiceIndex]
+            }
+            speechSynthesis.speak(utterThis)
+        }
+        return
+    }
+    if (ttsMode === 'vits') {
+        await runVITS(text, character?.vits, canPlay)
+    }
+}
+
+async function playAudio(
+    audio: ArrayBuffer,
+    mimeType: string,
+    ctx: { ttsMode: string; characterId: string },
+    volume?: number,
+): Promise<void> {
     const processed = await runPostprocessorPipeline(audio, mimeType, ctx);
     if (processed.skip) return;
 
-    const audioContext = new AudioContext();
-    const decoded = await audioContext.decodeAudioData(processed.audio);
-    sourceNode = audioContext.createBufferSource();
-    sourceNode.buffer = decoded;
-    sourceNode.connect(audioContext.destination);
-    sourceNode.start();
+    if (isCoreRuntime()) {
+        await coreTtsHandler?.({
+            kind: 'audio',
+            ttsMode: ctx.ttsMode,
+            characterId: ctx.characterId,
+            audio: processed.audio,
+            mimeType: processed.mimeType,
+            ...(volume !== undefined ? { volume } : {}),
+        })
+        return
+    }
+
+    await playSynthesizedAudio(processed.audio, processed.mimeType, volume)
 }
 
 export async function sayTTS(character:character,text:string) {
@@ -84,8 +226,17 @@ export async function sayTTS(character:character,text:string) {
             character = v
         }
 
-        if(!text){
+        if(!character || !text){
             return
+        }
+
+        if (isCoreRuntime()) {
+            if (!character.ttsMode || character.ttsMode === 'none') {
+                return
+            }
+            if (!hasCoreTtsReceiver()) {
+                return
+            }
         }
     
         let db = getDatabase()
@@ -110,20 +261,31 @@ export async function sayTTS(character:character,text:string) {
         }
         text = beforeResult.ctx.text;
 
+        if (isCoreRuntime()) {
+            if (!hasCoreTtsReceiver()) {
+                return
+            }
+            if (!text.trim()) {
+                return
+            }
+            if (isDeviceSynthesisTTSMode(character.ttsMode)) {
+                await coreTtsHandler?.({
+                    kind: 'device',
+                    ttsMode: character.ttsMode,
+                    characterId: character.chaId,
+                    text,
+                    ...(character.ttsSpeech ? { voice: character.ttsSpeech } : {}),
+                })
+                return
+            }
+            if (!isExternalApiTTSMode(character.ttsMode)) {
+                return
+            }
+        }
+
         switch(character.ttsMode){
             case "webspeech":{
-                if(speechSynthesis && SpeechSynthesisUtterance){
-                    const utterThis = new SpeechSynthesisUtterance(text);
-                    const voices = speechSynthesis.getVoices();
-                    let voiceIndex = 0
-                    for(let i=0;i<voices.length;i++){
-                        if(voices[i].name === character.ttsSpeech){
-                            voiceIndex = i
-                        }
-                    }
-                    utterThis.voice = voices[voiceIndex]
-                    const speak = speechSynthesis.speak(utterThis)
-                }
+                await playDeviceSynthesizedTTS(character, 'webspeech', text)
                 break
             }
             case "elevenlab": {
@@ -144,7 +306,7 @@ export async function sayTTS(character:character,text:string) {
                     await playAudio(buffer, mimeType, { ttsMode: character.ttsMode ?? '', characterId: character.chaId })
                 }
                 else{
-                    notifyError(await da.text())
+                    reportTtsError(await da.text())
                 }
                 break
             }
@@ -175,7 +337,11 @@ export async function sayTTS(character:character,text:string) {
                     })
                     if (getVoice.status == 200 && getVoice.headers.get('content-type') === 'audio/wav'){
                         await playAudio(await getVoice.arrayBuffer(), 'audio/wav', { ttsMode: character.ttsMode ?? '', characterId: character.chaId })
+                    } else {
+                        reportTtsError(`VOICEVOX synthesis failed (${getVoice.status})`)
                     }
+                } else {
+                    reportTtsError(`VOICEVOX audio_query failed (${query.status})`)
                 }
                 break
             }
@@ -208,18 +374,18 @@ export async function sayTTS(character:character,text:string) {
     
                 if(res.ok){
                     try {
-                        const audio = Buffer.from(dat).buffer
+                        const audio = toArrayBuffer(dat instanceof Uint8Array ? dat : Buffer.from(dat))
                         await playAudio(audio, 'audio/mpeg', { ttsMode: character.ttsMode ?? '', characterId: character.chaId })
                     } catch (error) {
-                        notifyError(language.errors.httpError + `${error}`)
+                        reportTtsError(language.errors.httpError + `${error}`)
                     }
                 }
                 else{
                     if(dat.error && dat.error.message){                    
-                        notifyError((language.errors.httpError + `${dat.error.message}`))
+                        reportTtsError((language.errors.httpError + `${dat.error.message}`))
                     }
                     else{                    
-                        notifyError((language.errors.httpError + `${Buffer.from(res.data).toString()}`))
+                        reportTtsError((language.errors.httpError + `${Buffer.from(res.data).toString()}`))
                     }
                 }
                 break;
@@ -245,9 +411,9 @@ export async function sayTTS(character:character,text:string) {
                 });
 
                 if (response.ok) {
-                    await playAudio(response.data.buffer, 'audio/wav', { ttsMode: character.ttsMode ?? '', characterId: character.chaId })
+                    await playAudio(toArrayBuffer(response.data), 'audio/wav', { ttsMode: character.ttsMode ?? '', characterId: character.chaId })
                 } else {
-                    notifyError("Error fetching or decoding audio data");
+                    reportTtsError("Error fetching or decoding audio data");
                 }
                 break;
             }
@@ -275,7 +441,7 @@ export async function sayTTS(character:character,text:string) {
                         }
                     }
                     else if(response.status >= 400){
-                        notifyError(language.errors.httpError + `${await response.text()}`)
+                        reportTtsError(language.errors.httpError + `${await response.text()}`)
                         return
                     }
                     else if (response.status === 200) {
@@ -283,13 +449,13 @@ export async function sayTTS(character:character,text:string) {
                         const mimeType = response.headers.get('content-type') || 'audio/wav'
                         await playAudio(buffer, mimeType, { ttsMode: character.ttsMode ?? '', characterId: character.chaId })
                     } else {
-                        notifyError("Error fetching or decoding audio data");
+                        reportTtsError("Error fetching or decoding audio data");
                     }
                     return
                 }
             }
             case 'vits':{
-                await runVITS(text, character.vits)
+                await playDeviceSynthesizedTTS(character, 'vits', text)
                 break;
             }
             case 'gptsovits':{
@@ -358,26 +524,7 @@ export async function sayTTS(character:character,text:string) {
                     const mimeType = 'audio/wav'
                     const hookCtx = { ttsMode: character.ttsMode ?? '', characterId: character.chaId }
                     const volume = character.gptSoVitsConfig.volume
-                    if (volume !== undefined && volume !== 1.0) {
-                        // Volume != 1.0 requires a GainNode in the graph, so we can't
-                        // route through playAudio directly. Run the postprocessor
-                        // pipeline first to honor plugin hooks consistently, then
-                        // build the gain-enabled graph with the final bytes.
-                        const processed = await runPostprocessorPipeline(response.data.buffer, mimeType, hookCtx)
-                        if (!processed.skip) {
-                            const audioContext = new AudioContext();
-                            const decoded = await audioContext.decodeAudioData(processed.audio);
-                            sourceNode = audioContext.createBufferSource();
-                            sourceNode.buffer = decoded;
-                            const gainNode = audioContext.createGain();
-                            gainNode.gain.value = volume;
-                            sourceNode.connect(gainNode);
-                            gainNode.connect(audioContext.destination);
-                            sourceNode.start();
-                        }
-                    } else {
-                        await playAudio(response.data.buffer, mimeType, hookCtx)
-                    }
+                    await playAudio(toArrayBuffer(response.data), mimeType, hookCtx, volume)
                 } else {
                     const textBuffer: Uint8Array = response.data.buffer
                     const text = Buffer.from(textBuffer).toString('utf-8')
@@ -416,7 +563,7 @@ export async function sayTTS(character:character,text:string) {
                 console.log(response)
 
                 if (response.ok) {
-                    await playAudio(response.data.buffer, 'audio/mpeg', { ttsMode: character.ttsMode ?? '', characterId: character.chaId })
+                    await playAudio(toArrayBuffer(response.data), 'audio/mpeg', { ttsMode: character.ttsMode ?? '', characterId: character.chaId })
                 } else {
                     const textBuffer: Uint8Array = response.data.buffer
                     const text = Buffer.from(textBuffer).toString('utf-8')
@@ -426,7 +573,7 @@ export async function sayTTS(character:character,text:string) {
             }
         }
     } catch (error) {
-        notifyError(`TTS Error: ${error}`)
+        reportTtsError(`TTS Error: ${error}`)
     }
 }
 

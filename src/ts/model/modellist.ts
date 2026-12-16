@@ -14,9 +14,7 @@ import { AnthropicModels } from './providers/anthropic'
 import { GoogleModels } from './providers/google'
 import { fetchNative } from "../globalApi.svelte"
 import { DBState } from "../stores.svelte"
-import { customProviderStore, pluginV2 } from "../plugins/plugins.svelte"
-import { get } from "svelte/store"
-import { customV3ProviderMetaStore } from "../plugins/apiV3/v3.svelte"
+import { pluginModels } from "../plugins/pluginProviders.svelte"
 
 // Re-export types for backwards compatibility
 export { LLMFlags, LLMProvider, LLMFormat, LLMTokenizer, ProviderNames, OpenAIParameters, ClaudeParameters }
@@ -754,7 +752,7 @@ export function getModelInfo(id?: string | null): LLMModel{
     }
 
     if(id.startsWith('pluginmodel:::')){
-        const pluginModel = customV3ProviderMetaStore.find(model => model.id === id)
+        const pluginModel = pluginModels().find(model => model.id === id)
         if(pluginModel){
             return pluginModel
         }
@@ -789,7 +787,7 @@ export function getModelList<T extends boolean>(arg:{
     }
     const pluginGroup: GetModelListGroup = {
         providerName: 'Plugins',
-        models: customV3ProviderMetaStore
+        models: pluginModels()
     }
 
     if(arg.groupedByProvider){
@@ -821,9 +819,7 @@ export function getModelList<T extends boolean>(arg:{
         return group as any
     }
     else{
-        for(const model of pluginGroup.models){
-            models.push(model)
-        }
+        models = models.concat(pluginGroup.models)
     }
 
     return models as any

@@ -35,6 +35,8 @@ import { pluginV2 } from "../plugins/plugins.svelte";
 import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
 import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
 import { writeContinuedMessage } from "./continueMessage";
+import { notifyGenerationComplete } from "../notificationSound";
+import { isCoreRuntime } from "../core/coreFlag";
 
 export interface OpenAIChat{
     role: 'system'|'user'|'assistant'|'function'
@@ -93,10 +95,6 @@ export interface requestTokenPart{
 
 export { doingChat, chatProcessStage } from "./generationState"
 
-// 403 (not loopback) and 503 (not a Termux environment) cannot change within
-// a session, so remember the verdict instead of probing on every response.
-let termuxNotifyUnavailable = false
-
 export let requestTokenParts:{[key:string]:requestTokenPart[]} = {}
 export let previewFormated:OpenAIChat[] = []
 export let previewBody:string = ''
@@ -131,10 +129,14 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     chatAdditonalTokens?:number,
     signal?:AbortSignal,
     continue?:boolean,
+    continueInputId?:string,
     usedContinueTokens?:number,
     preview?:boolean
     previewPrompt?:boolean
     responseStartedAt?:number
+    onGenerationError?:(error:string) => void
+    onOutputMessage?:(id:string) => void
+    onGenerationComplete?:(info:{ elapsedMs:number, character:string }) => void
 } = {}):Promise<boolean> {
 
     chatProcessStage.set(0)
@@ -194,6 +196,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
     }
 
     function throwError(error:string){
+        arg.onGenerationError?.(error)
         if(!DBState?.db?.inlayErrorResponse){
             alertError(error)
             return
@@ -292,10 +295,14 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         }
     }
 
-    DBState.db.statics.messages += 1
+    if (!arg.preview && !arg.previewPrompt) {
+        DBState.db.statics.messages += 1
+    }
     selectedChar = get(selectedCharID)
     const nowChatroom = DBState.db.characters[selectedChar]
-    nowChatroom.lastInteraction = Date.now()
+    if (!arg.preview && !arg.previewPrompt) {
+        nowChatroom.lastInteraction = Date.now()
+    }
     selectedChat = nowChatroom.chatPage
     // The indices above address DBState.db for the rest of this send. A save
     // conflict rebase may replace the database (and reorder characters) while
@@ -1642,6 +1649,14 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             msgIndex -= 1
             const outputMessage = DBState.db.characters[selectedChar].chats[selectedChat].message[msgIndex]
             prefix = outputMessage.data
+            // A manual continuation can start in its own empty-input row. As
+            // in the non-streaming path, turn only that row into the reply.
+            if(arg.continueInputId && outputMessage.chatId === arg.continueInputId){
+                writeContinuedMessage(DBState.db.characters[selectedChar].chats[selectedChat].message, msgIndex, {
+                    role: 'char', data: prefix, saying: currentChar.chaId,
+                    time: Date.now(), generationInfo, promptInfo,
+                }, generationId)
+            }
         }
         else{
             DBState.db.characters[selectedChar].chats[selectedChat].message.push({
@@ -1839,7 +1854,8 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         currentChat = DBState.db.characters[selectedChar].chats[selectedChat]
         const listenerMessageIndex = findMessageIndexByChatId(currentChat, outputMessageId)
         await runChatOutputListeners(currentChar, currentChat, selectedChar, selectedChat, listenerMessageIndex)
-        if(DBState.db.ttsAutoSpeech){
+        if (outputMessageId) arg.onOutputMessage?.(outputMessageId)
+        if(DBState.db.ttsAutoSpeech && !abortSignal.aborted){
             await sayTTS(currentChar, result)
         }
     }
@@ -1907,7 +1923,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 mrerolls.push(result)
             }
             DBState.db.characters[selectedChar].reloadKeys += 1
-            if(DBState.db.ttsAutoSpeech){
+            if(DBState.db.ttsAutoSpeech && !abortSignal.aborted){
                 await sayTTS(currentChar, result)
             }
         }
@@ -1926,6 +1942,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         if(outputMessageId){
             outputMessageIndex = findMessageIndexByChatId(currentChat, outputMessageId)
             await runChatOutputListeners(currentChar, currentChat, selectedChar, selectedChat, outputMessageIndex)
+            arg.onOutputMessage?.(outputMessageId)
         }
     }
 
@@ -1944,6 +1961,9 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         endGeneration(genKey, { keepPendingAbort: true, generationId })
         return await sendChat(chatProcessIndex, {
             responseStartedAt,
+            onGenerationError: arg.onGenerationError,
+            onOutputMessage: arg.onOutputMessage,
+            onGenerationComplete: arg.onGenerationComplete,
             chatAdditonalTokens: arg.chatAdditonalTokens,
             continue: true,
             signal: abortSignal,
@@ -1992,54 +2012,24 @@ async function runSendChat(chatProcessIndex = -1,arg:{
         endGeneration(genKey, { keepPendingAbort: true, generationId })
         return await sendChat(chatProcessIndex, {
             responseStartedAt,
+            onGenerationError: arg.onGenerationError,
+            onOutputMessage: arg.onOutputMessage,
+            onGenerationComplete: arg.onGenerationComplete,
             signal: abortSignal
         })
     }
 
-    if(DBState.db.notification){
-        void (async () => {
-            let termuxNotified = false
+    const completionInfo = {
+        elapsedMs: Math.max(0, Math.round(performance.now() - responseStartedAt)),
+        character: currentChar?.name ?? ''
+    }
+    arg.onGenerationComplete?.(completionInfo)
 
-            if(!termuxNotifyUnavailable){
-                try {
-                    const elapsedMs = performance.now() - responseStartedAt
-                    const response = await fetch('/api/termux-notify', {
-                        method: 'POST',
-                        headers: {
-                            'Content-Type': 'application/json',
-                            'risu-auth': await forageStorage.createAuth()
-                        },
-                        body: JSON.stringify({
-                            elapsedMs,
-                            character: currentChar?.name ?? ''
-                        })
-                    })
-
-                    if(response.status === 403 || response.status === 503){
-                        termuxNotifyUnavailable = true
-                    }
-                    termuxNotified = response.ok
-                } catch {}
-            }
-
-            if(termuxNotified){
-                return
-            }
-
-            try {
-                const permission = await Notification.requestPermission()
-                if(permission === 'granted'){
-                    const noti = new Notification('Risuai', {
-                        body: result
-                    })
-                    noti.onclick = () => {
-                        window.focus()
-                    }
-                }
-            } catch (error) {
-
-            }
-        })()
+    if(DBState.db.notification && !isCoreRuntime()){
+        void notifyGenerationComplete({
+            ...completionInfo,
+            body: result
+        })
     }
 
     if(req.special){
@@ -2086,46 +2076,48 @@ async function runSendChat(chatProcessIndex = -1,arg:{
             }
 
             if(DBState.db.emotionProcesser === 'embedding'){
-                const hypaProcesser = new HypaProcesser()
-                await hypaProcesser.addText(emotionList.map((v) => 'emotion:' + v))
-                let searched = (await hypaProcesser.similaritySearchScored(result)).map((v) => {
-                    v[0] = v[0].replace("emotion:",'')
-                    return v
-                })
-
-                //give panaltys
-                for(let i =0;i<tempEmotion.length;i++){
-                    const emo = tempEmotion[i]
-                    //give panalty index
-                    const index = searched.findIndex((v) => {
-                        return v[0] === emo[0]
+                try {
+                    const hypaProcesser = new HypaProcesser()
+                    await hypaProcesser.addText(emotionList.map((v) => 'emotion:' + v))
+                    let searched = (await hypaProcesser.similaritySearchScored(result)).map((v) => {
+                        v[0] = v[0].replace("emotion:",'')
+                        return v
                     })
 
-                    const modifier = ((5 - ((tempEmotion.length - (i + 1))))) / 200
+                    //give panaltys
+                    for(let i =0;i<tempEmotion.length;i++){
+                        const emo = tempEmotion[i]
+                        //give panalty index
+                        const index = searched.findIndex((v) => {
+                            return v[0] === emo[0]
+                        })
 
-                    if(index !== -1){
-                        searched[index][1] -= modifier
+                        const modifier = ((5 - ((tempEmotion.length - (i + 1))))) / 200
+
+                        if(index !== -1){
+                            searched[index][1] -= modifier
+                        }
                     }
-                }
 
-                //make a sorted array by score
-                const emoresult = searched.sort((a,b) => {
-                    return b[1] - a[1]
-                }).map((v) => {
-                    return v[0]
-                })
+                    //make a sorted array by score
+                    const emoresult = searched.sort((a,b) => {
+                        return b[1] - a[1]
+                    }).map((v) => {
+                        return v[0]
+                    })
 
-                for(const emo of currentEmotion){
-                    if(emo[0] === emoresult[0]){
-                        const emos:[string, string,number] = [emo[0], emo[1], Date.now()]
-                        tempEmotion.push(emos)
-                        charemotions[currentChar.chaId] = tempEmotion
-                        CharEmotion.set(charemotions)
-                        break
+                    for(const emo of currentEmotion){
+                        if(emo[0] === emoresult[0]){
+                            const emos:[string, string,number] = [emo[0], emo[1], Date.now()]
+                            tempEmotion.push(emos)
+                            charemotions[currentChar.chaId] = tempEmotion
+                            CharEmotion.set(charemotions)
+                            break
+                        }
                     }
+                } catch (err) {
+                    notifyError(`Emotion processing error: ${err instanceof Error ? err.message : err}`)
                 }
-
-                
 
                 if (realChatId) clearPendingSend(realChatId)
                 return true
@@ -2253,7 +2245,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 
 
         }
-        else if(currentChar.viewScreen === 'imggen'){
+        else if(currentChar.viewScreen === 'imggen' && !abortSignal.aborted){
             const msgs = DBState.db.characters[selectedChar].chats[selectedChat].message
             let msgStr = ''
             for(let i = (msgs.length - 1);i>=0;i--){
@@ -2266,8 +2258,11 @@ async function runSendChat(chatProcessIndex = -1,arg:{
                 }
             }
 
-
-            await stableDiff(currentChar, msgStr)
+            try {
+                await stableDiff(currentChar, msgStr)
+            } catch (err) {
+                notifyError(`Image generation error: ${err instanceof Error ? err.message : err}`)
+            }
         }
     }
 

@@ -448,6 +448,24 @@ describe('model-jobs', () => {
         expect(Array.isArray((await active.json()).jobs)).toBe(true)
     })
 
+    it('guards core generations but never offers their raw journals to browser recovery', async () => {
+        upstream.chunks = ['data: pre-processing text\n\n']
+        upstream.delayMs = 250
+        upstream.hang = false
+        const chatId = 'core-chat'
+        const { json: { jobId } } = await createJob({ chatId, kind: 'core' })
+        const list = async (filter: string) => {
+            const res = await fetch(`${base}/api/model-jobs?${filter}`, { headers: { 'risu-auth': AUTH_TOKEN } })
+            return (await res.json()).jobs.map((j: { id: string }) => j.id)
+        }
+        expect((await createJob({ chatId })).status).toBe(409)
+        expect((await createJob({ chatId, kind: 'core' })).status).toBe(409)
+        expect(await list('active=1')).not.toContain(jobId)
+        expect(await list('active=1&kind=core')).toContain(jobId)
+        await waitForStatus(base, jobId, ['done'])
+        expect(await list('unclaimed=1')).not.toContain(jobId)
+    })
+
     it('aux jobs skip the per-chat guard and never appear in the active list', async () => {
         upstream.chunks = ['data: long\n\n']
         upstream.delayMs = 20

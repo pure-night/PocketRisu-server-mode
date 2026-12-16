@@ -284,6 +284,21 @@ describe('reactivated characters whose chat bodies only the archive rows hold', 
         expect(db.characters.find((c: any) => c.chaId === 'other').chats[0].message).toEqual([{ role: 'user', data: 'other' }])
     })
 
+    it('rejects metadata-only saves without replacing the last full chat', async () => {
+        await seedDb(liveWithStubs([]))
+        const url = `${base}/api/chat-content/other/0`
+        const headers = { ...authHeaders(), 'content-type': 'application/json', 'x-chat-id': 'o1' }
+        for (const payload of [{ _stub: true }, { _placeholder: true, message: [] }, { modules: [] }]) {
+            const res = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ id: 'o1', ...payload }) })
+            expect(res.status).toBe(400)
+        }
+        const opened = await fetch(url, { headers })
+        const original = utils.normalizeJSON(await utils.decodeRisuSave(Buffer.from(await opened.arrayBuffer())))
+        expect(original.message).toEqual([{ role: 'user', data: 'other' }])
+        const cleared = await fetch(url, { method: 'POST', headers, body: JSON.stringify({ id: 'o1', message: [] }) })
+        expect(cleared.status).toBe(200)
+    })
+
     it('the debounced persist after a chat save restores them too, instead of aborting', async () => {
         // Disk first holds the stub with no row yet, as an older build left it.
         await seedDb(liveWithStubs([{ id: 'c1', name: 'One', _stub: true }]))

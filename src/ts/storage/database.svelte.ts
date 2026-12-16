@@ -26,6 +26,8 @@ import { isChatStub } from './chatStub';
 export let appVer = "2026.2.291" //<APP_VERSION_POINT>
 export let webAppSubVer = ''
 export const nodeOnlyVer: string = typeof __APP_VERSION__ !== 'undefined' ? __APP_VERSION__ : '0.0.0'
+// Server mode build on top of the PocketRisu base version, shown as 1.19.0.1.
+export const serverModeVer: string = `${nodeOnlyVer}.${typeof __SERVER_MODE_BUILD__ !== 'undefined' ? __SERVER_MODE_BUILD__ : 0}`
 
 export type StreamingDisplayOptimizationMode = 'off'|'balanced'|'strong'
 
@@ -1669,9 +1671,7 @@ export interface Database{
     // the character manager still lists them). chaIds, kept at DB level so
     // the flag survives deactivation and never rides along in .charx exports.
     nodeOnlyHiddenCharacterIds?:string[]
-    // Reopen the last active character on boot instead of landing on Home.
-    // Default OFF — an unexpected jump into a chat surprises users who open
-    // the app to browse. Toggled in accessibility settings (Others tab).
+    // Legacy device-local restore. Node boots use the shared active chat.
     nodeOnlyRestoreLastChat?:boolean
     // Delete unreferenced assets/* on boot (cleanChunks). Default OFF: the
     // reference walker deleting an asset it simply didn't know about is

@@ -11,7 +11,7 @@ export class AutoStorage{
 
     realStorage:NodeStorage
 
-    async setItem(key:string, value:Uint8Array, etag?:string, options?: { saveDeadline?: boolean }):Promise<string|null> {
+    async setItem(key:string, value:Uint8Array, etag?:string, options?: { saveDeadline?: boolean; keepalive?: boolean }):Promise<string|null> {
         await this.realStorage.setItem(key, value, etag, options)
         return null
     }
@@ -78,6 +78,12 @@ export class AutoStorage{
     async claimWriterLock() {
         await this.Init()
         return this.realStorage.claimWriterLock()
+    }
+
+    /** The server still holds the database.bin revision this client has (see NodeStorage). */
+    async isDbUnchanged(): Promise<boolean> {
+        await this.Init()
+        return this.realStorage.isDbUnchanged()
     }
 
     /** Get the last known ETag for database.bin */

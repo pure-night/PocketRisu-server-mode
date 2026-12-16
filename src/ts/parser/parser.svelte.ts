@@ -1041,7 +1041,12 @@ export async function ParseMarkdown(
     charArg:(character|simpleCharacterArgument | string) = null,
     mode:'normal'|'back'|'pretranslate'|'notrim' = 'normal',
     chatID=-1,
-    cbsConditions:CbsConditions = {}
+    cbsConditions:CbsConditions = {},
+    display?: {
+        signal?: AbortSignal
+        lookup?: (input: string) => Promise<string | null>
+        capture?: (input: string, output: string) => void
+    }
 ) {
     let firstParsed = ''
     const additionalAssetMode = (mode === 'back') ? 'back' : 'normal'
@@ -1059,7 +1064,10 @@ export async function ParseMarkdown(
     }
 
     if(char){
-        data = (await processScriptFull(char, data, 'editdisplay', chatID, cbsConditions)).data
+        display?.signal?.throwIfAborted()
+        const cached = display?.lookup ? await display.lookup(data) : null
+        data = cached ?? (await processScriptFull(char, data, 'editdisplay', chatID, cbsConditions, display?.signal)).data
+        display?.capture?.(firstParsed, data)
     }
 
     if(firstParsed !== data && char){

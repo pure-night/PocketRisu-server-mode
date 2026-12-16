@@ -164,6 +164,8 @@ function createModelJobs(opts = {}) {
     //
     // `kind`: 'main' = a chat generation. Its journal decodes to a chat message,
     // so it participates in boot recovery and the per-chat single-job guard.
+    // 'core' has the same guard, but only the core can save its post-processed
+    // reply. Never offer its raw journal to browser recovery.
     // 'aux' = a pipeline side request (translate / memory summarization / …)
     // riding the job transport ONLY for its reconnectable stream: relay-only,
     // excluded from recovery lists (its journal is NOT a chat message) and from
@@ -240,7 +242,7 @@ function createModelJobs(opts = {}) {
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
     `);
     const stmtGet = db.prepare(`SELECT * FROM model_jobs WHERE id = ?`);
-    const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind = 'main' LIMIT 1`);
+    const stmtRunningForChat = db.prepare(`SELECT id, generation_id FROM model_jobs WHERE chat_id = ? AND status = 'running' AND kind IN ('main', 'core') LIMIT 1`);
     const stmtSetUpstream = db.prepare(`UPDATE model_jobs SET upstream_status = ?, content_type = ? WHERE id = ?`);
     const stmtFinalize = db.prepare(`UPDATE model_jobs SET status = ?, error = ?, ended_at = ?, bytes = ? WHERE id = ?`);
     const stmtClaim = db.prepare(`UPDATE model_jobs SET claimed = 1 WHERE id = ?`);
@@ -248,7 +250,7 @@ function createModelJobs(opts = {}) {
     // Recovery views are MAIN-only: an aux journal is not a chat message, so
     // recovering it would insert garbage into a chat (the failure mode the
     // Gemini-cache fetch split fixed — see the design note §8-2).
-    const stmtListActive = db.prepare(`SELECT * FROM model_jobs WHERE status = 'running' AND kind = 'main' ORDER BY created_at DESC`);
+    const stmtListActive = db.prepare(`SELECT * FROM model_jobs WHERE status = 'running' AND kind = ? ORDER BY created_at DESC`);
     // Oldest first: recovery appends each job's message to the chat in the order
     // returned, so newest-first would insert a later reply above an earlier one
     // when more than one unclaimed job piled up for the same chat.
@@ -274,7 +276,7 @@ function createModelJobs(opts = {}) {
     // recovered yet (e.g. offline for a week) is kept until the overflow cap
     // evicts it. Claimed rows, aux jobs and aborted jobs expire by age.
     const stmtTerminalExpired = db.prepare(`
-        SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted') AND (claimed = 1 OR kind = 'aux' OR status = 'aborted') AND ended_at < ?
+        SELECT id FROM model_jobs WHERE status IN ('done', 'failed', 'aborted') AND (claimed = 1 OR kind != 'main' OR status = 'aborted') AND ended_at < ?
     `);
     const stmtPendingUpsert = db.prepare(`
         INSERT INTO pending_sends (chat_id, generation_id, created_at) VALUES (?, ?, ?)
@@ -359,11 +361,11 @@ function createModelJobs(opts = {}) {
 
     // Only the two recovery views exist — there is no list-all (no client needs
     // it, and it would enumerate every retained job).
-    function listJobs(filter) {
+    function listJobs(filter, kind = 'main') {
         if (filter !== 'active' && filter !== 'unclaimed') {
             return null;
         }
-        const rows = filter === 'active' ? stmtListActive.all() : stmtListUnclaimed.all();
+        const rows = filter === 'active' ? stmtListActive.all(kind) : stmtListUnclaimed.all();
         return rows.map((row) => rowToJson(row, activeJobs.get(row.id)));
     }
 
@@ -505,11 +507,11 @@ function createModelJobs(opts = {}) {
         if (arg.body !== undefined && arg.body !== null && typeof arg.body !== 'string') {
             return { error: 'Body must be a string', httpStatus: 400 };
         }
-        const kind = arg.kind === 'aux' ? 'aux' : 'main';
+        const kind = arg.kind === 'aux' || arg.kind === 'core' ? arg.kind : 'main';
         // Per-chat single-job guard — one active generation per chat, enforced
         // server-side at creation time (design §3 "중단"). Main jobs only: aux
         // side requests share the send's chat but are not generations.
-        if (kind === 'main') {
+        if (kind !== 'aux') {
             const running = stmtRunningForChat.get(chatId);
             if (running) {
                 // jobId + generationId let the client tell "my own job from a
@@ -700,7 +702,7 @@ function createModelJobs(opts = {}) {
         app.get('/api/model-jobs', async (req, res) => {
             if (!await auth(req, res)) return;
             const filter = req.query.active ? 'active' : req.query.unclaimed ? 'unclaimed' : null;
-            const jobs = listJobs(filter);
+            const jobs = listJobs(filter, req.query.kind === 'core' ? 'core' : 'main');
             if (!jobs) {
                 res.status(400).send({ error: 'active=1 or unclaimed=1 filter is required' });
                 return;

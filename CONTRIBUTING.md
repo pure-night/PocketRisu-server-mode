@@ -1,49 +1,51 @@
-# Contributing to PocketRisu
+# Contributing to PocketRisu Server Mode
 
 [한국어](#한국어)
 
-Thank you for helping PocketRisu. This page explains how issues and pull requests are handled, so you know what to expect before you spend time on a change.
+This repository is a fork of [PocketRisu](https://github.com/PocketRisu/PocketRisu) reworked into server mode. It follows PocketRisu releases and keeps its own changes small, so please check where a change belongs before you start.
 
-## Before you start
+## Where to report
 
-- **Bug reports** — include the PocketRisu version, how you installed it (portable, Docker, Termux, source), the browser/device you access it from, whether you connect remotely (Tailscale, tunnel, …), and any browser console or server log lines around the problem.
-- **Larger changes** — for new features, storage/format changes, or anything that touches many files, please open an issue first so we can agree on the direction. Small fixes and translations can go straight to a pull request.
+- **Server mode problems** — generation, plugins, or saving that behave differently because work runs in the server core: open an issue here.
+- **Problems that also happen in the original PocketRisu** — report them to [PocketRisu](https://github.com/PocketRisu/PocketRisu/issues). Fixes made there reach this fork when the next release is merged.
 
-## How pull requests are handled
+When reporting, include the version shown on the home screen (for example `1.19.0.1`), how you run it (Docker, direct), how you connect (reverse proxy, Tailscale, …), the client device and browser, and any server log or browser console lines around the problem.
 
-- **Merged as is** — focused bug fixes, translations, documentation, and other clear changes are merged with your authorship kept. We may squash the commits or tidy the title, and add follow-up commits ourselves (tests, small adjustments) instead of asking you for another round.
-- **Reworked by us** — when a change affects data compatibility, the storage format, or a large part of the code, we may re-implement the idea to fit the codebase's conventions instead of merging the branch. When we do, we credit you: a `Co-authored-by:` trailer on the commit, a mention in the release notes, and a comment on your pull request linking the commit that landed it.
-- **Not taken** — if a change does not fit the project's direction, we close it with the reason.
+## Pull requests
+
+- Open pull requests against the `server-mode` branch.
+- For larger changes, open an issue first so we can agree on the direction.
 
 ## What we look for
 
-- **Node.js only.** PocketRisu runs as a Node.js server and is used from a browser, often remotely on a phone. Please don't add branches for Tauri, Capacitor, or the hosted web version.
-- **Existing data stays readable.** Users update with their `save` folder in place and move data with `.bin` backups. A change must keep existing save folders and backups working, including backups from upstream RisuAI, and PocketRisu backups must stay importable by upstream RisuAI.
-- **Small upstream diff.** Avoid restructuring code that mirrors upstream RisuAI unless the change needs it.
-- **Checks pass.** Use `pnpm` (not npm). Run `pnpm run check` and `pnpm test` before opening the pull request.
-- **Target branch.** Open pull requests against `develop` when possible; `main` holds the latest release.
+- **Server only.** Work that server mode moved to the core stays there. Do not add a path that runs it in the browser instead when the core is unavailable.
+- **Same results as the original.** Apart from where it runs, a feature should behave like the original PocketRisu. If it cannot, document the difference in `docs/server-mode/decisions.md`.
+- **Existing data stays readable.** Do not change the save format. Users must be able to move between this fork and the original PocketRisu with the same save folder and backups.
+- **Small difference from PocketRisu.** Change upstream code only where server mode needs it, so new PocketRisu releases can be merged.
+- **Checks pass.** Use `pnpm`. Run `pnpm run check` and `pnpm test` (client and server tests) before opening the pull request.
 
 ---
 
 ## 한국어
 
-PocketRisu에 기여해 주셔서 감사합니다. 변경에 시간을 쓰기 전에 이슈와 PR이 어떻게 처리되는지 알 수 있도록 정리한 문서입니다.
+이 저장소는 [PocketRisu](https://github.com/PocketRisu/PocketRisu)를 서버 모드로 바꾼 fork입니다. 원본 릴리스를 따라가면서 자체 변경 사항은 작게 유지하고 있으므로, 작업을 시작하기 전에 어느 쪽에 맞는 변경인지 먼저 확인해 주시기 바랍니다.
 
-### 시작하기 전에
+### 이슈를 남길 곳
 
-- **버그 제보** — PocketRisu 버전, 설치 방식(포터블·Docker·Termux·소스), 접속하는 브라우저/기기, 원격 접속 여부(Tailscale, 터널 등), 문제 전후의 브라우저 콘솔이나 서버 로그를 함께 적어 주세요.
-- **큰 변경** — 새 기능, 저장 구조·포맷 변경, 여러 파일에 걸친 변경은 먼저 이슈로 방향을 맞춰 주세요. 작은 수정과 번역은 바로 PR을 보내셔도 됩니다.
+- **서버 모드 문제** — 처리가 서버 코어에서 실행되면서 생성, 플러그인, 저장이 다르게 동작하는 경우에는 이 저장소에 이슈를 등록합니다.
+- **원본 PocketRisu에서도 발생하는 문제** — [PocketRisu](https://github.com/PocketRisu/PocketRisu/issues)에 제보합니다. 원본에서 수정되면 다음 릴리스를 병합할 때 이 fork에도 반영됩니다.
 
-### PR 처리 방식
+제보할 때는 홈 화면의 버전(예: `1.19.0.1`), 실행 방식(Docker, 직접 실행), 접속 방식(리버스 프록시, Tailscale 등), 클라이언트 기기와 브라우저, 문제 발생 전후의 서버 로그나 브라우저 콘솔 로그를 함께 남겨 주시기 바랍니다.
 
-- **그대로 머지** — 범위가 분명한 버그 수정, 번역, 문서 등은 작성자 정보를 유지한 채 머지합니다. 커밋을 하나로 합치거나 제목을 다듬을 수 있고, 테스트나 작은 보완은 다시 요청하지 않고 저희가 후속 커밋으로 처리합니다.
-- **저희가 다시 구현** — 데이터 호환성이나 저장 구조, 코드의 넓은 범위에 영향을 주는 변경은 브랜치를 머지하는 대신 코드베이스 관례에 맞춰 아이디어를 다시 구현할 수 있습니다. 이 경우 반드시 크레딧을 남깁니다: 커밋의 `Co-authored-by:`, 릴리즈 노트 언급, 그리고 반영된 커밋 링크를 PR에 코멘트로 남깁니다.
-- **반영하지 않음** — 프로젝트 방향과 맞지 않으면 사유를 남기고 닫습니다.
+### PR
+
+- PR은 `server-mode` 브랜치로 보냅니다.
+- 규모가 큰 변경은 먼저 이슈를 통해 방향을 맞춥니다.
 
 ### 기준
 
-- **Node.js 전용.** PocketRisu는 Node.js 서버로 실행하고 브라우저(주로 휴대폰 원격 접속)로 사용합니다. Tauri·Capacitor·웹 버전용 분기는 추가하지 말아 주세요.
-- **기존 데이터는 계속 읽혀야 합니다.** 사용자는 `save` 폴더를 둔 채 업데이트하고, `.bin` 백업으로 데이터를 옮깁니다. 기존 save 폴더와 백업(원본 RisuAI 백업 포함)이 그대로 동작해야 하고, PocketRisu 백업은 원본 RisuAI에서도 가져올 수 있어야 합니다.
-- **업스트림과의 차이는 작게.** 원본 RisuAI와 같은 구조의 코드는 꼭 필요할 때만 재구성해 주세요.
-- **검사 통과.** npm 대신 `pnpm`을 사용하고, PR 전에 `pnpm run check`와 `pnpm test`를 실행해 주세요.
-- **대상 브랜치.** 가능하면 `develop`으로 PR을 열어 주세요. `main`은 최신 릴리즈입니다.
+- **서버에서만 실행합니다.** 서버 모드에서 코어로 옮긴 처리는 코어에만 둡니다. 코어가 없을 때 브라우저에서 대신 실행하는 경로는 추가하지 않습니다.
+- **결과는 원본과 같아야 합니다.** 실행 위치 외에는 원본 PocketRisu와 동일하게 동작해야 합니다. 그럴 수 없는 경우에는 `docs/server-mode/decisions.md`에 차이를 기록합니다.
+- **기존 데이터는 계속 읽혀야 합니다.** 저장 형식을 바꾸지 않습니다. 같은 save 폴더와 백업으로 이 fork와 원본 PocketRisu를 오갈 수 있어야 합니다.
+- **원본과의 차이는 작게 유지합니다.** 원본 코드는 서버 모드에 필요한 곳만 수정하여 원본의 새 릴리스를 병합할 수 있게 합니다.
+- **검사를 통과해야 합니다.** `pnpm`을 사용하며, PR을 올리기 전에 `pnpm run check`와 `pnpm test`(클라이언트 및 서버 테스트)를 실행합니다.

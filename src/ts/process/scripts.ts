@@ -11,6 +11,7 @@ import { getModuleAssets, getModuleRegexScripts, getModules } from "./modules";
 import { HypaProcesser } from "./memory/hypamemory";
 import { runLuaEditTrigger } from "./scriptings";
 import { pluginV2 } from "../plugins/plugins.svelte";
+import { awaitPluginCall, inputCallScopes } from "../plugins/apiV3/factory";
 import { runTrigger } from "./triggers";
 
 const dreg = /{{data}}/g
@@ -24,8 +25,8 @@ type pScript = {
     actions: string[]
 }
 
-export async function processScript(char:character, data:string, mode:ScriptMode, cbsConditions:CbsConditions = {}){
-    return (await processScriptFull(char, data, mode, -1, cbsConditions)).data
+export async function processScript(char:character, data:string, mode:ScriptMode, cbsConditions:CbsConditions = {}, signal?: AbortSignal){
+    return (await processScriptFull(char, data, mode, -1, cbsConditions, signal)).data
 }
 
 export function exportRegex(s?:customscript[]){
@@ -106,10 +107,11 @@ export function resetScriptCache(){
     processScriptCache = new Map()
 }
 
-export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}){
+export async function processScriptFull(char:character|simpleCharacterArgument, data:string, mode:ScriptMode, chatID = -1, cbsConditions:CbsConditions = {}, signal?: AbortSignal){
     let db = getDatabase()
     let emoChanged = false
     data = await runLuaEditTrigger(char, mode, data, { index:chatID })
+    signal?.throwIfAborted()
 
     if(mode === 'editdisplay'){
         const currentChar = getCurrentCharacter()
@@ -133,9 +135,16 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
 
     if(pluginV2[mode].size > 0){
         for(const plugin of pluginV2[mode]){
-            const res = await plugin(data)
-            if(res !== null && res !== undefined){
-                data = res
+            const finish = mode === 'editinput' && signal ? inputCallScopes.get(plugin)?.() : undefined
+            try {
+                const call = plugin(data)
+                const res = signal ? await awaitPluginCall(call, signal) : await call
+                signal?.throwIfAborted()
+                if(res !== null && res !== undefined){
+                    data = res
+                }
+            } finally {
+                if (finish) await finish(signal?.aborted === true)
             }
         }
     }
@@ -147,6 +156,7 @@ export async function processScriptFull(char:character|simpleCharacterArgument, 
         data,
         ...scripts.filter((script) => script.type === mode).flatMap((script) => [script.in, script.out]),
     ])
+    signal?.throwIfAborted()
     data = risuChatParser(data, { chatID: chatID, cbsConditions })
     const hash = generateScriptCacheKey(scripts, data, mode, chatID, cbsConditions)
     const cached = getScriptCache(hash)

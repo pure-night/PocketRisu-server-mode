@@ -5,7 +5,8 @@
 // the default sound. Resolution and playback are centralized here so the chat
 // and translator call sites stay one-liners.
 
-import { getFileSrc } from './globalApi.svelte'
+import { forageStorage, getFileSrc } from './globalApi.svelte'
+import { isCoreRuntime } from './core/coreFlag'
 
 import sendSound from '../etc/send.mp3'
 import announce from '../etc/sounds/announce.mp3'
@@ -64,12 +65,78 @@ function resolveVolume(volume?: number): number {
 
 /** Fire-and-forget notification sound (message/translation complete). */
 export async function playNotificationSound(value: string | undefined, volume?: number) {
+    if (isCoreRuntime()) return
     try {
         const audio = new Audio(await resolveSoundUrl(value))
         audio.volume = resolveVolume(volume)
         audio.play().catch(() => {})
     } catch {
         // ignore playback failures (autoplay policy, missing asset, etc.)
+    }
+}
+
+export interface GenerationCompleteNotification {
+    elapsedMs: number
+    character: string
+    body: string
+}
+
+let termuxNotifyUnavailable = false
+
+export function resetTermuxNotifyStateForTest() {
+    termuxNotifyUnavailable = false
+}
+
+/**
+ * Device-side completion notification matching PocketRisu's original priority:
+ * Termux server notification first (caching 403/503 unavailability), then
+ * Web Notification API fallback. Never runs inside the headless core runtime.
+ */
+export async function notifyGenerationComplete(info: GenerationCompleteNotification): Promise<void> {
+    if (isCoreRuntime()) return
+    let termuxNotified = false
+
+    if (!termuxNotifyUnavailable) {
+        try {
+            const response = await fetch('/api/termux-notify', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'risu-auth': await forageStorage.createAuth(),
+                },
+                body: JSON.stringify({
+                    elapsedMs: info.elapsedMs,
+                    character: info.character,
+                }),
+            })
+
+            if (response.status === 403 || response.status === 503) {
+                termuxNotifyUnavailable = true
+            }
+            termuxNotified = response.ok
+        } catch {}
+    }
+
+    if (termuxNotified) {
+        return
+    }
+
+    if (typeof Notification === 'undefined') {
+        return
+    }
+
+    try {
+        const permission = await Notification.requestPermission()
+        if (permission === 'granted') {
+            const noti = new Notification('Risuai', {
+                body: info.body,
+            })
+            noti.onclick = () => {
+                window.focus()
+            }
+        }
+    } catch {
+        // ignore notification errors (denied permission, unsupported context)
     }
 }
 

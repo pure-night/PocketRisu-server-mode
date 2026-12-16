@@ -8,7 +8,7 @@
   import { alertNormalWait } from "src/ts/alert";
   import { DBState, selectedCharID, hypaV3ModalOpen } from "src/ts/stores.svelte";
   import { language } from "src/lang";
-  import { translateHTML } from "src/ts/translator/translator";
+  import { translateSummary } from "src/ts/core/coreClient";
   import { alertConfirmTwice } from "./HypaV3Modal/utils";
   import ModalHeader from "./HypaV3Modal/modal-header.svelte";
   import ModalSummaryItem from "./HypaV3Modal/modal-summary-item.svelte";
@@ -351,7 +351,7 @@
     bulkResummaryState.translation = "Loading...";
 
     try {
-      const result = await translateHTML(bulkResummaryState.result, false, "", -1, regenerate);
+      const result = await translateSummary(bulkResummaryState.result, regenerate);
       
       bulkResummaryState.translation = result;
     } catch (error) {

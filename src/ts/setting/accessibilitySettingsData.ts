@@ -5,6 +5,7 @@
  */
 
 import type { SettingItem } from './types';
+import { isNodeServer } from '../platform';
 import { getCurrentChat, getDatabase, loadTogglesFromChat } from '../storage/database.svelte';
 
 export const accessibilitySettingsItems: SettingItem[] = [
@@ -288,6 +289,7 @@ export const accessibilitySettingsItems: SettingItem[] = [
     },
     {
         id: 'acc.nodeOnlyRestoreLastChat',
+        condition: () => !isNodeServer,
         type: 'check',
         labelKey: 'nodeOnlyRestoreLastChat',
         bindKey: 'nodeOnlyRestoreLastChat',

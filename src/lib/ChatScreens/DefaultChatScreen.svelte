@@ -2,6 +2,7 @@
     import { getActiveHypaV3Preset } from "src/ts/process/memory/memoryPresets";
 
     import Suggestion from './Suggestion.svelte';
+    import CoreBatchBanner from './CoreBatchBanner.svelte';
     import { CameraIcon, ChevronUpIcon, ChevronDownIcon, ChevronsUpIcon, ChevronsDownIcon, DatabaseIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, ZapIcon, Maximize2, Minimize2 } from "@lucide/svelte";
     import ShDropdownMenu from 'src/lib/UI/GUI/ShDropdownMenu.svelte';
     import ShDropdownMenuTrigger from 'src/lib/UI/GUI/ShDropdownMenuTrigger.svelte';
@@ -21,9 +22,20 @@
     import { sleep } from "../../ts/util";
     import { language } from "../../lang";
     import { isExpTranslator, translate } from "../../ts/translator/translator";
-    import { alertConfirm, alertError, alertWait, notifySuccess, notifyError, notifyInfo, notifyWarning } from "../../ts/alert";
+    import { alertConfirm, alertError, alertNormal, alertWait, notifySuccess, notifyError, notifyInfo, notifyWarning } from "../../ts/alert";
+    import {
+        beginCorePendingSend,
+        coreJobs,
+        savedDraftIds,
+        endCorePendingSend,
+        ensureCoreConnected,
+        isServerCoreEnabled,
+        send as coreSend,
+        stop as coreStop,
+        translateInput as coreTranslateInput,
+    } from "../../ts/core/coreClient";
     import { playNotificationSound } from '../../ts/notificationSound'
-import { isMobile } from 'src/ts/platform'
+    import { isMobile, isNodeServer } from 'src/ts/platform'
     import { processScript } from "src/ts/process/scripts";
     import CreatorQuote from "./CreatorQuote.svelte";
     import { stopTTS } from "src/ts/process/tts";
@@ -33,11 +45,11 @@ import { isMobile } from 'src/ts/platform'
     import { aiLawApplies, chatFoldedState, chatFoldedStateMessageIndex, downloadFile, requestImmediateSave, trackChatForSave } from 'src/ts/globalApi.svelte';
     import { runTrigger } from 'src/ts/process/triggers';
     import { v4 } from 'uuid';
-    import { processMultiCommand } from 'src/ts/process/command';
+    import { applyCommandDraftOutcome, processMultiCommand } from 'src/ts/process/command';
     import { postChatFile } from 'src/ts/process/files/multisend';
     import { getInlayAsset } from 'src/ts/process/files/inlays';
     import { quickMenu } from 'src/ts/hotkey';
-    import { loadChatDraft, scheduleSaveChatDraft, flushChatDraft, removeChatDraft } from 'src/ts/storage/chatDraft';
+    import { loadChatDraft, scheduleSaveChatDraft, flushChatDraft, removeChatDraft, stageChatDraft } from 'src/ts/storage/chatDraft';
 
     import Chats from './Chats.svelte';
     import Button from '../UI/GUI/Button.svelte';
@@ -69,6 +81,7 @@ import { isMobile } from 'src/ts/platform'
     let messageInputTranslate:string = $state('')
     let openMenu = $state(false)
     let loadPages = $state(getInitialChatLoadPages(DBState.db))
+    let coreSendInFlight = $state(false)
     let doingChatInputTranslate = false
     let lastBlockedSendToastAt = 0
     const BLOCKED_SEND_STOP_OFFER_MS = 180_000
@@ -93,6 +106,22 @@ import { isMobile } from 'src/ts/platform'
     let draftChaId = $derived(currentCharacter?.chaId ?? '')
     let draftChatId = $derived(currentChatSlot?.id ?? '')
     let draftLoading = $state(false)
+    let restoredSubmission = $state.raw<{ id: string, m: string, t: string } | null>(null)
+
+    $effect(() => {
+        const sent = restoredSubmission
+        if (!sent) return
+        if (messageInput !== sent.m || messageInputTranslate !== sent.t) {
+            restoredSubmission = null
+            return
+        }
+        if (!$savedDraftIds.has(sent.id)) return
+        restoredSubmission = null
+        cancelInputTranslation()
+        messageInput = ''
+        messageInputTranslate = ''
+        void tick().then(updateInputSizeAll)
+    })
 
     function persistDraftNow() {
         flushChatDraft(draftChaId, draftChatId, { m: messageInput, t: messageInputTranslate })
@@ -104,7 +133,7 @@ import { isMobile } from 'src/ts/platform'
         const chaId = draftChaId
         const chatId = draftChatId
         if (!chaId || !chatId) return
-        untrack(() => { messageInput = ''; messageInputTranslate = ''; draftLoading = true })
+        untrack(() => { restoredSubmission = null; messageInput = ''; messageInputTranslate = ''; draftLoading = true })
         let active = true
         ;(async () => {
             const draft = await loadChatDraft(chaId, chatId)
@@ -114,6 +143,7 @@ import { isMobile } from 'src/ts/platform'
                 if (draft && messageInput === '' && messageInputTranslate === '') {
                     messageInput = draft.m
                     messageInputTranslate = draft.t
+                    if (draft.submissionId) restoredSubmission = { id: draft.submissionId, m: draft.m, t: draft.t }
                 }
                 draftLoading = false
             })
@@ -124,6 +154,7 @@ import { isMobile } from 'src/ts/platform'
         })()
         return () => {
             active = false
+            cancelInputTranslation()
             flushChatDraft(chaId, chatId, {
                 m: untrack(() => messageInput),
                 t: untrack(() => messageInputTranslate),
@@ -342,8 +373,29 @@ import { isMobile } from 'src/ts/platform'
         return sendMain(true)
     }
 
+    function blockIfCoreChatBusy(chatId: string | undefined): boolean {
+        if (coreSendInFlight || (chatId && $coreJobs.has(chatId))) {
+            const now = Date.now()
+            if ($alertStore.type !== 'none' || now - lastBlockedSendToastAt <= 1000) {
+                return true
+            }
+            lastBlockedSendToastAt = now
+            notifyInfo(language.errors.chatStillGenerating)
+            return true
+        }
+        return false
+    }
+
     async function sendMain(continueResponse:boolean) {
         let selectedChar = $selectedCharID
+        if (blockIfCoreChatBusy(currentChatSlot?.id)) {
+            return
+        }
+        if (!isServerCoreEnabled() && !(await ensureCoreConnected())) {
+            alertNormal(language.coreUnavailable)
+            return
+        }
+
         // Global guard on purpose: sendChat reads getCurrentChat() at request
         // time (triggers, model binding), so a second live send from another
         // chat would cross-contaminate the first. A blocked send must say so
@@ -382,11 +434,30 @@ import { isMobile } from 'src/ts/platform'
         let cha = activeChat.message
 
         if(messageInput.startsWith('/')){
-            const commandProcessed = await processMultiCommand(messageInput)
-            if(commandProcessed !== false){
+            const submittedDraft = {
+                chaId: draftChaId,
+                chatId: draftChatId,
+                input: messageInput,
+                translate: messageInputTranslate,
+            }
+            const commandProcessed = await processMultiCommand(submittedDraft.input, () =>
+                stageChatDraft(submittedDraft.chaId, submittedDraft.chatId,
+                    { m: submittedDraft.input, t: submittedDraft.translate }, v4()))
+            const draftOutcome = applyCommandDraftOutcome(commandProcessed, submittedDraft, {
+                chaId: draftChaId,
+                chatId: draftChatId,
+                input: messageInput,
+                translate: messageInputTranslate,
+            })
+            if(draftOutcome === 'clear'){
                 messageInput = ''
                 messageInputTranslate = ''
-                removeChatDraft(draftChaId, draftChatId)
+                removeChatDraft(submittedDraft.chaId, submittedDraft.chatId)
+                await sleep(10)
+                updateInputSizeAll()
+                return
+            }
+            if(draftOutcome === 'preserve'){
                 return
             }
         }
@@ -396,6 +467,45 @@ import { isMobile } from 'src/ts/platform'
                 messageInput += `{{inlayed::${file}}}`
             }
             fileInput = []
+        }
+
+        if (isServerCoreEnabled()) {
+            const char = DBState.db.characters[selectedChar]
+            const chaId = char?.chaId
+            const chatId = activeChat.id
+            if (!chaId || !chatId) return
+            if (blockIfCoreChatBusy(chatId)) {
+                return
+            }
+            cancelInputTranslation()
+            const isContinue = continueResponse && messageInput === ''
+            const mode = isContinue ? 'continue' : 'send'
+            const rawText = isContinue ? '' : messageInput
+            const translation = messageInputTranslate
+            restoredSubmission = null
+            const draft = rawText ? stageChatDraft(chaId, chatId, { m: rawText, t: translation }, v4()) : undefined
+            coreSendInFlight = true
+            try {
+                await coreSend(chaId, chatId, rawText, mode, undefined, draft)
+                if (!isContinue && draftChaId === chaId && draftChatId === chatId && messageInput === rawText && messageInputTranslate === translation) {
+                    messageInput = ''
+                    messageInputTranslate = ''
+                    removeChatDraft(draftChaId, draftChatId)
+                    await sleep(10)
+                    updateInputSizeAll()
+                }
+            } catch (error) {
+                console.error(error)
+                alertError(error)
+            } finally {
+                draft?.release()
+                coreSendInFlight = false
+            }
+            return
+        }
+        if (!isServerCoreEnabled()) {
+            alertNormal(language.coreUnavailable)
+            return
         }
 
         if(messageInput === ''){
@@ -494,6 +604,49 @@ import { isMobile } from 'src/ts/platform'
     }
 
     async function reroll() {
+        const selectedChar = $selectedCharID
+        if (blockIfCoreChatBusy(currentChatSlot?.id)) {
+            return
+        }
+        if (!isServerCoreEnabled() && !(await ensureCoreConnected())) {
+            alertNormal(language.coreUnavailable)
+            return
+        }
+        if (isServerCoreEnabled()) {
+            const activeChat = await ensureActiveChatReady(selectedChar)
+            if (!activeChat) return
+            const char = DBState.db.characters[selectedChar]
+            const chaId = char?.chaId
+            const chatId = activeChat.id
+            if (!chaId || !chatId) return
+            if (blockIfCoreChatBusy(chatId)) {
+                return
+            }
+            const lastMsg = getLastCharMsg(activeChat.message)
+            if (!lastMsg) return
+
+            // The core trims the old reply itself and keeps it (and its
+            // swipes) to restore if generation fails. Trimming it here too
+            // would be flushed to the server before the send, so the core
+            // would reroll the wrong message and a failure would lose it.
+            openMenu = false
+            coreSendInFlight = true
+            beginCorePendingSend(chatId)
+            try {
+                await coreSend(chaId, chatId, '', 'reroll')
+            } catch (error) {
+                console.error(error)
+                alertError(error)
+            } finally {
+                endCorePendingSend(chatId)
+                coreSendInFlight = false
+            }
+            return
+        }
+        if (!isServerCoreEnabled()) {
+            alertNormal(language.coreUnavailable)
+            return
+        }
         if($doingChat) return
         const lastMsg = getLastCharMsg()
         if (!lastMsg) return
@@ -632,7 +785,10 @@ import { isMobile } from 'src/ts/platform'
     // the chat it is rendered for — generate in A, switch to B, and B shows
     // Send while A (revisited) still shows a working Stop. Recomputes on chat
     // switch because currentChatGenKey reads the selected char/chatPage.
-    let currentChatGenerating = $derived($generationStates.has(currentChatGenKey()))
+    let currentChatCoreJob = $derived(draftChatId ? $coreJobs.get(draftChatId) : undefined)
+    // A manual trigger keeps the send lock but has no cancellable generation.
+    let currentChatGenerating = $derived($generationStates.has(currentChatGenKey()) ||
+        (!!currentChatCoreJob && !currentChatCoreJob.manualTrigger))
 
     async function sendChatMain(continued:boolean = false) {
 
@@ -684,6 +840,8 @@ import { isMobile } from 'src/ts/platform'
     // server-side CLAIM must succeed — the atomic claim is what makes the
     // re-run at-most-once across devices, tabs and reloads.
     async function resumeInterruptedSend(chatId: string) {
+        // Server-only build: generation never resumes locally.
+        return
         if (currentChatGenKey() !== chatId || $generationStates.has(chatId)) {
             // Not runnable right now (selection moved / something generating)
             // but not concluded either — restore the flag so returning to the
@@ -713,6 +871,8 @@ import { isMobile } from 'src/ts/platform'
     // One-shot via takeResumable; the timeout escapes the effect before the
     // send mutates tracked state.
     $effect(() => {
+        // Server-only build: no local resume of interrupted sends.
+        if (true) return
         const char = DBState.db.characters[$selectedCharID]
         const chatId = char?.chats?.[char.chatPage]?.id
         if (!chatId || !$resumableSends.has(chatId)) return
@@ -722,6 +882,10 @@ import { isMobile } from 'src/ts/platform'
     })
 
     function abortChat(){
+        if (currentChatCoreJob && draftChatId) {
+            void coreStop(draftChatId).catch((err) => alertError(err))
+            return
+        }
         stopGeneration(currentChatGenKey(), { onForceReleased: onGenerationForceReleased })
     }
 
@@ -866,7 +1030,49 @@ import { isMobile } from 'src/ts/platform'
         if(inputTranslateEle) untrack(() => updateInputTranslateSize())
     });
 
+    let inputTranslationTimer: ReturnType<typeof setTimeout> | undefined
+    let inputTranslationVersion = 0
+
+    function cancelInputTranslation() {
+        clearTimeout(inputTranslationTimer)
+        inputTranslationVersion++
+    }
+
+    function scheduleCoreTranslation(reverse: boolean) {
+        cancelInputTranslation()
+        const db = DBState.db
+        if (!db.useAutoTranslateInput || !db.translator || db.translatorType === 'none') return
+        const expensive = isExpTranslator()
+        const source = reverse ? messageInputTranslate : messageInput
+        if (!source || (expensive && !reverse)) {
+            if (reverse) messageInput = ''
+            else messageInputTranslate = ''
+            return
+        }
+        const version = inputTranslationVersion
+        const chaId = draftChaId, chatId = draftChatId
+        const language = db.translator, provider = db.translatorType
+        const current = () => version === inputTranslationVersion && !coreSendInFlight
+            && draftChaId === chaId && draftChatId === chatId
+            && DBState.db.useAutoTranslateInput && DBState.db.translator === language
+            && DBState.db.translatorType === provider
+            && source === (reverse ? messageInputTranslate : messageInput)
+
+        inputTranslationTimer = setTimeout(async () => {
+            if (!current()) return
+            try {
+                const result = await coreTranslateInput(chaId, chatId, source, reverse)
+                if (!current() || !result) return
+                if (reverse) messageInput = result
+                else messageInputTranslate = result
+            } catch (error) {
+                if (current()) notifyError(error)
+            }
+        }, expensive ? 1500 : 800)
+    }
+
     async function updateInputTransateMessage(reverse: boolean) {
+        if (isNodeServer || isServerCoreEnabled()) return scheduleCoreTranslation(reverse)
         // The menu toggle is hidden while Translator Language is Disabled (''),
         // so a stale useAutoTranslateInput must not keep translating.
         if(!DBState.db.useAutoTranslateInput || DBState.db.translator === ''){
@@ -1267,7 +1473,7 @@ import { isMobile } from 'src/ts/platform'
                             aria-labelledby="cancel"
                             class="order-2 shrink-0 flex justify-center items-center w-9 h-9 rounded-full text-textcolor hover:bg-primary/20 transition-colors" onclick={abortChat}
                     >
-                        <div class="loadmove chat-process-stage-{$chatProcessStage}"></div>
+                        <div class="loadmove chat-process-stage-{$chatProcessStage || (currentChatCoreJob ? (currentChatCoreJob.stage ?? 1) : 0)}"></div>
                     </button>
                 {:else}
                     <button
@@ -1362,6 +1568,8 @@ import { isMobile } from 'src/ts/platform'
                     }}/>
                 </div>
             {/if}
+
+            <CoreBatchBanner />
 
             {#if DBState.db.useAutoSuggestions}
                 <Suggestion messageInput={(msg)=>messageInput=(

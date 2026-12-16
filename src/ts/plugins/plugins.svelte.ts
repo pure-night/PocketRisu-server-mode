@@ -1,4 +1,4 @@
-import { get, writable } from "svelte/store";
+import { get } from "svelte/store";
 import { language } from "../../lang";
 import { getCurrentCharacter, getDatabase, setDatabase, setDatabaseLite } from "../storage/database.svelte";
 import { alertConfirm, alertError, alertPluginConfirm } from "../alert";
@@ -8,14 +8,17 @@ import { fetchNative, globalFetch, readImage, requestImmediateSave, saveAsset, t
 import { DBState, hotReloading, pluginAlertModalStore, selectedCharID } from "../stores.svelte";
 import type { ScriptMode } from "../process/scripts";
 import { checkCodeSafety } from "./pluginSafety";
-import { SafeDocument, SafeIdbFactory, SafeLocalStorage } from "./pluginSafeClass";
+import { SafeDocument, SafeIdbFactory, SafeLocalStorage, syncSafeLocalStorage } from "./pluginSafeClass";
 import { loadV3Plugins, reloadV3Plugin } from "./apiV3/v3.svelte";
 import { pluginCodeTranspiler } from "./apiV3/transpiler";
+import { isCoreRuntime } from "../core/coreFlag";
+import { displayViaCore, isServerPluginUiEnabled, startPluginUiClient } from "../core/pluginUiClient";
 import * as pluginStorageStore from "./pluginStorageStore";
-import { PLUGIN_CUSTOM_STORAGE_KEY, applyPluginDbKey, installApprovedPlugins, pluginCustomStorageProxy } from "./pluginDbProxy";
+import { PLUGIN_CUSTOM_STORAGE_KEY, applyPluginDbKey, installApprovedPlugins, pluginCustomStorageProxy, retainRuntimeArguments } from "./pluginDbProxy";
 import { hydratePluginCharacterSnapshotSync, restorePluginCharacterManifest, restorePluginDbKey } from './pluginCharacterSnapshot';
 
-export const customProviderStore = writable([] as string[])
+import { localProviderNames } from './pluginProviders.svelte'
+export { customProviderStore } from './pluginProviders.svelte'
 
 const withPluginFetchLog = <T extends { logCategory?: unknown, logSource?: unknown } | undefined>(options: T): T => {
     if (options?.logCategory) return options
@@ -447,6 +450,7 @@ export async function importPlugin(code:string|null = null, argu:{
                     realArg[key] = oldPlugin.realArg[key]
                 }
             }
+            retainRuntimeArguments(oldPlugin, pluginData)
             // An automatic update must not flip a plugin the user turned off.
             if (isUpdate) pluginData.enabled = oldPlugin.enabled ?? true
             db.plugins[oldPluginIndex] = pluginData;
@@ -484,11 +488,13 @@ let v2PreloadAlertShown = false
 export async function loadPlugins() {
     console.log('Loading plugins...')
     let db = getDatabase()
-
+    // Plugin localStorage is shared through the server; this device's copy first.
+    await syncSafeLocalStorage(!isCoreRuntime())
 
     const enabledPlugins = safeStructuredClone(db.plugins).filter((p: RisuPlugin) => p.enabled)
     const pluginV2 = enabledPlugins.filter((a: RisuPlugin) => a.version === 2 || a.version === '2.1')
     const pluginV3 = enabledPlugins.filter((a: RisuPlugin) => a.version === '3.0')
+    if (isCoreRuntime()) pluginStorageStore.beginCoreStorageTracking(pluginV2.length > 0)
 
     // Plugin values live on the server, never in db.pluginCustomStorage. V3
     // reads on demand; the V2 API is synchronous, so any enabled V2 plugin
@@ -518,7 +524,23 @@ export async function loadPlugins() {
         }
         await loadV2Plugin([])
     }
+    // Plugin UI relay (experiment): V3 plugins run only in the core; the
+    // phone shows what they draw and forwards the user's input.
+    if (!isCoreRuntime()) {
+        const relay = await isServerPluginUiEnabled()
+        if (relay !== false) {
+            await loadV3Plugins([])
+            if (relay) startServerPluginUi()
+            return
+        }
+    }
     await loadV3Plugins(pluginV3)
+}
+
+// Outside loadPlugins(): there `pluginV2` is the list of V2 plugins.
+function startServerPluginUi() {
+    pluginV2.editdisplay.add(displayViaCore)
+    startPluginUiClient()
 }
 
 export type PluginV2ProviderArgument = {
@@ -610,11 +632,11 @@ export const getV2PluginAPIs = () => {
             setDatabaseLite(db)
         },
         addProvider: (name: string, func: (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => Promise<{ success: boolean, content: string }>, options?: PluginV2ProviderOptions) => {
-            let provs = get(customProviderStore)
+            let provs = get(localProviderNames)
             provs.push(name)
             pluginV2.providers.set(name, func)
             pluginV2.providerOptions.set(name, options ?? {})
-            customProviderStore.set(provs)
+            localProviderNames.set(provs)
         },
         addRisuScriptHandler: (name: ScriptMode, func: EditFunction) => {
             if (pluginV2['edit' + name]) {

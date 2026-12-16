@@ -1,5 +1,6 @@
+import { isNodeServer } from "../platform";
 import { toGetter } from "../globalApi.svelte";
-import { clearPersistentPrefix, decodeStorageKeyComponent, listPersistentKeys, makeEncodedStorageKey, readPersistentBytes, removePersistentKey, writePersistentBytes } from "../storage/persistentKv";
+import { clearPersistentPrefix, decodeStorageKeyComponent, listPersistentKeys, makeEncodedStorageKey, readPersistentBytes, readPersistentJsonMany, removePersistentKey, writePersistentBytes, writePersistentJson } from "../storage/persistentKv";
 import { recordOwner, removeOwner, clearOwners } from "./pluginStorageMeta";
 import { decodeLocalPluginStorageValue, encodeLocalPluginStorageValue } from "./localPluginStorageValue";
 
@@ -56,15 +57,64 @@ async function queueStorageOperation<T>(key: string, operation: () => Promise<T>
     }
 }
 
+// Server mode: plugin localStorage is kept on the server too, so the phone
+// and the server core see the same values. Reads stay synchronous from this
+// device's localStorage, which syncSafeLocalStorage() fills before plugins load.
+const sharedLocalPrefix = 'plugin-local-storage/';
+const migratedFlag = 'risu_plugin_local_storage_shared';
+let sharedWrites: Promise<unknown> = Promise.resolve();
+
+function shareLocalWrite(key: string, value: string | null) {
+    if (!isNodeServer) return;
+    const storageKey = makeEncodedStorageKey(sharedLocalPrefix, key);
+    sharedWrites = sharedWrites
+        .then(() => value === null ? removePersistentKey(storageKey) : writePersistentJson(storageKey, value))
+        .catch((e) => console.error('[safeLocalStorage] server write failed', e));
+}
+
+// upload: this device's values from before sharing go to the server once
+// (only where the server has none). The server core has no values of its own.
+export async function syncSafeLocalStorage(upload: boolean): Promise<void> {
+    if (!isNodeServer) return;
+    try {
+        await sharedWrites;
+        const storageKeys = await listPersistentKeys(sharedLocalPrefix);
+        const shared = new Map<string, string>();
+        const rows = await readPersistentJsonMany<string>(storageKeys);
+        for (const [storageKey, value] of rows) {
+            if (typeof value === 'string') shared.set(decodeStorageKeyComponent(storageKey.slice(sharedLocalPrefix.length, -'.json'.length)), value);
+        }
+        const local = new SafeLocalStorage();
+        if (upload && localStorage.getItem(migratedFlag) !== '1') {
+            for (const key of local.keys()) {
+                if (shared.has(key)) continue;
+                const value = localStorage.getItem(`safe_plugin_${key}`);
+                if (value === null) continue;
+                await writePersistentJson(makeEncodedStorageKey(sharedLocalPrefix, key), value);
+                shared.set(key, value);
+            }
+            localStorage.setItem(migratedFlag, '1');
+        }
+        for (const key of local.keys()) {
+            if (!shared.has(key)) localStorage.removeItem(`safe_plugin_${key}`);
+        }
+        for (const [key, value] of shared) localStorage.setItem(`safe_plugin_${key}`, value);
+    } catch (e) {
+        console.error('[safeLocalStorage] sync failed', e);
+    }
+}
+
 export class SafeLocalStorage {
     getItem(key: string): string | null {
         return localStorage.getItem(`safe_plugin_${key}`);
     }
     setItem(key: string, value: string): void {
         localStorage.setItem(`safe_plugin_${key}`, value);
+        shareLocalWrite(key, String(value));
     }
     removeItem(key: string): void {
         localStorage.removeItem(`safe_plugin_${key}`);
+        shareLocalWrite(key, null);
     }
     //not a standard localStorage method, but useful
     keys(): string[] {

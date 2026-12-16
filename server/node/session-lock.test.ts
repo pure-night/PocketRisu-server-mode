@@ -6,8 +6,9 @@ const { createSessionLock } = pkg as {
         now?: () => number
         initialActive?: unknown
         onActiveChange?: (holder: { id: string | null, lastWriteAt: number } | null) => void
+        takeOverOnBoot?: boolean
     }) => {
-        register: (id: string, missedWrites?: boolean) => void
+        register: (id: string, missedWrites?: boolean) => boolean
         checkWrite: (id: string, userActive?: boolean) => { ok: boolean, tookOver?: boolean, passive?: boolean }
         peek: (id: string) => string
         revokeAll: () => void
@@ -463,5 +464,49 @@ describe('session-lock', () => {
                 expect(lock.checkWrite('phone').ok).toBe(true)  // a free lock, as on a new install
             }
         })
+    })
+})
+
+describe('session-lock with takeOverOnBoot (the page opened last wins)', () => {
+    function makeLastWinsLock() {
+        let t = 1000
+        return createSessionLock({ now: () => ++t, takeOverOnBoot: true })
+    }
+
+    it('a page that boots takes the lock at once and the older page is stale', () => {
+        const lock = makeLastWinsLock()
+        expect(lock.register('pc')).toBe(true)
+        expect(lock.register('phone')).toBe(true)        // phone merely opens the app
+        expect(lock.activeId()).toBe('phone')
+        expect(lock.peek('pc')).toBe('stale')
+        expect(lock.checkWrite('pc', true).ok).toBe(false) // even with a user gesture
+        expect(lock.checkWrite('phone').ok).toBe(true)
+    })
+
+    it('re-registering the holder reports no move', () => {
+        const lock = makeLastWinsLock()
+        lock.register('pc')
+        expect(lock.register('pc')).toBe(false)
+        expect(lock.activeId()).toBe('pc')
+    })
+
+    it('the older page gets the lock back only by booting again (reload or claim)', () => {
+        const lock = makeLastWinsLock()
+        lock.register('pc')
+        lock.register('phone')
+        expect(lock.register('pc')).toBe(true)           // pc reloads
+        expect(lock.activeId()).toBe('pc')
+        expect(lock.checkWrite('phone').ok).toBe(false)
+        expect(lock.claim('phone-next')).toBe(true)      // phone: "keep using this tab"
+        expect(lock.register('phone-next')).toBe(false)  // its reload boots as the holder
+        expect(lock.checkWrite('pc').ok).toBe(false)
+    })
+
+    it('a boot that missed writes still never takes the lock', () => {
+        const lock = makeLastWinsLock()
+        lock.register('pc')
+        expect(lock.register('phone', true)).toBe(false)
+        expect(lock.activeId()).toBe('pc')
+        expect(lock.checkWrite('phone').ok).toBe(false)
     })
 })

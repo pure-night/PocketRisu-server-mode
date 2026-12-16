@@ -53,6 +53,58 @@ export function chatToStub(chat: Chat | ChatStub): ChatStub {
 }
 
 /**
+ * A chat-content reload can reach us before the matching DB patch. Array
+ * operations must use the patch's previous revision, not a module list that
+ * already contains the edit. Other chats can still have unsaved local edits.
+ *
+ * Only metadata is exposed to the synchronous patch. The caller reattaches
+ * loaded bodies by id on success. On failure restore the actual slots before
+ * rebasing; comparing raw stubs with Svelte proxies via indexOf is unreliable.
+ */
+export function applyWithChatStubs(
+    characters: { chaId: string, chats: Chat[] }[],
+    baseline: { chaId: string, chats: ChatStub[] }[],
+    patch: readonly { path: string }[],
+    apply: () => void,
+): void {
+    const moduleTargets = new Set<string>()
+    for (const op of patch) {
+        const match = /^\/characters\/(\d+)\/chats\/(\d+)\/modules(?:\/|$)/.exec(op.path)
+        if (match) moduleTargets.add(match[1] + '/' + match[2])
+    }
+    const originals = new Map<{ chats: Chat[] }, Chat[]>()
+    try {
+        for (const [ci, char] of characters.entries()) {
+            if (!char?.chaId || !Array.isArray(char.chats)) continue
+            const slots: ChatOrStub[] = char.chats
+            for (let i = 0; i < slots.length; i++) {
+                const chat = char.chats[i]
+                if (!chat?.id) continue
+                const resetModules = moduleTargets.size > 0 && moduleTargets.has(ci + '/' + i)
+                if (chat._placeholder && !resetModules) continue
+                if (!originals.has(char)) originals.set(char, char.chats.slice())
+                const stub = { ...chatToStub(chat) }
+                if (resetModules) {
+                    const before = baseline[ci]
+                    const prior = before?.chats?.[i]
+                    if (before?.chaId !== char.chaId || prior?.id !== chat.id) {
+                        throw new Error('Chat changed before applying module patch')
+                    }
+                    if ('modules' in prior) stub.modules = prior.modules
+                    else delete stub.modules
+                }
+                if (Array.isArray(stub.modules)) stub.modules = stub.modules.slice()
+                slots[i] = stub
+            }
+        }
+        apply()
+    } catch (error) {
+        for (const [char, chats] of originals) char.chats = chats
+        throw error
+    }
+}
+
+/**
  * Replace all ChatStubs in a character's chats array with placeholder Chats.
  * Call this once after decoding database.bin so runtime code only sees Chat objects.
  *
@@ -104,6 +156,38 @@ export const hydrationJustApplied = new Set<string>()
 
 /** Track in-flight hydration promises to avoid duplicate fetches */
 const hydrationPromises = new Map<string, Promise<Chat | null>>()
+
+/** Track in-flight server reloads (coalesced with one trailing rerun if needed) */
+const reloadPromises = new Map<string, Promise<Chat | null>>()
+const reloadPendingAgain = new Set<string>()
+
+// Hooks registered by coreClient / saveDb without introducing circular imports.
+let coreChatSaveBlocker: ((chatId: string) => boolean) | null = null
+let clearTrackedChatHandler: ((chaId: string, chatId: string) => void) | null = null
+
+export function setCoreChatSaveBlocker(fn: ((chatId: string) => boolean) | null): void {
+    coreChatSaveBlocker = fn
+}
+
+export function isChatSaveBlockedByCore(chatId: string | undefined): boolean {
+    if (!chatId || !coreChatSaveBlocker) return false
+    return coreChatSaveBlocker(chatId)
+}
+
+export function registerClearTrackedChatHandler(fn: ((chaId: string, chatId: string) => void) | null): void {
+    clearTrackedChatHandler = fn
+}
+
+// A change to a chat that is not saved here because the core is working on it.
+let coreBlockedEditHandler: ((chaId: string, chatId: string) => void) | null = null
+
+export function setCoreBlockedEditHandler(fn: ((chaId: string, chatId: string) => void) | null): void {
+    coreBlockedEditHandler = fn
+}
+
+export function noteCoreBlockedEdit(chaId: string, chatId: string): void {
+    coreBlockedEditHandler?.(chaId, chatId)
+}
 
 // ── Server fetch/save ───────────────────────────────────────────────────────
 
@@ -199,6 +283,9 @@ export async function ensureChatHydrated(
             full.isStreaming = false
             full.activeStreamingDisplayOptimizationMode = undefined
 
+            // Navigation or a remote patch can reorder the list during the
+            // frame yield. Resolve the slot only after the last await.
+            await new Promise<void>(r => requestAnimationFrame(() => r()))
             const currentIndex = chats.findIndex(chat => chat?.id === chatId)
             if (currentIndex === -1) {
                 console.warn(`[chatStorage] hydrate skipped: chat removed before apply (${key})`)
@@ -209,9 +296,6 @@ export async function ensureChatHydrated(
             if (!currentSlot?._placeholder) {
                 return currentSlot
             }
-
-            // Yield one frame so loading overlay dismissal paints before heavy DOM work
-            await new Promise<void>(r => requestAnimationFrame(() => r()))
 
             // Apply to memory — mark JustApplied to suppress the reactive write-back
             hydrationJustApplied.add(key)
@@ -229,6 +313,73 @@ export async function ensureChatHydrated(
     })()
 
     hydrationPromises.set(key, promise)
+    return promise
+}
+
+/**
+ * Reload an already-hydrated chat from the server in-place without flashing a
+ * placeholder. Updates chatDeltaSync's serverFingerprints / IDB copy and clears
+ * saveDb's dirty tracking for this chat so the fetched content is never written
+ * back to the server. Ignored if the slot is unloaded (_placeholder).
+ */
+export async function reloadChatFromServer(
+    chats: Chat[],
+    index: number,
+    chaId: string,
+): Promise<Chat | null> {
+    const slot = chats[index]
+    if (!slot || slot._placeholder) return null
+    const chatId = slot.id
+    if (!chatId) return null
+    const key = chatKey(chaId, chatId)
+
+    const existing = reloadPromises.get(key)
+    if (existing) {
+        reloadPendingAgain.add(key)
+        return existing
+    }
+
+    const promise = (async () => {
+        let applied: Chat | null = null
+        hydrationInFlight.add(key)
+        try {
+            do {
+                reloadPendingAgain.delete(key)
+                const curIdx = chats.findIndex(c => c?.id === chatId)
+                if (curIdx === -1) return applied
+                const curSlot = chats[curIdx]
+                if (!curSlot || curSlot._placeholder) return applied
+
+                const full = await chatDeltaSync.fetchChat(chaId, curIdx, chatId)
+                if (!full) return null
+
+                full.isStreaming = false
+                full.activeStreamingDisplayOptimizationMode = undefined
+
+                const applyIdx = chats.findIndex(c => c?.id === chatId)
+                if (applyIdx === -1) return applied
+                const applySlot = chats[applyIdx]
+                if (!applySlot || applySlot._placeholder) return applied
+
+                hydrationJustApplied.add(key)
+                try {
+                    chats[applyIdx] = full
+                    await tick()
+                } finally {
+                    hydrationJustApplied.delete(key)
+                }
+                clearTrackedChatHandler?.(chaId, chatId)
+                applied = full
+            } while (reloadPendingAgain.has(key))
+            return applied
+        } finally {
+            reloadPendingAgain.delete(key)
+            hydrationInFlight.delete(key)
+            reloadPromises.delete(key)
+        }
+    })()
+
+    reloadPromises.set(key, promise)
     return promise
 }
 

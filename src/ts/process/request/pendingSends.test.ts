@@ -22,6 +22,19 @@ afterEach(() => {
 })
 
 describe('pendingSends', () => {
+    test('the core neither creates browser resume markers nor deletes existing ones', async () => {
+        const fetchMock = vi.fn()
+        vi.stubGlobal('fetch', fetchMock)
+        mocks.db = { nodeOnlyServerSideRequests: true }
+        const pending = await loadModule()
+        const { markCoreRuntime } = await import('../../core/coreFlag')
+        markCoreRuntime()
+        pending.registerPendingSend('chat-1', 'gen-1')
+        pending.clearPendingSend('chat-1')
+        await new Promise(resolve => setTimeout(resolve, 0))
+        expect(fetchMock).not.toHaveBeenCalled()
+    })
+
     test('per-chat chain keeps register → clear in call order even when register is slow', async () => {
         const order: string[] = []
         let releaseRegister: () => void = () => {}

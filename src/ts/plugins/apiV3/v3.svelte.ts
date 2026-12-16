@@ -1,5 +1,8 @@
-import { allowedDbKeys, customProviderStore, getV2PluginAPIs, handlePluginInstallViaPlugin, pluginV2, type EditFunction, type PluginV2ProviderArgument, type PluginV2ProviderOptions, type RisuPlugin } from "../plugins.svelte";
-import { SandboxHost } from "./factory";
+import { allowedDbKeys, getV2PluginAPIs, handlePluginInstallViaPlugin, pluginV2, type EditFunction, type PluginV2ProviderArgument, type PluginV2ProviderOptions, type RisuPlugin } from "../plugins.svelte";
+import { customV3ProviderMetaStore, localProviderNames } from '../pluginProviders.svelte';
+import { SandboxHost, inputCallScopes } from "./factory";
+import { frameMirrorScript } from "./frameMirror";
+import { isServerPluginUiEnabled } from "src/ts/core/pluginUiClient";
 import { getCurrentChat, getDatabase, normalizeChat } from "src/ts/storage/database.svelte";
 import { resolveClassicModelId } from "src/ts/process/request/modelPresetBinding";
 import { fetchChatFromServer, saveChatToServer } from "src/ts/storage/chatStorage";
@@ -12,7 +15,7 @@ import { v4 } from "uuid";
 import { sleep } from "src/ts/util";
 import { alertConfirm, alertError, alertNormal, alertNormalWait, notifyInfo } from "src/ts/alert";
 import { language } from "src/lang";
-import { checkCharOrder, forageStorage, getFetchLogs } from "src/ts/globalApi.svelte";
+import { checkCharOrder, flushSaves, forageStorage, getFetchLogs, requestImmediateSave, trackCharacterForSave } from "src/ts/globalApi.svelte";
 import { fetchLogUrlForPlugin } from "./fetchLogUrl";
 import { changeColorScheme, updateColorScheme, updateTextThemeAndCSS, type ColorScheme } from "src/ts/gui/colorscheme";
 import { get } from "svelte/store";
@@ -23,6 +26,7 @@ import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
 import { readPersistentJson, removePersistentKey, writePersistentJson } from "src/ts/storage/persistentKv";
 import { createPluginPermissionGate, createPluginScriptHashGetter, type PluginPermission, type PluginPermissionState } from "./pluginPermissionCache";
+import { isCoreRuntime } from "src/ts/core/coreFlag";
 import { endAllGenerations } from "src/ts/process/generationState";
 import { sendChat as processSendChat, doingChat } from "src/ts/process/index.svelte";
 import { processScriptFull, type ScriptMode } from "src/ts/process/scripts";
@@ -46,6 +50,8 @@ import {
     type TTSHookFn,
 } from "src/ts/process/ttsHooks";
 import isEqual from "lodash/isEqual";
+import { waitForCoreJob } from "src/ts/core/coreJobWaiters";
+import { getPhoneDevice, handlePluginFrameMessage, registerPluginFrame, pluginFrameHidden, pluginFrameRemoved, pluginFrameShown, relayPluginAlert, isCoreJobActive, notePluginPressHandler, getPinnedPhoneIndices, getPluginShadowDocument, isPluginShadowNode, rewritePseudoSelector, phoneRect, stripPseudoAttrs, phoneElementCommand, setRootKeyEvents, providerListChanged } from "src/ts/core/pluginUiCore";
 
 /*
     V3 API for RisuAI Plugins
@@ -67,6 +73,68 @@ import isEqual from "lodash/isEqual";
 */
 
 const pluginChannel = new Map<string, Function>();
+
+// In the core, "the current chat" for a plugin is the chat open on the phone,
+// unless the core is running a job (then the job's chat is selected).
+function pinnedPhoneIndices(): { charIdx: number, chatIdx: number } | null {
+    return isCoreRuntime() ? getPinnedPhoneIndices() : null
+}
+// A job owns its target; otherwise use the live phone or the retained selection.
+function pluginCharIdx(): number {
+    return pinnedPhoneIndices()?.charIdx ?? get(selectedCharID)
+}
+// Saving follows only the selected character's edits, so a plugin write to any
+// other one is queued by hand.
+function saveUnselectedCharacter(charIdx: number) {
+    if(charIdx === get(selectedCharID)) return
+    const chaId = DBState.db.characters?.[charIdx]?.chaId
+    if(!chaId) return
+    trackCharacterForSave(chaId)
+    requestImmediateSave()
+}
+// In the core a plugin's sendChat becomes a server chat job, like a send from
+// the phone: it is queued, shown on the phone and saved like any other. The
+// chat is the current one (the job's, or the one last open on the phone).
+async function sendChatAsServerJob(message: string): Promise<boolean> {
+    const charIdx = pluginCharIdx()
+    const char = DBState.db.characters?.[charIdx]
+    if(!char?.chaId){
+        throw new Error("No character selected")
+    }
+    const chat = char.chats?.[pluginChatIdx(charIdx) ?? -1]
+    if(!chat?.id){
+        throw new Error("No active chat found")
+    }
+    const insideJob = isCoreJobActive()
+    if (!await flushSaves()) throw new Error(language.archiveSaveFailed)
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+    const token = await forageStorage.createAuth()
+    if(token) headers['risu-auth'] = token
+    const res = await fetch('/api/core/send', {
+        method: 'POST',
+        headers,
+        credentials: 'same-origin',
+        body: JSON.stringify({ chaId: char.chaId, chatId: chat.id, text: message, mode: 'send', pluginSend: true }),
+    })
+    const body = await res.json().catch(() => ({}))
+    if(res.status === 409){
+        throw new Error("A chat is already in progress")
+    }
+    if(!res.ok || typeof body?.jobId !== 'string'){
+        throw new Error(body?.error || `Sending chat failed (${res.status})`)
+    }
+    // Jobs run one at a time: called from inside one, the new job only starts
+    // after it, so waiting here would hold both up. Otherwise wait like the
+    // original call, which returned once the reply was done.
+    if(insideJob) return true
+    return (await waitForCoreJob(body.jobId)) === 'done'
+}
+function pluginChatIdx(charIdx: number): number | undefined {
+    const pinned = pinnedPhoneIndices()
+    if(pinned && pinned.charIdx === charIdx) return pinned.chatIdx
+    return DBState.db.characters?.[charIdx]?.chatPage
+}
+const pressHandlerEvents = new Set(['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
 type TrackedEventListener = {
     pluginName: string
     eventTarget: EventTarget
@@ -75,6 +143,65 @@ type TrackedEventListener = {
     options: AddEventListenerOptions
 };
 const pluginEventListeners: TrackedEventListener[] = [];
+const delayedKeyEvents = ['keydown', 'keyup', 'keypress']
+function syncRootKeyEvents() {
+    if (isCoreRuntime()) {
+        setRootKeyEvents(delayedKeyEvents.filter(type => pluginEventListeners.some(entry => entry.type === type)))
+    }
+}
+// Raw element behind each SafeElement, for host-side code only.
+const safeElementRaw = new WeakMap<object, HTMLElement>();
+// Display/edit handlers registered by V3 plugins (the core runs only these for the phone).
+export const v3ScriptHandlers = new WeakSet<Function>();
+
+// Record only nodes created by the plugin whose input hook is pending.
+const inputNodes = new Map<string, Set<HTMLElement>>()
+const pendingInputHandlers = new Map<string, () => void>()
+const INPUT_RESTART_MAX_MS = 30_000
+
+function beginInputUi(plugin: RisuPlugin, iframe: HTMLIFrameElement) {
+    const nodes = new Set<HTMLElement>()
+    const owner = getV3PluginInstance(plugin.name)
+    const alreadyOpen = fullscreenPluginFrames.has(iframe)
+    inputNodes.set(plugin.name, nodes)
+    return async (aborted: boolean) => {
+        if (inputNodes.get(plugin.name) !== nodes) return
+        inputNodes.delete(plugin.name)
+        if (!aborted) return
+        const overlays = [...nodes].filter(el => el.parentElement === el.ownerDocument.body &&
+            el.style.position === 'fixed' && isPluginShadowNode(el))
+        for (const el of overlays) el.remove()
+        if (alreadyOpen || (!overlays.length && !fullscreenPluginFrames.has(iframe))) return
+
+        // A cancelled interactive hook can still finish its own fetch and
+        // resolve the NEXT preview via a shared callback. Discard this one
+        // iframe only. Other plugins, settings and normal approvals stay live.
+        if (!owner || getV3PluginInstance(plugin.name) !== owner) return
+        fullscreenPluginFrames.delete(iframe)
+        const current = getDatabase().plugins.find(p => p.name === plugin.name)
+        if (!current?.enabled || current.script !== plugin.script) return
+        await reloadV3Plugin(current)
+        if (!getV3PluginInstance(current.name)) return
+
+        // Launching an iframe does not wait for its handlers. Never let a
+        // quick retry bypass input review while this plugin starts up.
+        // A plugin that never registers its input hook again (a setting
+        // changed, or it failed to start) must not block sending for good.
+        const pending = () => { throw new Error(`Input plugin is restarting: ${current.name}`) }
+        pluginV2.editinput.add(pending)
+        const timer = setTimeout(() => {
+            console.warn(`[V3] ${current.name} did not register its input hook again; sending is allowed`)
+            ready()
+        }, INPUT_RESTART_MAX_MS)
+        const ready = () => {
+            clearTimeout(timer)
+            pluginV2.editinput.delete(pending)
+            if (pendingInputHandlers.get(current.name) === ready) pendingInputHandlers.delete(current.name)
+        }
+        pendingInputHandlers.set(current.name, ready)
+        addPluginUnloadCallback(current.name, ready)
+    }
+}
 
 class SafeElement {
     #element: HTMLElement;
@@ -89,6 +216,16 @@ class SafeElement {
         this.#element = element;
         this.#eventTarget = eventTarget ?? element;
         this.pluginName = pluginName;
+        safeElementRaw.set(this, element);
+    }
+
+    // In the core the plugins see a shadow of the phone's screen. It is not
+    // rendered, so layout and :active/:hover/:focus come from the phone.
+    #shadow(): boolean {
+        return isPluginShadowNode(this.#element);
+    }
+    #sel(selector: string): string {
+        return this.#shadow() ? rewritePseudoSelector(selector) : selector;
     }
 
     public appendChild(child: SafeElement) {
@@ -180,6 +317,7 @@ class SafeElement {
         return this.#element.classList.contains(className);
     }
     public focus() {
+        if(this.#shadow()) return phoneElementCommand(this.#element, 'focus');
         this.#element.focus();
     }
     public getChildren(): SafeClassArray<SafeElement> {
@@ -198,15 +336,17 @@ class SafeElement {
         return null;
     }
     public getInnerHTML(): string {
-        return this.#element.innerHTML;
+        return this.#shadow() ? stripPseudoAttrs(this.#element.innerHTML) : this.#element.innerHTML;
     }
     public getOuterHTML(): string {
-        return this.#element.outerHTML;
+        return this.#shadow() ? stripPseudoAttrs(this.#element.outerHTML) : this.#element.outerHTML;
     }
-    public clientHeight(): number {
+    public async clientHeight(): Promise<number> {
+        if(this.#shadow()) return Math.round((await phoneRect(this.#element)).height);
         return this.#element.clientHeight;
     }
-    public clientWidth(): number {
+    public async clientWidth(): Promise<number> {
+        if(this.#shadow()) return Math.round((await phoneRect(this.#element)).width);
         return this.#element.clientWidth;
     }
     public clientTop(): number {
@@ -222,7 +362,7 @@ class SafeElement {
         return this.#element.nodeType;
     }
     public querySelectorAll(selector: string): SafeClassArray<SafeElement> {
-        const nodeList = this.#element.querySelectorAll(selector);
+        const nodeList = this.#element.querySelectorAll(this.#sel(selector));
         const elements: SafeElement[] = [];
         nodeList.forEach(node => {
             if(node instanceof HTMLElement) {
@@ -232,7 +372,7 @@ class SafeElement {
         return new SafeClassArray<SafeElement>(elements);
     }
     public querySelector(selector: string): SafeElement | null {
-        const element = this.#element.querySelector(selector);
+        const element = this.#element.querySelector(this.#sel(selector));
         if(element instanceof HTMLElement) {
             return new SafeElement(element, this.pluginName);
         }
@@ -245,10 +385,12 @@ class SafeElement {
     public getElementsByClassName(className: string): SafeClassArray<SafeElement> {
         return this.querySelectorAll('.' + className);
     }
-    public getClientRects(): DOMRectList {
+    public async getClientRects(): Promise<DOMRectList> {
+        if(this.#shadow()) return [await phoneRect(this.#element)] as unknown as DOMRectList;
         return this.#element.getClientRects();
     }
-    public getBoundingClientRect(): DOMRect {
+    public async getBoundingClientRect(): Promise<DOMRect> {
+        if(this.#shadow()) return phoneRect(this.#element);
         return this.#element.getBoundingClientRect();
     }
     public setInnerHTML(value: string) {
@@ -260,6 +402,7 @@ class SafeElement {
         this.#element.outerHTML = san;
     }
     public scrollIntoView(options?: boolean | ScrollIntoViewOptions) {
+        if(this.#shadow()) return phoneElementCommand(this.#element, 'scrollIntoView', options);
         this.#element.scrollIntoView(options);
     }
     #eventIdMap = new Map<string, TrackedEventListener>()
@@ -287,14 +430,6 @@ class SafeElement {
             'pointerup',
             'scroll',
             'scrollend'
-        ]
-
-        //allowed, but it has fingerprinting issues,
-        //so it will be delayed random ms.
-        const allowedDelayedEventListeners = [
-            'keydown',
-            'keyup',
-            'keypress'
         ]
 
         const id = v4()
@@ -335,7 +470,9 @@ class SafeElement {
 
         if(allowedDocumentEventListeners.includes(type)){
             const modifiedListener = (event: any) => {
-                listener(trimEvent(event))
+                const result = listener(trimEvent(event))
+                // In the core, a press stays pressed until plugins have handled it.
+                if(isCoreRuntime() && pressHandlerEvents.has(type)) notePluginPressHandler(result)
             }
             const tracked: TrackedEventListener = {
                 pluginName: this.pluginName,
@@ -349,8 +486,9 @@ class SafeElement {
             tracked.eventTarget.addEventListener(tracked.type, tracked.listener, tracked.options);
             return id;
         }
-        else if(allowedDelayedEventListeners.includes(type)){
+        else if(delayedKeyEvents.includes(type)){
             const modifiedListener = (event: any) => {
+                if (realOptions.once) this.removeEventListener(type, id)
                 let delay = 0;
                 try {
                     delay = (crypto.getRandomValues(new Uint32Array(1))[0] / 100) % 100; //0-99 ms              
@@ -369,6 +507,7 @@ class SafeElement {
             this.#eventIdMap.set(id, tracked);
             pluginEventListeners.push(tracked);
             tracked.eventTarget.addEventListener(tracked.type, tracked.listener, tracked.options);
+            syncRootKeyEvents()
             return id;
         }
         else{
@@ -384,12 +523,13 @@ class SafeElement {
             tracked.eventTarget.removeEventListener(tracked.type, tracked.listener, tracked.options);
             const idx = pluginEventListeners.indexOf(tracked);
             if(idx !== -1) pluginEventListeners.splice(idx, 1);
+            if (delayedKeyEvents.includes(tracked.type)) syncRootKeyEvents()
             this.#eventIdMap.delete(id);
         }
     }
 
     public matches (selector: string): boolean {
-        return this.#element.matches(selector);
+        return this.#element.matches(this.#sel(selector));
     }
 }
 
@@ -407,11 +547,13 @@ class SafeDocument extends SafeElement {
         if(tagName.toLowerCase() === 'a'){
             console.warn(`<a> can be created but href attribute cannot be set directly for security reasons. Use .createAnchorElement(href: string) to create safe anchor elements.`);
         }
-        const element = document.createElement(tagName);
+        const ownerDoc = safeElementRaw.get(this)?.ownerDocument ?? document;
+        const element = ownerDoc.createElement(tagName);
+        inputNodes.get(this.pluginName)?.add(element)
         return new SafeElement(element, this.pluginName);
     }
     createAnchorElement(href: string): SafeElement {
-        const anchor = document.createElement('a');
+        const anchor = (safeElementRaw.get(this)?.ownerDocument ?? document).createElement('a');
         try {
             const url = new URL(href);
             if(url.protocol !== 'http:' && url.protocol !== 'https:'){
@@ -518,12 +660,9 @@ class SafeMutationObserver {
     }
 
     observe(element:SafeElement, options: MutationObserverInit) {
-        const identifier = v4();
-        element.setAttribute('x-identifier', identifier);
-        const rawElement = document.querySelector(`[x-identifier="${identifier}"]`) as HTMLElement;
+        const rawElement = safeElementRaw.get(element);
         if(rawElement){
             this.#observer.observe(rawElement, options);
-            element.setAttribute('x-identifier', '');
         }
     }
 
@@ -567,6 +706,7 @@ const removePluginChatPanels = (pluginName: string) => {
 }
 
 const unloadV3Plugin = async (pluginName: string) => {
+    if (isCoreRuntime()) pluginFrameRemoved(pluginName)
     const callbacks = pluginUnloadCallbacks.get(pluginName);
     const instance = v3PluginInstances.find(p => p.name === pluginName);
     if(instance){
@@ -596,6 +736,7 @@ const unloadV3Plugin = async (pluginName: string) => {
         entry.eventTarget.removeEventListener(entry.type, entry.listener, entry.options);
         pluginEventListeners.splice(i, 1);
     }
+    syncRootKeyEvents()
     try {
         instance?.host?.terminate();        
     } catch (error) {
@@ -619,14 +760,62 @@ const pluginPermissionConsent = (permission: PluginPermission): string => {
     return consent[permission]
 }
 
+export type CorePermissionRequest = {
+    key: string
+    pluginName: string
+    permission: PluginPermission
+}
+
+let corePermissionRelay: ((msg: Record<string, unknown>) => void) | null = null
+const activeCorePermissionRequests = new Map<string, CorePermissionRequest>()
+
+export function setCorePermissionRelay(fn: ((msg: Record<string, unknown>) => void) | null) {
+    corePermissionRelay = fn
+}
+
+export function getActiveCorePermissionRequests(): CorePermissionRequest[] {
+    return [...activeCorePermissionRequests.values()]
+}
+
 const pluginPermissionGate = createPluginPermissionGate({
     read: () => readPersistentJson<PluginPermissionState>(pluginPermissionStateKey),
     write: (state) => writePersistentJson(pluginPermissionStateKey, state),
     remove: () => removePersistentKey(pluginPermissionStateKey),
-    confirm: (pluginName, permission) => alertConfirm(pluginPermissionConsent(permission).replace("{}", pluginName)),
+    // The server core has no user to ask: an auto-dismissed dialog would be
+    // stored as a denial in the shared permission state and block the plugin
+    // on every device. Fail this request instead; nothing is remembered.
+    confirm: (pluginName, permission) => {
+        if (isCoreRuntime()) {
+            return Promise.reject(new Error(`Plugin permission "${permission}" for ${pluginName} must be granted on a device first`))
+        }
+        return alertConfirm(pluginPermissionConsent(permission).replace("{}", pluginName))
+    },
     // Denials are remembered, so tell the user how to undo a misclick.
     // Awaited by the gate so the next queued permission dialog doesn't overwrite it.
     onDenied: (pluginName) => alertNormalWait(language.pluginPermissionDenyGuide.replace("{}", pluginName)),
+    // A plugin installed on a phone loads on the core right away, often before the
+    // user has answered the phone's dialog. Wait for that answer instead of failing.
+    get externalDecisionWaitMs() { return isCoreRuntime() ? 60_000 : 0 },
+    onExternalWait: (req, phase, decided) => {
+        if (!isCoreRuntime()) return
+        if (phase === 'start') {
+            activeCorePermissionRequests.set(req.key, req)
+            corePermissionRelay?.({
+                type: 'permission-request',
+                key: req.key,
+                pluginName: req.pluginName,
+                permission: req.permission,
+            })
+        } else {
+            activeCorePermissionRequests.delete(req.key)
+            if (decided !== undefined) {
+                corePermissionRelay?.({
+                    type: 'permission-resolved',
+                    key: req.key,
+                })
+            }
+        }
+    },
 });
 
 // A fullscreen plugin frame sits above the whole app (z-index 1000), which
@@ -650,6 +839,27 @@ function watchAlertLayer() {
     })
 }
 
+// Server core: another device changed the shared decisions; forget cached ones.
+export function invalidatePluginPermissionCache() {
+    pluginPermissionGate.invalidate()
+}
+
+// Client: answer a permission request relayed from the server core.
+export async function answerCorePermissionRequest(req: {
+    key: string
+    pluginName: string
+    permission: string
+}): Promise<boolean | undefined> {
+    if (isCoreRuntime()) return undefined
+    return await pluginPermissionGate.answerExternal(
+        req.pluginName,
+        req.key,
+        req.permission as PluginPermission,
+    )
+}
+
+export const needsPluginPermissionReload = pluginPermissionGate.needsRuntimeReload
+
 export async function resetAllPluginPermissions() {
     await pluginPermissionGate.resetAll()
 }
@@ -666,7 +876,7 @@ type PluginV3ProviderOptions = PluginV2ProviderOptions & {
     model?: LLMModel
 }
 
-export const customV3ProviderMetaStore:LLMModel[] = []
+export { customV3ProviderMetaStore }
 
 const urlBlacklist = [
     'risuai.xyz',
@@ -713,8 +923,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
     // dialog was open, so applying it could put back an older copy over newer
     // messages. Rejecting (not returning) lets the plugin see that nothing was
     // written. The answer is kept, so the plugin's next write goes through.
-    const withDbWrite = <A extends any[]>(write: (...args: A) => unknown) => {
+    const withDbWrite = <A extends any[]>(write: (...args: A) => unknown, target?: (...args: A) => string) => {
         return async (...args: A): Promise<void> => {
+            const origin = isCoreRuntime() && target ? target(...args) : undefined
             const { granted, waited } = await pluginPermissionGate.requestDecision(plugin.name, await getPluginScriptHash(), 'dbWrite', 'periodically')
             if(!granted){
                 return
@@ -723,17 +934,48 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 notifyInfo(language.dbWriteAllowedNextWrite.replace("{}", plugin.name))
                 throw new Error('dbWrite permission was just granted, so this write was not applied: the data may have changed while the user was asked. Read the data again and retry, or call requestPluginPermission("dbWrite") before writing.')
             }
+            if (origin !== undefined && target && target(...args) !== origin) {
+                throw new Error('Plugin write target changed. Read the data again before writing.')
+            }
             await write(...args)
         }
     }
     // Same character as oldApis.getChar/setChar, but with lazy assets filled
     // on read and the manifest kept on an assets-unchanged write (#80).
-    const getCharacterForPlugin = async () => {
-        const char = DBState.db.characters?.[get(selectedCharID)]
-        return await hydratePluginCharacterSnapshot(char ? $state.snapshot(char) : char)
+    const characterSnapshot = (idx: number) => {
+        const pinned = pinnedPhoneIndices()
+        const char = DBState.db.characters?.[idx]
+        const snapshot = char ? $state.snapshot(char) : char
+        if (snapshot && pinned && pinned.charIdx === idx) snapshot.chatPage = pinned.chatIdx
+        return snapshot
+    }
+    const getCharacterForPlugin = async () => hydratePluginCharacterSnapshot(characterSnapshot(pluginCharIdx()))
+    const currentTarget = () => {
+        const idx = pluginCharIdx()
+        const char = DBState.db.characters?.[idx]
+        return JSON.stringify([char?.chaId, char?.chats?.[pluginChatIdx(idx)]?.id])
+    }
+    const prepareCharacter = (idx: number, char: any) => {
+        const current = DBState.db.characters?.[idx]
+        if (isCoreRuntime() && char?.chaId && char.chaId !== current?.chaId) {
+            throw new Error('setCharacter: character changed since the last read')
+        }
+        const pinned = pinnedPhoneIndices()
+        if (pinned && pinned.charIdx === idx && current && char?.chatPage === pinned.chatIdx) {
+            char = { ...char, chatPage: current.chatPage }
+        }
+        return restorePluginCharacterManifest(char, current)
     }
     const setCharacterForPlugin = (char: any) => {
-        oldApis.setChar(restorePluginCharacterManifest(char, DBState.db.characters?.[get(selectedCharID)]))
+        const idx = pluginCharIdx()
+        if(idx === get(selectedCharID)){
+            oldApis.setChar(prepareCharacter(idx, char))
+            return
+        }
+        if(DBState.db.characters?.[idx]){
+            DBState.db.characters[idx] = prepareCharacter(idx, char)
+            saveUnselectedCharacter(idx)
+        }
     }
     const withPluginName = (options: any) => ({
         ...(options ?? {}),
@@ -769,10 +1011,10 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             return oldApis.nativeFetch(url, withPluginName(options));
         },
         getChar: getCharacterForPlugin,
-        setChar: withDbWrite(setCharacterForPlugin),
+        setChar: withDbWrite(setCharacterForPlugin, currentTarget),
         addProvider: (name: string, func: (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => Promise<{ success: boolean, content: string | ReadableStream<string> }>, options?: PluginV3ProviderOptions) => {
             console.warn(`[WARN] addProvider is a powerful API that can potentially be unsafe if used incorrectly. addProvider's functionality might be limited or changed in future updates to ensure security. please use other APIs if possible.`);
-            let provs = get(customProviderStore)
+            let provs = get(localProviderNames)
             provs.push(name)
             const provider = async (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => {
                const conf = await getPermission('provider', 'periodically');
@@ -786,7 +1028,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             }
             pluginV2.providers.set(name, provider)
             pluginV2.providerOptions.set(name, options ?? {})
-            customProviderStore.set(provs)
+            localProviderNames.set(provs)
 
             const modelData:LLMModel = {
                 id: `pluginmodel:::${name}`,
@@ -801,6 +1043,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 tokenizer:options?.model?.tokenizer ??  LLMTokenizer.Unknown
             }
             customV3ProviderMetaStore.push(modelData);
+            providerListChanged()
             addPluginUnloadCallback(plugin.name, () => {
                 // loadV2Plugin() clears the provider map before V3 plugins
                 // unload, so the entry may already be gone; the name and model
@@ -811,16 +1054,17 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                     pluginV2.providerOptions.delete(name);
                 }
 
-                const currentProviders = get(customProviderStore);
+                const currentProviders = get(localProviderNames);
                 const providerIndex = currentProviders.indexOf(name);
                 if(providerIndex !== -1){
                     currentProviders.splice(providerIndex, 1);
-                    customProviderStore.set(currentProviders);
+                    localProviderNames.set(currentProviders);
                 }
 
                 const metaIndex = customV3ProviderMetaStore.indexOf(modelData);
                 if(metaIndex !== -1){
                     customV3ProviderMetaStore.splice(metaIndex, 1);
+                    providerListChanged()
                 }
             });
         },
@@ -837,7 +1081,12 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             addPluginUnloadCallback(plugin.name, () => unregisterTTSPostprocessor(func));
         },
         addRisuScriptHandler: (name: ScriptMode, func: EditFunction) => {
+            v3ScriptHandlers.add(func);
             oldApis.addRisuScriptHandler(name, func);
+            if (isCoreRuntime() && String(name) === 'input') {
+                inputCallScopes.set(func, () => beginInputUi(plugin, iframe))
+                pendingInputHandlers.get(plugin.name)?.()
+            }
             addPluginUnloadCallback(plugin.name, () => oldApis.removeRisuScriptHandler(name, func));
         },
         removeRisuScriptHandler: oldApis.removeRisuScriptHandler,
@@ -1020,7 +1269,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const charIds = Object.keys(db.characters);
             const charId = charIds[index];
             if(charId){
-                return await hydratePluginCharacterSnapshot($state.snapshot(db.characters[charId]));
+                return await hydratePluginCharacterSnapshot(characterSnapshot(Number(charId)));
             }
             return null;
         },
@@ -1029,9 +1278,10 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const charIds = Object.keys(db.characters);
             const charId = charIds[index];
             if(charId){
-                DBState.db.characters[charId] = restorePluginCharacterManifest(char, db.characters[charId])
+                DBState.db.characters[charId] = prepareCharacter(Number(charId), char)
+                saveUnselectedCharacter(Number(charId))
             }
-        }),
+        }, (index) => JSON.stringify(DBState.db.characters[index]?.chaId ?? null)),
         getChatFromIndex: async (characterIndex:number, chatIndex:number) => {
             const db = DBState.db
             const charIds = Object.keys(db.characters);
@@ -1062,11 +1312,12 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             cbsConditions?: CbsConditions
         }) => {
             const db = DBState.db
-            const char = db.characters[get(selectedCharID)];
+            const charIdx = pluginCharIdx();
+            const char = db.characters[charIdx];
             if(!char){
                 throw new Error('No character selected');
             }
-            const chat = char.chats?.[char.chatPage];
+            const chat = char.chats?.[pluginChatIdx(charIdx)];
             if(!chat){
                 throw new Error('No active chat found');
             }
@@ -1108,6 +1359,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             if(charId){
                 const chats = db.characters[charId].chats;
                 if(chats && chats[chatIndex]){
+                    if (isCoreRuntime() && chat?.id && chats[chatIndex].id && chat.id !== chats[chatIndex].id) {
+                        throw new Error('setChatToIndex: chat changed since the last read')
+                    }
                     // A chat built from scratch keeps the slot's id: the
                     // server stores chat bodies by id.
                     if(chat && typeof chat === 'object' && !chat.id && chats[chatIndex].id){
@@ -1124,22 +1378,29 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                     }
                 }
             }
+        }, (index, page) => {
+            const char = DBState.db.characters[index]
+            return JSON.stringify([char?.chaId, char?.chats?.[page]?.id])
         }),
         getCurrentCharacterIndex: () => {
+            const pinned = pinnedPhoneIndices()
+            if(pinned) return pinned.charIdx
             return get(selectedCharID)
         },
         getCurrentChatIndex: () => {
+            const pinned = pinnedPhoneIndices()
+            if(pinned) return pinned.chatIdx
             const db = DBState.db
             const charId = get(selectedCharID)
-            return db.characters[charId].chatPage
+            return db.characters[charId]?.chatPage ?? -1
         },
         getCurrentLorebookEntries: () => {
-            const charId = get(selectedCharID)
+            const charId = pluginCharIdx()
             const char = DBState.db.characters[charId]
             if(!char){
                 return []
             }
-            const page = char.chatPage
+            const page = pluginChatIdx(charId)
             const characterLore = char.globalLore ?? []
             const chatLore = char.chats?.[page]?.localLore ?? []
             const moduleLore = getModuleLorebooks()
@@ -1147,7 +1408,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         },
         //New names for character APIs, to match API naming conventions
         getCharacter: getCharacterForPlugin,
-        setCharacter: withDbWrite(setCharacterForPlugin),
+        setCharacter: withDbWrite(setCharacterForPlugin, currentTarget),
 
         showContainer: (
             //more types may be added in future
@@ -1172,6 +1433,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                     fullscreenPluginFrames.add(iframe);
                     watchAlertLayer();
                     applyFullscreenFrameLayer(iframe);
+                    if (isCoreRuntime()) pluginFrameShown(plugin.name, iframe);
                     break;
                 }
                 default: {
@@ -1182,13 +1444,14 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         hideContainer: () => {
             iframe.style.display = "none";
             fullscreenPluginFrames.delete(iframe);
+            if (isCoreRuntime()) pluginFrameHidden(plugin.name);
         },
         getRootDocument: async () => {
             const conf = await getPermission('mainDom');
             if(!conf){
                 return null;
             }
-            return new SafeDocument(document, plugin.name);
+            return new SafeDocument(isCoreRuntime() ? getPluginShadowDocument() : document, plugin.name);
         },
         registerSetting: (
             name:string,
@@ -1413,13 +1676,18 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             })
         },
 
+        // Server core: shown on the phone while it is connected.
         alert: (msg:string) => {
+            if (isCoreRuntime() && relayPluginAlert('normal', String(msg))) return
             return alertNormal(msg)
         },
-        alertConfirm: (msg:string) => {
+        alertConfirm: async (msg:string) => {
+            const relayed = isCoreRuntime() ? relayPluginAlert('confirm', String(msg)) : null
+            if (relayed) return (await relayed) === 'yes'
             return alertConfirm(msg)
         },
         alertError: (msg:string) => {
+            if (isCoreRuntime() && relayPluginAlert('error', String(msg))) return
             return alertError(msg)
         },
         getRuntimeInfo: () => {
@@ -1467,6 +1735,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             } catch (e) {
                 // Plugins already handle `written === false` (LIBRA/Flashback).
                 console.error(`[RisuAI Plugin: ${plugin.name}] pluginStorage.setItem("${key}") failed`, e)
+                const message = language.pluginWriteFailed.replace('{}', plugin.name)
+                if (isCoreRuntime()) relayPluginAlert('error', message)
+                else alertError(message)
                 return false
             }
             recordOwner('save', key, plugin.name)
@@ -1535,6 +1806,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             staticModel?: string
             allowPlugins?: boolean
         }) => {
+            const pinned = pinnedPhoneIndices()
+            const chat = pinned ? DBState.db.characters[pinned.charIdx]?.chats[pinned.chatIdx] ?? null : getCurrentChat()
+            if (pinned && chat?._placeholder) throw new Error('Plugin UI chat is not loaded')
             return requestChatDataMain({
                 formated: options.messages,
                 bias: {},
@@ -1548,9 +1822,10 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                 // explicitly with `allowPlugins: true`, accepting responsibility
                 // for avoiding provider-to-provider call loops.
                 blockPlugins: !options.allowPlugins,
-            }, options.mode)
+            }, options.mode, null, chat)
         },
         sendChat: async (message: string) => {
+            const origin = isCoreRuntime() ? currentTarget() : undefined
             const conf = await getPermission('sendChat');
             if(!conf){
                 return false;
@@ -1558,6 +1833,11 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
 
             if(typeof message !== 'string'){
                 throw new Error("Message must be a string");
+            }
+
+            if(isCoreRuntime()){
+                if (origin !== currentTarget()) throw new Error('Chat changed before sendChat was authorized')
+                return await sendChatAsServerJob(message);
             }
 
             if(get(doingChat)){
@@ -1663,6 +1943,8 @@ export async function loadV3Plugins(plugins:RisuPlugin[]){
         entry.eventTarget.removeEventListener(entry.type, entry.listener, entry.options);
     }
     pluginEventListeners.length = 0;
+    syncRootKeyEvents()
+    if (isCoreRuntime()) pluginPermissionGate.beginRuntime()
 
     const loadPromises = plugins.map(plugin => executePluginV3(plugin));
     await Promise.all(loadPromises);
@@ -1670,10 +1952,14 @@ export async function loadV3Plugins(plugins:RisuPlugin[]){
 
 export async function reloadV3Plugin(plugin:RisuPlugin){
     await unloadV3Plugin(plugin.name);
+    if (!plugin.enabled || (!isCoreRuntime() && (await isServerPluginUiEnabled()) !== false)) return
     await executePluginV3(plugin);
 }
 
 export async function executePluginV3(plugin:RisuPlugin){
+    // Awaited before the running check, so that check and the push below stay together.
+    const relayFrames = isCoreRuntime() && await isServerPluginUiEnabled();
+    const phoneDevice = relayFrames ? await getPhoneDevice() : null;
 
     const alreadyRunning = v3PluginInstances.find(p => p.name === plugin.name);
     if(alreadyRunning){
@@ -1685,6 +1971,11 @@ export async function executePluginV3(plugin:RisuPlugin){
     iframe.style.display = "none";
     document.body.appendChild(iframe);
     const host = new SandboxHost(makeRisuaiAPIV3(iframe, plugin));
+    if (relayFrames) {
+        host.guestPrelude = frameMirrorScript(phoneDevice);
+        registerPluginFrame(plugin.name, iframe);
+        host.onFrameMessage = (data) => handlePluginFrameMessage(plugin.name, data);
+    }
     v3PluginInstances.push({
         name: plugin.name,
         host

@@ -1,18 +1,18 @@
 <script lang="ts">
-	import { requestChatData } from "src/ts/process/request/request";
-    import { doingChat, type OpenAIChat } from "../../ts/process/index.svelte";
+    import { doingChat } from "../../ts/process/index.svelte";
     import { syncDoingChat } from "../../ts/process/generationState";
-    import { setDatabase, type character, type Message, type Database } from "../../ts/storage/database.svelte";
-	import { DBState } from 'src/ts/stores.svelte';
-    import { selectedCharID } from "../../ts/stores.svelte";
+    import { requestAutoSuggestions } from "../../ts/process/autoSuggest";
+    import { coreConnected, coreJobs, sendSuggest, translateInput } from "../../ts/core/coreClient";
+    import { isCoreRuntime } from "../../ts/core/coreFlag";
+    import { isNodeServer } from "../../ts/platform";
+    import { type character, type Message } from "../../ts/storage/database.svelte";
+    import { DBState, selectedCharID } from 'src/ts/stores.svelte';
     import { translate } from "src/ts/translator/translator";
     import { CopyIcon, LanguagesIcon, RefreshCcwIcon } from "@lucide/svelte";
-    import { alertConfirm } from "src/ts/alert";
+    import { alertConfirm, notifyError } from "src/ts/alert";
     import { language } from "src/lang";
-    import { getUserName, replacePlaceholders } from "../../ts/util";
     import { onDestroy } from 'svelte';
     import { ParseMarkdown } from "src/ts/parser/parser.svelte";
-    import {defaultAutoSuggestPrompt} from "../../ts/storage/defaultPrompts.js";
 
     interface Props {
         send: () => any;
@@ -20,115 +20,189 @@
     }
 
     let { send, messageInput }: Props = $props();
-    let suggestMessages:string[] = $state(DBState.db.characters[$selectedCharID]?.chats[DBState.db.characters[$selectedCharID].chatPage]?.suggestMessages)
-    let suggestMessagesTranslated:string[] = $state()
+    let suggestMessages:string[] = $state([])
+    let suggestMessagesTranslated:string[] = $state([])
     let toggleTranslate:boolean = $state(DBState.db.autoTranslate)
-    let progress:boolean = $state();
-    let progressChatPage=-1;
-    let abortController:AbortController;
-    let chatPage:number = $state()
+    let localProgress:boolean = $state(false);
+    let progressTargetChatId = '';
+    let abortController:AbortController | null = null;
+    let translateToken = 0;
+
+    const serverManaged = $derived(!isCoreRuntime() && (isNodeServer || $coreConnected));
+    const currentChar = $derived($selectedCharID > -1 ? DBState.db.characters[$selectedCharID] : null);
+    const currentChat = $derived(currentChar ? currentChar.chats[currentChar.chatPage] : null);
+    const currentChatId = $derived(currentChat?.id ?? '');
+    const currentCoreJob = $derived(currentChatId ? $coreJobs.get(currentChatId) : undefined);
+    const isBusy = $derived($doingChat || currentCoreJob !== undefined);
+    const showProgress = $derived(localProgress || currentCoreJob?.mode === 'suggest');
 
     const updateSuggestions = () => {
-        if($selectedCharID > -1 && !$doingChat) {
-            if(progressChatPage > 0 && progressChatPage != chatPage){
-                progress=false
-                abortController?.abort()
+        if ($selectedCharID > -1) {
+            if (progressTargetChatId && progressTargetChatId !== currentChatId) {
+                localProgress = false;
+                progressTargetChatId = '';
+                abortController?.abort();
+                abortController = null;
             }
-            let currentChar = DBState.db.characters[$selectedCharID];
-            suggestMessages = currentChar?.chats[currentChar.chatPage].suggestMessages
+            if (isBusy) {
+                suggestMessages = [];
+            } else {
+                const stored = currentChat?.suggestMessages;
+                suggestMessages = Array.isArray(stored) ? stored : [];
+            }
+        } else {
+            suggestMessages = [];
         }
-    }
-    
+    };
 
-    const unsub = doingChat.subscribe(async (v) => {
-        if(v) {
-            progress=false
-            abortController?.abort()
-            suggestMessages = []
+    const runLocalAutoSuggest = (force = false) => {
+        // In server mode, suggestions are generated once by the server core after
+        // a new reply is committed. Never auto-bill from the browser on mount,
+        // room switch, reconnect, or setting toggle.
+        if (serverManaged) return;
+        if (!DBState.db.useAutoSuggestions && !force) return;
+        if ($selectedCharID < 0) return;
+
+        const targetChar = DBState.db.characters[$selectedCharID];
+        const targetChat = targetChar?.chats[targetChar.chatPage];
+        if (!targetChar || !targetChat || targetChat._placeholder) return;
+        if (!force && Array.isArray(targetChat.suggestMessages) && targetChat.suggestMessages.length > 0) {
+            return;
         }
-        if(!v && $selectedCharID > -1 && (!suggestMessages || suggestMessages.length === 0) && !progress){
-            let currentChar:character = DBState.db.characters[$selectedCharID];
-            let messages:Message[] = []
-            
-            messages = [...messages, ...currentChar.chats[currentChar.chatPage].message];
-            let lastMessages:Message[] = messages.slice(Math.max(messages.length - 10, 0));
-            if(lastMessages.length === 0)
-                return
-            const prompt = DBState.db.autoSuggestPrompt && DBState.db.autoSuggestPrompt.length > 0 ? DBState.db.autoSuggestPrompt : defaultAutoSuggestPrompt
-            let promptbody:OpenAIChat[] = [
-            {
-                role:'system',
-                content: replacePlaceholders(prompt, currentChar.name)
-            }
-            ,{
-                role: 'user', 
-                content: lastMessages.map(b=>(b.role==='char'? currentChar.name : getUserName())+":"+b.data).reduce((a,b)=>a+','+b)
-            }
-            ]
+        if (localProgress) return;
 
-            if(DBState.db.subModel === "textgen_webui" || DBState.db.subModel === 'mancer' || DBState.db.subModel.startsWith('local_')){
-                promptbody = [
-                    {
-                        role: 'system',
-                        content: replacePlaceholders(DBState.db.autoSuggestPrompt, currentChar.name)
-                    },
-                    ...lastMessages.map(({ role, data }) => ({
-                        role: role === "user" ? "user" as const : "assistant" as const,
-                        content: data,
-                    })),
-                ]
-            }
+        const messages: Message[] = [...targetChat.message];
+        if (messages.length === 0) return;
 
-            progress = true
-            progressChatPage = chatPage
-            abortController = new AbortController()
-            requestChatData({
-                formated: promptbody,
-                bias: {},
-                currentChar : currentChar as character
-            }, 'submodel', abortController.signal).then(rq2=>{
-                if(rq2.type !== 'fail' && rq2.type !== 'streaming' && rq2.type !== 'multiline' && progress){
-                    var suggestMessagesNew = rq2.result.split('\n').filter(msg => msg.startsWith('-')).map(msg => msg.replace('-','').trim())
-                    const db:Database = DBState.db;
-                    db.characters[$selectedCharID].chats[currentChar.chatPage].suggestMessages = suggestMessagesNew
-                    suggestMessages = suggestMessagesNew
-                }
-                progress = false
-            })
-            }
-    })
+        const targetChaId = targetChar.chaId;
+        const targetChatId = targetChat.id;
+        const tailLen = messages.length;
+        const tailId = messages[tailLen - 1]?.chatId ?? '';
+        const tailData = messages[tailLen - 1]?.data ?? '';
 
-    const translateSuggest = async (toggle, messages)=>{
+        localProgress = true;
+        progressTargetChatId = targetChatId;
+        const controller = new AbortController();
+        abortController = controller;
+
+        void requestAutoSuggestions(DBState.db, targetChar as character, messages, controller.signal).then((outcome) => {
+            if (abortController !== controller) return;
+            abortController = null;
+            localProgress = false;
+            progressTargetChatId = '';
+
+            if (!outcome.ok) {
+                return;
+            }
+            const charNow = DBState.db.characters.find((c) => c?.chaId === targetChaId);
+            const chatNow = charNow?.chats.find((c) => c?.id === targetChatId);
+            if (!chatNow || chatNow._placeholder) return;
+            const latestTail = chatNow.message[chatNow.message.length - 1];
+            if (
+                chatNow.message.length !== tailLen ||
+                (latestTail?.chatId ?? '') !== tailId ||
+                (latestTail?.data ?? '') !== tailData
+            ) {
+                return;
+            }
+            chatNow.suggestMessages = outcome.suggestions;
+            if (currentChatId === targetChatId && !isBusy) {
+                suggestMessages = outcome.suggestions;
+            }
+        });
+    };
+
+    const unsub = doingChat.subscribe((v) => {
+        if (v) {
+            localProgress = false;
+            progressTargetChatId = '';
+            abortController?.abort();
+            abortController = null;
+            suggestMessages = [];
+            return;
+        }
+        if (!serverManaged && $selectedCharID > -1 && (!suggestMessages || suggestMessages.length === 0) && !localProgress) {
+            runLocalAutoSuggest(false);
+        }
+    });
+
+    const translateSuggest = async (toggle: boolean, messages: string[], chatId: string) => {
+        const token = ++translateToken;
         // The translate button is hidden while Translator Language is Disabled (''),
         // so a toggle started from autoTranslate must not send requests either.
-        if(toggle && DBState.db.translator !== '' && messages && messages.length > 0) {
-            suggestMessagesTranslated = []
-            for(let i = 0; i < suggestMessages.length; i++){
-                let msg = suggestMessages[i]
-                let translated = await translate(msg, false)
-                suggestMessagesTranslated[i] = translated
+        if (toggle && DBState.db.translator !== '' && DBState.db.translatorType !== 'none' && messages && messages.length > 0) {
+            suggestMessagesTranslated = [];
+            const nextTranslated: string[] = [];
+            for (let i = 0; i < messages.length; i++) {
+                let translated: string;
+                try {
+                    if (serverManaged && (!currentChar?.chaId || !chatId)) return;
+                    translated = serverManaged
+                        ? await translateInput(currentChar.chaId, chatId, messages[i], false)
+                        : await translate(messages[i], false);
+                } catch (error) {
+                    if (token === translateToken && currentChatId === chatId) notifyError(error);
+                    return;
+                }
+                if (token !== translateToken || currentChatId !== chatId) return;
+                nextTranslated[i] = translated;
+                suggestMessagesTranslated = [...nextTranslated];
             }
+        } else {
+            suggestMessagesTranslated = [];
         }
+    };
+
+    async function handleManualReroll() {
+        const result = await alertConfirm(language.askReRollAutoSuggestions);
+        if (!result) return;
+        if (serverManaged) {
+            if (!currentChar?.chaId || !currentChat?.id) return;
+            try {
+                suggestMessages = [];
+                await sendSuggest(currentChar.chaId, currentChat.id);
+            } catch (err) {
+                notifyError(err);
+                updateSuggestions();
+            }
+            return;
+        }
+        suggestMessages = [];
+        if (currentChat) {
+            currentChat.suggestMessages = [];
+        }
+        // Pulse compat store to preserve local reroll flow, then re-converge.
+        doingChat.set(true);
+        doingChat.set(false);
+        syncDoingChat();
     }
 
-    onDestroy(unsub)
+    onDestroy(() => {
+        translateToken++;
+        abortController?.abort();
+        abortController = null;
+        unsub();
+    });
 
     $effect.pre(() => {
-        $selectedCharID
-        //FIXME add selectedChatPage for optimize render
-        chatPage = DBState.db.characters[$selectedCharID].chatPage
-        updateSuggestions()
+        $selectedCharID;
+        currentChatId;
+        currentChat?.suggestMessages;
+        isBusy;
+        updateSuggestions();
     });
-    $effect.pre(() => {translateSuggest(toggleTranslate, suggestMessages)});
+    $effect.pre(() => {
+        void translateSuggest(toggleTranslate, suggestMessages, currentChatId);
+    });
 </script>
 
 <div class="ml-4 flex flex-wrap">
-    {#if progress}
+    {#if showProgress}
         <div class="flex bg-textcolor2 p-2 rounded-lg items-center">
             <div class="loadmove mx-2"></div>
             <div>{language.creatingSuggestions}</div>
-        </div>        
-    {:else if !$doingChat}
+        </div>
+    {:else if !isBusy}
         {#if DBState.db.translator !== ''}
             <div class="flex mr-2 mb-2">
                 <button class={"bg-textcolor2 hover:bg-darkbutton font-bold py-2 px-4 rounded-sm " + (toggleTranslate ? 'text-green-500' : 'text-textcolor')}
@@ -138,25 +212,12 @@
                 >
                     <LanguagesIcon/>
                 </button>
-            </div>    
+            </div>
         {/if}
-        
 
         <div class="flex mr-2 mb-2">
             <button class="bg-textcolor2 hover:bg-darkbutton font-bold py-2 px-4 rounded-sm text-textcolor"
-                onclick={() => {
-                    alertConfirm(language.askReRollAutoSuggestions).then((result) => {
-                        if(result) {
-                            suggestMessages = []
-                            // pulse the compat store to retrigger the subscriber
-                            // above, then re-converge it with generationStates
-                            // (covers a generation starting in the async gap)
-                            doingChat.set(true)
-                            doingChat.set(false)        
-                            syncDoingChat()
-                        }
-                    })
-                }}
+                onclick={handleManualReroll}
             >
                 <RefreshCcwIcon/>
             </button>
@@ -179,7 +240,6 @@
                 </button>
             </div>
         {/each}
-        
     {/if}
 </div>
 

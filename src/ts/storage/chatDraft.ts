@@ -19,6 +19,8 @@ export interface ChatDraft {
     m: string
     /** Translate-input buffer (input-translation feature). */
     t: string
+    /** Present when reopening an input still being processed by the core. */
+    submissionId?: string
 }
 
 const PREFIX = 'drafts/'
@@ -52,14 +54,14 @@ async function ensureIndex(): Promise<void> {
 const maybeSaved = new Set<string>()
 
 // Serialized write queue. Every persist runs after the previous one settles, so
-// operations on the same key keep their submission order. Errors are swallowed:
-// a failed draft write must never disrupt chatting.
+// operations on the same key keep their submission order. Background saves
+// are best-effort; an explicit submission waits for its own write.
 let writeChain: Promise<void> = Promise.resolve()
 function enqueue(op: () => Promise<void>): void {
     writeChain = writeChain.then(() => op().catch(() => {}))
 }
 
-async function persistSave(key: string, draft: ChatDraft): Promise<void> {
+async function persistSave(key: string, draft: ChatDraft & { submissionId?: string }): Promise<void> {
     if (!draft.m && !draft.t) { await persistRemove(key); return }
     await ensureIndex()
     const bytes = new TextEncoder().encode(JSON.stringify(draft))
@@ -87,6 +89,33 @@ function cancelPending() {
     }
 }
 
+// A pagehide flush must not recreate the submitted draft after the core
+// has acknowledged it. Any edit (including the translation) is a new draft.
+const submissions = new Map<string, ChatDraft>()
+
+function isSubmitted(key: string, draft: ChatDraft): boolean {
+    const sent = submissions.get(key)
+    if (!sent) return false
+    if (sent.m === draft.m && sent.t === draft.t) return true
+    submissions.delete(key)
+    return false
+}
+
+export function stageChatDraft(chaId: string, chatId: string, draft: ChatDraft, submissionId: string) {
+    const key = chatDraftKey(chaId, chatId)
+    cancelPending()
+    submissions.set(key, draft)
+    const ready = writeChain.then(() => persistSave(key, { ...draft, submissionId }))
+    writeChain = ready.catch(err => console.warn('[chatDraft] Failed to stage submitted draft:', err))
+    return {
+        submissionId,
+        ready,
+        release() {
+            if (submissions.get(key) === draft) submissions.delete(key)
+        },
+    }
+}
+
 /** Load a chat's draft, or null if none. No round trip when the index says none. */
 export async function loadChatDraft(chaId: string, chatId: string): Promise<ChatDraft | null> {
     if (!chaId || !chatId) return null
@@ -100,7 +129,14 @@ export async function loadChatDraft(chaId: string, chatId: string): Promise<Chat
         const buf = await forageStorage.getItem(key)
         if (!buf || buf.length === 0) return null
         const obj = JSON.parse(new TextDecoder().decode(buf))
-        return { m: obj.m ?? '', t: obj.t ?? '' }
+        const draft: ChatDraft = { m: obj.m ?? '', t: obj.t ?? '' }
+        if (typeof obj.submissionId === 'string' && obj.submissionId) {
+            draft.submissionId = obj.submissionId
+            // Restore the pagehide/debounce guard too. Writing the same text
+            // back without its ID prevents the server from consuming it.
+            if (!submissions.has(key)) submissions.set(key, draft)
+        }
+        return draft
     } catch {
         return null
     }
@@ -110,6 +146,7 @@ export async function loadChatDraft(chaId: string, chatId: string): Promise<Chat
 export function scheduleSaveChatDraft(chaId: string, chatId: string, draft: ChatDraft): void {
     if (!chaId || !chatId) return
     const key = chatDraftKey(chaId, chatId)
+    if (isSubmitted(key, draft)) return
     cancelPending()
     saveTimer = setTimeout(() => {
         saveTimer = null
@@ -120,13 +157,16 @@ export function scheduleSaveChatDraft(chaId: string, chatId: string, draft: Chat
 /** Immediate save (blur / chat switch / unmount / page hide). Cancels any pending debounce. */
 export function flushChatDraft(chaId: string, chatId: string, draft: ChatDraft): void {
     if (!chaId || !chatId) return
+    const key = chatDraftKey(chaId, chatId)
+    if (isSubmitted(key, draft)) return
     cancelPending()
-    enqueue(() => persistSave(chatDraftKey(chaId, chatId), draft))
+    enqueue(() => persistSave(key, draft))
 }
 
 /** Drop a chat's draft after its message is sent. The chat lives on, so the key stays writable. */
 export function removeChatDraft(chaId: string, chatId: string): void {
     if (!chaId || !chatId) return
+    submissions.delete(chatDraftKey(chaId, chatId))
     cancelPending()
     enqueue(() => persistRemove(chatDraftKey(chaId, chatId)))
 }

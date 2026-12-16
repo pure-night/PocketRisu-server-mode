@@ -20,6 +20,7 @@
   } from "../../ts/stores.svelte";
     import { setDatabase, folderDisplayMode, type folder, type ArchivedCharacterStub, type FolderDisplayMode } from "../../ts/storage/database.svelte";
     import { promptActivateCharacter } from "../../ts/characterArchive";
+    import { isNodeServer } from "../../ts/platform";
     import { ArchiveIcon } from "@lucide/svelte";
     import { DBState, openCharacterManager, folderSettingsTarget } from 'src/ts/stores.svelte';
     import { tooltipRight } from "src/ts/gui/tooltip";
@@ -44,7 +45,7 @@
   addCharacter,
     changeChar,
     deselectCharacter,
-    getCharImage,
+    getCharThumb,
   } from "../../ts/characters";
     import CharConfig from "./CharConfig.svelte";
     import { language } from "../../lang";
@@ -76,7 +77,9 @@
     sideBarMode = 0;
     editMode = false;
     settingsOpen.set(false);
-    CharEmotion.set({});
+    // In server mode the active room owns this state. Opening settings
+    // does not change rooms, so there may be no new event to restore it.
+    if (!isNodeServer) CharEmotion.set({});
   }
 
   type sortTypeNormal = { type:'normal',img: string, index: number, name:string }
@@ -844,7 +847,7 @@
           >
           {#if char.type === 'normal'}
             <SidebarAvatar 
-              src={char.img ? getCharImage(char.img, "plain") : "/none.webp"} 
+              src={char.img ? getCharThumb(char.img) : "/none.webp"} 
               size="56" 
               rounded={IconRounded} 
               name={char.name}
@@ -853,7 +856,7 @@
           {:else if char.type === 'archived'}
             <div class="relative">
               <SidebarAvatar 
-                src={char.img ? getCharImage(char.img, "plain") : "/none.webp"} 
+                src={char.img ? getCharThumb(char.img) : "/none.webp"} 
                 size="56" 
                 rounded={IconRounded} 
                 name={`${char.name} (${language.deactivatedBadge})`}
@@ -866,7 +869,7 @@
           {:else if char.type === "folder"}
             {#key char.color}
             {#key char.name}
-              <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.display === 'image' && char.img ? getCharImage(char.img, "plain") : ""}
+              <SidebarAvatar src="slot" size="56" rounded={IconRounded} bordered name={char.name} color={char.color} backgroundimg={char.display === 'image' && char.img ? getCharThumb(char.img) : ""}
               oncontextmenu={(e) => {
                 e.preventDefault()
                 // Folder settings dialog (name / color / image), shared with the character manager.
@@ -978,7 +981,7 @@
                 {#if char2.type === 'archived'}
                   <div class="relative">
                     <SidebarAvatar 
-                      src={char2.img ? getCharImage(char2.img, "plain") : "/none.webp"} 
+                      src={char2.img ? getCharThumb(char2.img) : "/none.webp"} 
                       size="56" 
                       rounded={IconRounded} 
                       name={`${char2.name} (${language.deactivatedBadge})`}
@@ -990,7 +993,7 @@
                   </div>
                 {:else}
                   <SidebarAvatar 
-                    src={char2.img ? getCharImage(char2.img, "plain") : "/none.webp"} 
+                    src={char2.img ? getCharThumb(char2.img) : "/none.webp"} 
                     size="56" 
                     rounded={IconRounded} 
                     name={char2.name}
@@ -1209,7 +1212,7 @@
             >
               <div class="shrink-0">
                 <SidebarAvatar
-                  src={rc.image ? getCharImage(rc.image, "plain") : "/none.webp"}
+                  src={rc.image ? getCharThumb(rc.image) : "/none.webp"}
                   size="36"
                   rounded={IconRounded}
                   name={rc.name}

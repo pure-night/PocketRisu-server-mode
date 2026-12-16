@@ -276,7 +276,13 @@ export async function getEmotion(db:Database,chaEmotion:{[key:string]: [string, 
                 datas.push(await getCharImage(currentChar.image ?? '', 'plain'))
             }
             else{
-                datas.push(currEmotion[currEmotion.length - 1][1])
+                const raw = currEmotion[currEmotion.length - 1][1]
+                if (raw && !raw.startsWith('data:') && !raw.startsWith('http://') && !raw.startsWith('https://') && !raw.startsWith('blob:') && !raw.startsWith('/')) {
+                    const resolved = await getCharImage(raw, 'plain')
+                    if (resolved) datas.push(resolved)
+                } else {
+                    datas.push(raw)
+                }
             }
         }
     }

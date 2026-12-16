@@ -118,7 +118,7 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == v* ]]; then
             echo "version=${GITHUB_REF_NAME#v}" >> $GITHUB_OUTPUT
           else
-            echo "version=$(node -e "console.log(require('./portable/package.json').version)")" >> $GITHUB_OUTPUT
+            echo "version=$(node -e "const p=require('./portable/package.json');console.log(p.version+'.'+((p.serverMode||{}).build??0))")" >> $GITHUB_OUTPUT
           fi
 
       - name: Download Node.js binary (Windows)
@@ -292,6 +292,14 @@ jobs:
         shell: bash
         run: |
           touch portable/.portable
+          # Server mode versions are <PocketRisu base>.<serverMode.build>; the
+          # tag must match package.json so the updater sees the same version.
+          EXPECTED="$(node -e "const p=require('./portable/package.json');console.log(p.version+'.'+((p.serverMode||{}).build??0))")"
+          if [ "${{ steps.version.outputs.version }}" != "$EXPECTED" ]; then
+            echo "Tag version ${{ steps.version.outputs.version }} does not match package.json ($EXPECTED)."
+            exit 1
+          fi
+          printf 'v%s' "$EXPECTED" > portable/.installed-version
 
       # Boot the assembled portable with its bundled Node and trimmed
       # node_modules; catches any server dependency the generator missed.
@@ -333,37 +341,26 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          NAME="PocketRisu-v${VERSION}-win-x64"
-          LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-win-x64"
+          NAME="PocketRisu-server-mode-v${VERSION}-win-x64"
           cd portable
           7z a -tzip "../${NAME}.zip" .
-          # Dual asset: legacy filename for v1.5.x in-app self-update.
-          # v1.5.x server.cjs has the old "RisuAI-NodeOnly-" prefix hardcoded;
-          # this copy lets that code path keep working through the transition.
-          cp "../${NAME}.zip" "../${LEGACY_NAME}.zip"
 
       - name: Package portable (Unix)
         if: matrix.platform != 'win'
         shell: bash
         run: |
           VERSION="${{ steps.version.outputs.version }}"
-          NAME="PocketRisu-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
-          LEGACY_NAME="RisuAI-NodeOnly-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
+          NAME="PocketRisu-server-mode-v${VERSION}-${{ matrix.platform }}-${{ matrix.arch }}"
           mv portable "$NAME"
           tar -czf "${NAME}.tar.gz" "$NAME"
           rm -rf "$NAME"
-          # Dual asset: legacy filename for v1.5.x in-app self-update.
-          # v1.5.x server.cjs has the old "RisuAI-NodeOnly-" prefix hardcoded;
-          # this copy lets that code path keep working through the transition.
-          cp "${NAME}.tar.gz" "${LEGACY_NAME}.tar.gz"
 
       - name: Upload portable artifact
         uses: actions/upload-artifact@v7
         with:
           name: portable-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
-            PocketRisu-*
-            RisuAI-NodeOnly-*
+            PocketRisu-server-mode-*
           retention-days: 1
 
   release:
@@ -385,5 +382,4 @@ jobs:
           generate_release_notes: true
           draft: true
           files: |
-            PocketRisu-*
-            RisuAI-NodeOnly-*
+            PocketRisu-server-mode-*

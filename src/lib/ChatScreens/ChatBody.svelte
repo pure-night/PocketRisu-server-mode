@@ -1,9 +1,11 @@
 <script lang="ts">
     import isEqual from "lodash/isEqual"
     import { DBState } from 'src/ts/stores.svelte'
+    import { isNodeServer } from 'src/ts/platform'
     import { sleep } from "src/ts/util"
     import { alertError } from "../../ts/alert"
-    import { tick } from 'svelte'
+    import { tick, untrack } from 'svelte'
+    import { chatDisplayLookup } from 'src/ts/core/pluginUiClient'
     import { addMetadataToElement, getDistance, ParseMarkdown, postTranslationParse, resolveInlayPlaceholders, trimMarkdown, type CbsConditions, type simpleCharacterArgument } from "../../ts/parser/parser.svelte"
     import { getLLMCache, translateHTML } from "../../ts/translator/translator"
     import { getModuleAssets, getModules } from "src/ts/process/modules";
@@ -11,6 +13,14 @@
     import { getFileSrc, resolvePrioritizedAssetManifestNames } from "src/ts/globalApi.svelte";
     import { get } from "svelte/store";
     import { doingChat } from "src/ts/process/generationState";
+    import {
+        translateBody,
+        type BodyTranslationTarget,
+        clearServerTranslationFailed,
+        coreConnected,
+        coreJobs,
+        isServerTranslationFailed,
+    } from "src/ts/core/coreClient";
 
     interface Props {
         character?: simpleCharacterArgument|string|null
@@ -49,7 +59,57 @@
     let lastParsed = ''
     let lastCharArg:string|simpleCharacterArgument = null
     let lastChatId = -10
+    let deferredServerAutoTranslate = false
+
+    function getMessageMeta(messageIndex: number): { activeChatId: string; messageChatId: string; isLatestCharMessage: boolean } {
+        if (messageIndex < 0) {
+            return { activeChatId: '', messageChatId: '', isLatestCharMessage: false }
+        }
+        try {
+            const currentChar = getCurrentCharacter()
+            const activeChat = currentChar?.chats?.[currentChar.chatPage]
+            const activeChatId = activeChat?.id ?? ''
+            const messages = activeChat?.message
+            const msg = messages?.[messageIndex]
+            const messageChatId = typeof msg?.chatId === 'string' ? msg.chatId : ''
+            let lastCharIndex = -1
+            if (Array.isArray(messages)) {
+                for (let i = messages.length - 1; i >= 0; i--) {
+                    const m = messages[i]
+                    if (m && m.role === 'char' && !m.isComment && !m.disabled) {
+                        lastCharIndex = i
+                        break
+                    }
+                }
+            }
+            return {
+                activeChatId,
+                messageChatId,
+                isLatestCharMessage: lastCharIndex >= 0 && messageIndex >= lastCharIndex,
+            }
+        } catch {
+            return { activeChatId: '', messageChatId: '', isLatestCharMessage: false }
+        }
+    }
+
+    let serverAutoTranslateDeferred = $derived.by(() => {
+        if (retranslate || !$coreConnected || role !== 'char' || idx < 0) return false
+        const { activeChatId, messageChatId, isLatestCharMessage } = getMessageMeta(idx)
+        if (messageChatId.startsWith('__core_stream__')) return true
+        if (!activeChatId) return false
+        const job = $coreJobs.get(activeChatId)
+        if (!job) return false
+        return isLatestCharMessage
+    })
+    function captureTarget(index: number): BodyTranslationTarget | undefined {
+        if (!isNodeServer && !get(coreConnected)) return undefined
+        const char = getCurrentCharacter()
+        const chat = char?.chats?.[char.chatPage]
+        return { chaId: char?.chaId ?? '', chatId: chat?.id ?? '', index, messageId: chat?.message?.[index]?.chatId ?? '' }
+    }
+
     type TranslationRequest = {
+        target?: BodyTranslationTarget
         data: string
         charArg: string | simpleCharacterArgument
         chatID: number
@@ -60,10 +120,7 @@
     }
 
     let translationFlight: Promise<string> | null = null
-    let translationPendingData: string | null = null
-    let translationPendingCharArg:string|simpleCharacterArgument = null
-    let translationPendingChatID: number | null = null
-    let translationPendingRetranslate = false
+    let pendingTranslation: TranslationRequest | null = null
     let translationActiveRequest: TranslationRequest | null = null
 
     const translationLoadingHTML = `<div style="display:flex;justify-content:center;align-items:center;height:48px;"><div style="animation: spin 1s linear infinite; border-radius: 50%; height: 32px; width: 32px; border: 2px solid #3b82f6; border-top: 2px solid transparent;"></div></div><style>@keyframes spin { to { transform: rotate(360deg); } }</style>`
@@ -73,7 +130,7 @@
     }
 
     const isSameTranslationTarget = (a: TranslationRequest | null, b: TranslationRequest | null) => {
-        return !!a && !!b && a.data === b.data && a.chatID === b.chatID && isEqual(a.charArg, b.charArg)
+        return !!a && !!b && a.data === b.data && a.chatID === b.chatID && isEqual(a.target, b.target) && isEqual(a.charArg, b.charArg)
     }
 
     const shouldQueueTranslation = (request: TranslationRequest, existing: TranslationRequest | null) => {
@@ -86,56 +143,43 @@
         return request.retranslate && !existing.retranslate
     }
 
-    const getPendingTranslationRequest = (): TranslationRequest | null => {
-        if(translationPendingData === null || translationPendingChatID === null){
-            return null
-        }
-        return {
-            data: translationPendingData,
-            charArg: translationPendingCharArg,
-            chatID: translationPendingChatID,
-            retranslate: translationPendingRetranslate,
-        }
-    }
-
     const queueLatestTranslation = (request: TranslationRequest) => {
-        const queued = getPendingTranslationRequest()
-        const existing = queued ?? translationActiveRequest
-        if(!shouldQueueTranslation(request, existing)){
-            return
+        if (shouldQueueTranslation(request, pendingTranslation ?? translationActiveRequest)) {
+            pendingTranslation = request
         }
-        translationPendingData = request.data
-        translationPendingCharArg = request.charArg
-        translationPendingChatID = request.chatID
-        translationPendingRetranslate = request.retranslate
     }
 
     const takePendingTranslation = () => {
-        const queued = getPendingTranslationRequest()
-        translationPendingData = null
-        translationPendingCharArg = null
-        translationPendingChatID = null
-        translationPendingRetranslate = false
+        const queued = pendingTranslation
+        pendingTranslation = null
         return queued
+    }
+
+    function parseBody(data: string, char: string | simpleCharacterArgument, mode: 'notrim' | 'pretranslate', index: number) {
+        const display = untrack(() => chatDisplayLookup(typeof char === 'string' ? char : char?.chaId, index))
+        return ParseMarkdown(data, char, mode, index, getCbsCondition(), display)
     }
 
     const translateOnce = async (request: TranslationRequest, mode: 'notrim', fallbackParsed: string) => {
         let transResult = ''
+        const target = request.target
+        const translate = (text: string) => translateHTML(text, false, request.charArg, request.chatID, request.retranslate,
+            target ? { requestBody: (body, regenerate) => translateBody(target, body, regenerate), coreBusy: () => get(coreJobs).size > 0 } : undefined)
 
         if(DBState.db.translatorType === 'llm' && DBState.db.translateBeforeHTMLFormatting){
             await sleep(100)
-            const translatedData = await translateHTML(request.data, false, request.charArg, request.chatID, request.retranslate)
+            const translatedData = await translate(request.data)
             const marked = await ParseMarkdown(translatedData, request.charArg, mode, request.chatID, getCbsCondition())
             transResult = marked
         }
         else if(!DBState.db.legacyTranslation){
-            const marked = await ParseMarkdown(request.data, request.charArg, 'pretranslate', request.chatID, getCbsCondition())
-            const translated = await postTranslationParse(await translateHTML(marked, false, request.charArg, request.chatID, request.retranslate))
+            const marked = await parseBody(request.data, request.charArg, 'pretranslate', request.chatID)
+            const translated = await postTranslationParse(await translate(marked))
             transResult = translated
         }
         else{
-            const marked = await ParseMarkdown(request.data, request.charArg, mode, request.chatID, getCbsCondition())
-            const translated = await translateHTML(marked, false, request.charArg, request.chatID, request.retranslate)
+            const marked = await parseBody(request.data, request.charArg, mode, request.chatID)
+            const translated = await translate(marked)
             transResult = translated
         }
 
@@ -195,10 +239,7 @@
                 translating = false
                 translationActiveRequest = null
                 translationFlight = null
-                translationPendingData = null
-                translationPendingCharArg = null
-                translationPendingChatID = null
-                translationPendingRetranslate = false
+                pendingTranslation = null
             }
         })()
 
@@ -225,33 +266,44 @@
     let shouldRenderRawStreaming = $derived(renderRawStreaming && !translated && !retranslate)
 
     const markParsing = async (data: string, charArg: string | simpleCharacterArgument, chatID: number, requestedRevision: number, tries?:number) => {
-        // track 'translated' and 'retranslate' state
+        // track 'translated', 'retranslate', and server auto-translate deferral state
         translated;
         retranslate;
+        const deferServerAutoTranslate = serverAutoTranslateDeferred
+        const { messageChatId } = getMessageMeta(chatID)
+        if (retranslate && messageChatId) {
+            clearServerTranslationFailed(messageChatId)
+        }
         const preservePendingContent = lastRenderedRevision !== null && requestedRevision !== lastRenderedRevision
         let lastParsedQueue = ''
         let mode = 'notrim' as const
         try {
-            if((!isEqual(lastCharArg, charArg)) || (chatID !== lastChatId)){
+            if((!isEqual(lastCharArg, charArg)) || (chatID !== lastChatId) || (deferredServerAutoTranslate && !deferServerAutoTranslate)){
                 lastParsedQueue = ''
                 lastCharArg = charArg
                 lastChatId = chatID
                 let translateText = false
                 try {
-                    // The Auto Translation checkbox is hidden while Translator Language is
-                    // Disabled (''), so a stale autoTranslate must not keep translating.
-                    if(DBState.db.autoTranslate && DBState.db.translator){
-                        if(DBState.db.autoTranslateCachedOnly && DBState.db.translatorType === 'llm'){
-                            const cache = DBState.db.translateBeforeHTMLFormatting
-                            ? await getLLMCache(data)
-                            : !DBState.db.legacyTranslation
-                            ? await getLLMCache(await ParseMarkdown(data, charArg, 'pretranslate', chatID, getCbsCondition()))
-                            : await getLLMCache(await ParseMarkdown(data, charArg, mode, chatID, getCbsCondition()))
-                  
-                            translateText = cache !== null
-                        }
-                        else{
-                            translateText = true
+                    if (deferServerAutoTranslate) {
+                        deferredServerAutoTranslate = true
+                        translateText = false
+                    } else {
+                        deferredServerAutoTranslate = false
+                        // The Auto Translation checkbox is hidden while Translator Language is
+                        // Disabled (''), so a stale autoTranslate must not keep translating.
+                        if(DBState.db.autoTranslate && DBState.db.translator && DBState.db.translatorType !== 'none' && !isServerTranslationFailed(messageChatId)){
+                            if(DBState.db.autoTranslateCachedOnly && DBState.db.translatorType === 'llm'){
+                                const cache = DBState.db.translateBeforeHTMLFormatting
+                                ? await getLLMCache(data)
+                                : !DBState.db.legacyTranslation
+                                ? await getLLMCache(await parseBody(data, charArg, 'pretranslate', chatID))
+                                : await getLLMCache(await parseBody(data, charArg, mode, chatID))
+
+                                translateText = cache !== null
+                            }
+                            else{
+                                translateText = true
+                            }
                         }
                     }
 
@@ -271,8 +323,9 @@
                     console.error(error)
                 }
             }
-            if(retranslate || translated){
+            if((retranslate || translated) && !deferServerAutoTranslate){
                 const translationRequest = {
+                    target: untrack(() => captureTarget(chatID)),
                     data,
                     charArg,
                     chatID,
@@ -296,7 +349,7 @@
                 return transResult
             }
             else{
-                const marked = await ParseMarkdown(data, charArg, mode, chatID, getCbsCondition())
+                const marked = await parseBody(data, charArg, mode, chatID)
                 lastParsedQueue = marked
                 lastCharArg = charArg
                 return marked

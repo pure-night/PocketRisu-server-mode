@@ -47,9 +47,10 @@ FROM base AS runtime
 ARG TARGETARCH
 WORKDIR /app
 
-# Install cloudflared for remote access tunnel support
+# Install cloudflared for remote access tunnel support, Chromium for the server core,
+# and tini as PID 1 so Chromium child processes that exit (core restarts) get reaped
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates \
+    && apt-get install -y --no-install-recommends curl ca-certificates chromium tini \
     && curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${TARGETARCH}" \
        -o /usr/local/bin/cloudflared \
     && chmod +x /usr/local/bin/cloudflared \
@@ -63,8 +64,12 @@ COPY --from=builder /app/server ./server
 COPY --from=builder /app/dist ./dist
 
 ENV NODE_ENV=production
+ENV RISU_CORE_CHROMIUM=/usr/bin/chromium
 EXPOSE 6001
 
-CMD ["pnpm", "runserver"]
+ENTRYPOINT ["/usr/bin/tini", "--"]
+# node directly, not `pnpm runserver`: pnpm exits on SIGTERM without waiting, so the
+# server never ran its flush (debounced chat/DB writes) before the container stopped.
+CMD ["node", "server/node/server.cjs"]
 
 # ------------------------------------------------------------------------------------------

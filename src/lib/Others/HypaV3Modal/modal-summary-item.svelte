@@ -21,7 +21,7 @@
   } from "src/ts/process/memory/hypav3";
   import { type OpenAIChat } from "src/ts/process/index.svelte";
   import { type Message } from "src/ts/storage/database.svelte";
-  import { translateHTML } from "src/ts/translator/translator";
+  import { translateSummary } from "src/ts/core/coreClient";
   import { alertConfirm } from "src/ts/alert";
   import { DBState, selectedCharID } from "src/ts/stores.svelte";
   import type {
@@ -133,7 +133,7 @@
 
   async function translate(text: string, regenerate: boolean): Promise<string> {
     try {
-      return await translateHTML(text, false, "", -1, regenerate);
+      return await translateSummary(text, regenerate);
     } catch (error) {
       return `Translation failed: ${error}`;
     }

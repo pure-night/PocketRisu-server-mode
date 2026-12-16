@@ -480,12 +480,42 @@ function quietSandboxTerminated(): Promise<never> {
     return failed;
 }
 
+// A plugin may leave its confirmation promise pending forever. Drop only
+// that RPC on stop, not other calls or the plugin's open settings frame.
+const forgetCallback = new WeakMap<Promise<unknown>, () => void>()
+
+// Optional lifecycle for interactive core input handlers. Key by the exact
+// function so removing a plugin callback still works without a wrapper.
+export const inputCallScopes = new WeakMap<Function, () => (aborted: boolean) => Promise<void>>()
+
+export async function awaitPluginCall<T>(call: Promise<T> | T, signal: AbortSignal): Promise<T> {
+    const pending = Promise.resolve(call)
+    let cancel: () => void
+    const stopped = new Promise<never>((_, reject) => {
+        cancel = () => {
+            forgetCallback.get(pending)?.()
+            reject(signal.reason)
+        }
+        if (signal.aborted) cancel()
+        else signal.addEventListener('abort', cancel, { once: true })
+    })
+    try {
+        return await Promise.race([pending, stopped])
+    } finally {
+        signal.removeEventListener('abort', cancel!)
+    }
+}
+
 export class SandboxHost {
     private iframe: HTMLIFrameElement;
     private apiFactory: any;
     // uuid v4 draws from crypto.getRandomValues, which works on plain-HTTP
     // origins; crypto.randomUUID is secure-context only and threw here.
     private nonce = v4();
+    // Plugin UI relay (core only): script run in the frame before the
+    // plugin's code, and where the frame's relay messages go.
+    public guestPrelude = '';
+    public onFrameMessage: ((data: any) => void) | null = null;
     private csp = `connect-src 'none'; script-src 'nonce-${this.nonce}' 'wasm-unsafe-eval'; frame-src 'none'; object-src 'none'; style-src * 'unsafe-inline'; default-src 'none'; img-src * data: blob:; font-src * data: blob:; media-src * data: blob:; base-uri 'none';`;
 
     private instanceRegistry = new Map<string, any>();
@@ -651,7 +681,10 @@ export class SandboxHost {
                         this.iframe.contentWindow?.postMessage(message, '*', transferables);
                     });
                     const pending = this.pendingCallbacks.get(reqId);
-                    if (pending) pending.call = call;
+                    if (pending) {
+                        pending.call = call;
+                        forgetCallback.set(call, () => this.pendingCallbacks.delete(reqId));
+                    }
                     return call;
                 };
                 this.callbackWrapperCache.set(cbRef.id, wrapper);
@@ -861,6 +894,10 @@ export class SandboxHost {
         const messageHandler = async (event: MessageEvent) => {
             if (event.source !== this.iframe.contentWindow) return;
             const data = event.data as RpcMessage;
+            if ((data as any)?.type === 'PUI_FRAME') {
+                this.onFrameMessage?.(data);
+                return;
+            }
 
 
             if (data.type === 'CALLBACK_RETURN') {
@@ -875,6 +912,7 @@ export class SandboxHost {
                         }
                     }
                     this.pendingCallbacks.delete(data.reqId!);
+                    if (req.call) forgetCallback.delete(req.call);
                 }
                 return;
             }
@@ -988,7 +1026,7 @@ export class SandboxHost {
             (async () => {
                 const availableRootMethods = new Set(${guestMethodNames});
                 ${GUEST_BRIDGE_SCRIPT}
-                    
+                ${this.guestPrelude}
                 (async () => {
                     ${userCode}
                 })()

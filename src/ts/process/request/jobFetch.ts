@@ -60,9 +60,10 @@ export interface JobFetchOptions {
     maxContext?: number
     streaming: boolean
     /** 'main' = chat generation (recoverable at boot, per-chat guard).
+     *  'core' = guarded generation recovered only by the server core.
      *  'aux' = pipeline side request (translate / memory / …) riding the job
      *  transport only for its reconnectable stream — relay-only server-side. */
-    jobKind?: 'main' | 'aux'
+    jobKind?: 'main' | 'core' | 'aux'
     /** Upstream request timeout, forwarded to the server job. */
     timeoutMs?: number
     /** Base delay of the stream-reattach backoff (default 1000ms). Injectable
@@ -150,7 +151,8 @@ export function makeJobFetch(opts: JobFetchOptions): typeof fetch {
                 // but its id never arrived. Find it by this generation's id.
                 if (signal?.aborted && opts.generationId) {
                     void (async () => {
-                        const listed = await fetch('/api/model-jobs?active=1', { headers: await authHeader() })
+                        const listUrl = opts.jobKind === 'core' ? '/api/model-jobs?active=1&kind=core' : '/api/model-jobs?active=1'
+                        const listed = await fetch(listUrl, { headers: await authHeader() })
                         const { jobs } = await listed.json() as { jobs?: { id: string, chatId?: string, generationId?: string }[] }
                         const own = jobs?.find((job) => job.generationId === opts.generationId && job.chatId === opts.realChatId)
                         if (own) await fetch(`/api/model-jobs/${own.id}`, { method: 'DELETE', headers: await authHeader() })

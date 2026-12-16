@@ -1,0 +1,741 @@
+'use strict'
+
+const fs = require('fs')
+const os = require('os')
+const path = require('path')
+const { spawn } = require('child_process')
+
+const LOG_PREFIX = '[CoreLauncher]'
+const CDP_COMMAND_TIMEOUT_MS = 15_000
+const RESTART_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000]
+const STABLE_CONNECTION_MS = 5 * 60_000
+const HEALTH_CHECK_INTERVAL_MS = 10_000
+const DISCONNECT_GRACE_MS = 90_000
+// A frozen core page keeps its WebSocket "alive" (Chromium's network process answers
+// pings), so the page itself is probed over CDP; this many misses in a row = restart.
+const PAGE_PROBE_INTERVAL_MS = 30_000
+const PAGE_PROBE_TIMEOUT_MS = 15_000
+const PAGE_PROBE_MAX_MISSES = 3
+const KILL_GRACE_MS = 5_000
+const MAX_STDIO_LINES = 20
+const PAGE_LOG_MAX_LEN = 300
+const PAGE_LOG_WINDOW_MS = 60_000
+const PAGE_LOG_MAX_PER_MIN = 20
+
+function findChromiumExecutable() {
+    const fromEnv = String(process.env.RISU_CORE_CHROMIUM || '').trim()
+    if (fromEnv) return fromEnv
+
+    const candidates = []
+    if (process.platform === 'linux') {
+        candidates.push(
+            '/usr/bin/chromium',
+            '/usr/bin/chromium-browser',
+            '/usr/bin/google-chrome-stable',
+            '/usr/bin/google-chrome',
+            '/snap/bin/chromium'
+        )
+    } else if (process.platform === 'win32') {
+        const roots = [
+            process.env.ProgramFiles,
+            process.env['ProgramFiles(x86)'],
+            process.env.LOCALAPPDATA,
+        ].filter(Boolean)
+        for (const root of roots) {
+            candidates.push(path.join(root, 'Google', 'Chrome', 'Application', 'chrome.exe'))
+        }
+        for (const root of roots) {
+            candidates.push(path.join(root, 'Microsoft', 'Edge', 'Application', 'msedge.exe'))
+        }
+    } else if (process.platform === 'darwin') {
+        candidates.push(
+            '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+            '/Applications/Chromium.app/Contents/MacOS/Chromium',
+            '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'
+        )
+    }
+
+    for (const candidate of candidates) {
+        try {
+            if (fs.existsSync(candidate)) return candidate
+        } catch {}
+    }
+    return null
+}
+
+function isHttpsUrl(url) {
+    try {
+        return new URL(url).protocol === 'https:'
+    } catch {
+        return typeof url === 'string' && url.startsWith('https://')
+    }
+}
+
+function createLineRingBuffer(maxLines) {
+    const lines = []
+    let remainder = ''
+
+    function push(chunk) {
+        remainder += chunk.toString('utf-8')
+        const parts = remainder.split(/\r?\n/)
+        remainder = parts.pop() || ''
+        if (remainder.length > 4096) {
+            remainder = remainder.slice(-4096)
+        }
+        for (const part of parts) {
+            const trimmed = part.trimEnd()
+            if (!trimmed) continue
+            lines.push(trimmed)
+            if (lines.length > maxLines) lines.shift()
+        }
+    }
+
+    function getLines() {
+        const out = lines.slice()
+        const tail = remainder.trimEnd()
+        if (tail) {
+            out.push(tail)
+            if (out.length > maxLines) out.shift()
+        }
+        return out
+    }
+
+    return { push, getLines }
+}
+
+function createCdpPipeClient(writePipe, readPipe, onEvent, onPipeError) {
+    let nextId = 0
+    let closed = false
+    const pending = new Map()
+    let readBuf = Buffer.alloc(0)
+
+    function failAll(reason) {
+        if (closed) return
+        closed = true
+        for (const [id, entry] of Array.from(pending.entries())) {
+            pending.delete(id)
+            clearTimeout(entry.timer)
+            entry.reject(new Error(reason))
+        }
+    }
+
+    function handleRawMessage(raw) {
+        let msg
+        try {
+            msg = JSON.parse(raw)
+        } catch {
+            return
+        }
+        if (typeof msg.id === 'number' && pending.has(msg.id)) {
+            const entry = pending.get(msg.id)
+            pending.delete(msg.id)
+            clearTimeout(entry.timer)
+            if (msg.error) {
+                entry.reject(new Error(msg.error.message || `CDP error (${entry.method})`))
+            } else {
+                entry.resolve(msg.result)
+            }
+            return
+        }
+        if (typeof msg.method === 'string') {
+            try {
+                onEvent(msg)
+            } catch (err) {
+                onPipeError?.(err)
+            }
+        }
+    }
+
+    readPipe.on('data', (chunk) => {
+        if (closed) return
+        readBuf = readBuf.length === 0 ? chunk : Buffer.concat([readBuf, chunk])
+        let nulIdx = readBuf.indexOf(0)
+        while (nulIdx !== -1) {
+            const raw = readBuf.subarray(0, nulIdx).toString('utf-8')
+            readBuf = nulIdx + 1 < readBuf.length ? readBuf.subarray(nulIdx + 1) : Buffer.alloc(0)
+            if (raw.length > 0) {
+                handleRawMessage(raw)
+            }
+            nulIdx = readBuf.indexOf(0)
+        }
+    })
+
+    readPipe.on('error', (err) => {
+        failAll(`CDP read pipe error: ${err?.message || err}`)
+        onPipeError?.(err)
+    })
+    readPipe.on('close', () => {
+        failAll('CDP read pipe closed')
+    })
+    writePipe.on('error', (err) => {
+        failAll(`CDP write pipe error: ${err?.message || err}`)
+        onPipeError?.(err)
+    })
+    writePipe.on('close', () => {
+        failAll('CDP write pipe closed')
+    })
+
+    function send(method, params = {}, sessionId = undefined) {
+        if (closed) {
+            return Promise.reject(new Error(`CDP pipe closed before ${method}`))
+        }
+        return new Promise((resolve, reject) => {
+            const id = ++nextId
+            const timer = setTimeout(() => {
+                if (!pending.has(id)) return
+                pending.delete(id)
+                reject(new Error(`CDP command timed out: ${method}`))
+            }, CDP_COMMAND_TIMEOUT_MS)
+            timer.unref?.()
+
+            pending.set(id, { resolve, reject, timer, method })
+
+            const payload = sessionId !== undefined
+                ? { id, method, params, sessionId }
+                : { id, method, params }
+            try {
+                writePipe.write(JSON.stringify(payload) + '\0')
+            } catch (err) {
+                pending.delete(id)
+                clearTimeout(timer)
+                reject(err)
+            }
+        })
+    }
+
+    return {
+        send,
+        close: () => failAll('CDP client closed'),
+    }
+}
+
+function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, logger = console }) {
+    const disabled = String(process.env.RISU_CORE_LAUNCH || '').trim().toLowerCase() === 'off'
+
+    let state = disabled ? 'disabled' : 'stopped'
+    let executable = null
+    let restarts = 0
+    let launchCount = 0
+    let lastExit = null
+    let lastError = null
+    let startedAt = null
+
+    let started = false
+    let stopped = false
+    let currentRun = null
+    let restartTimer = null
+    let healthTimer = null
+    let backoffIndex = 0
+    let connectedSince = null
+    let disconnectedSince = null
+    let processHooksAttached = false
+    const pageLogTimestamps = []
+
+    function logPageError(tag, text) {
+        const now = Date.now()
+        while (pageLogTimestamps.length > 0 && now - pageLogTimestamps[0] >= PAGE_LOG_WINDOW_MS) {
+            pageLogTimestamps.shift()
+        }
+        if (pageLogTimestamps.length >= PAGE_LOG_MAX_PER_MIN) return
+        pageLogTimestamps.push(now)
+
+        const singleLine = String(text ?? '').replace(/[\r\n]+/g, ' ').trim()
+        const line = `${LOG_PREFIX} [${tag}] ${singleLine}`
+        const truncated = line.length > PAGE_LOG_MAX_LEN
+            ? `${line.slice(0, PAGE_LOG_MAX_LEN - 3)}...`
+            : line
+        logger.error?.(truncated)
+    }
+
+    function cleanupProfileDir(run) {
+        if (!run?.profileDir || run.profileCleaned) return
+        try {
+            fs.rmSync(run.profileDir, { recursive: true, force: true })
+            run.profileCleaned = true
+        } catch {}
+    }
+
+    function stopHealthCheck() {
+        if (healthTimer) {
+            clearInterval(healthTimer)
+            healthTimer = null
+        }
+    }
+
+    function startHealthCheck(run) {
+        stopHealthCheck()
+        healthTimer = setInterval(() => {
+            if (stopped || run.terminated || run.killing || currentRun !== run) return
+            const now = Date.now()
+            probePage(run, now)
+            let connected = false
+            try {
+                connected = !!isCoreConnected()
+            } catch {
+                connected = false
+            }
+
+            if (connected) {
+                disconnectedSince = null
+                if (connectedSince === null) {
+                    connectedSince = now
+                } else if (backoffIndex > 0 && now - connectedSince >= STABLE_CONNECTION_MS) {
+                    backoffIndex = 0
+                }
+                return
+            }
+
+            connectedSince = null
+            if (disconnectedSince === null) {
+                disconnectedSince = now
+            } else if (now - disconnectedSince >= DISCONNECT_GRACE_MS) {
+                lastError = 'Core not connected for 90s'
+                logger.warn?.(`${LOG_PREFIX} ${lastError}; restarting Chromium`)
+                requestRestart(run)
+            }
+        }, HEALTH_CHECK_INTERVAL_MS)
+        healthTimer.unref?.()
+    }
+
+    function probePage(run, now) {
+        if (!run.cdp || !run.pageSessionId || run.probeInFlight) return
+        if (now - (run.lastProbeAt || 0) < PAGE_PROBE_INTERVAL_MS) return
+        run.lastProbeAt = now
+        run.probeInFlight = true
+        let timer = null
+        const timeout = new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error('probe timeout')), PAGE_PROBE_TIMEOUT_MS)
+            timer.unref?.()
+        })
+        Promise.race([
+            run.cdp.send('Runtime.evaluate', { expression: '1', returnByValue: true }, run.pageSessionId),
+            timeout,
+        ]).then(() => {
+            run.probeMisses = 0
+        }, (err) => {
+            if (stopped || run.terminated || run.killing || currentRun !== run) return
+            run.probeMisses = (run.probeMisses || 0) + 1
+            logger.warn?.(`${LOG_PREFIX} Core page did not respond (${run.probeMisses}/${PAGE_PROBE_MAX_MISSES}): ${err?.message || err}`)
+            if (run.probeMisses >= PAGE_PROBE_MAX_MISSES) {
+                lastError = 'Core page unresponsive'
+                logger.warn?.(`${LOG_PREFIX} ${lastError}; restarting Chromium`)
+                requestRestart(run)
+            }
+        }).finally(() => {
+            clearTimeout(timer)
+            run.probeInFlight = false
+        })
+    }
+
+    function killRun(run) {
+        if (!run || run.terminated || run.killing) return
+        run.killing = true
+        run.cdp?.close()
+        try {
+            if (process.platform === 'win32') {
+                run.child.kill()
+            } else {
+                run.child.kill('SIGTERM')
+            }
+        } catch {}
+
+        run.killTimer = setTimeout(() => {
+            run.killTimer = null
+            if (run.terminated) return
+            try {
+                if (process.platform === 'win32') {
+                    run.child.kill()
+                } else {
+                    run.child.kill('SIGKILL')
+                }
+            } catch {}
+        }, KILL_GRACE_MS)
+        run.killTimer.unref?.()
+    }
+
+    function requestRestart(run) {
+        if (stopped || !run || run.terminated || run.killing) return
+        state = 'restarting'
+        killRun(run)
+    }
+
+    function scheduleRestart() {
+        if (stopped) return
+        if (restartTimer) {
+            clearTimeout(restartTimer)
+            restartTimer = null
+        }
+        state = 'restarting'
+        const delayMs = RESTART_DELAYS_MS[Math.min(backoffIndex, RESTART_DELAYS_MS.length - 1)]
+        backoffIndex = Math.min(backoffIndex + 1, RESTART_DELAYS_MS.length - 1)
+        logger.info?.(`${LOG_PREFIX} Scheduling Chromium restart in ${Math.round(delayMs / 1000)}s`)
+        restartTimer = setTimeout(() => {
+            restartTimer = null
+            if (!stopped) {
+                launch()
+            }
+        }, delayMs)
+        restartTimer.unref?.()
+    }
+
+    function handleRunTerminated(run, code, signal) {
+        if (run.terminated) return
+        run.terminated = true
+        if (run.killTimer) {
+            clearTimeout(run.killTimer)
+            run.killTimer = null
+        }
+        run.cdp?.close()
+        cleanupProfileDir(run)
+
+        if (currentRun === run) {
+            currentRun = null
+            stopHealthCheck()
+        }
+
+        const now = Date.now()
+        lastExit = { code: code ?? null, signal: signal ?? null, at: now }
+
+        if (connectedSince !== null && now - connectedSince >= STABLE_CONNECTION_MS) {
+            backoffIndex = 0
+        }
+        connectedSince = null
+        disconnectedSince = null
+
+        if (stopped) {
+            state = 'stopped'
+            detachProcessHooks()
+            return
+        }
+
+        const abnormal = !run.killing || (code !== 0 && code !== null) || !!signal
+        if (abnormal) {
+            const detail = `code=${code ?? 'null'}, signal=${signal ?? 'null'}`
+            if (!run.killing) {
+                lastError = `Chromium exited (${detail})`
+            }
+            const tail = run.stdioLines.getLines()
+            if (tail.length > 0) {
+                logger.warn?.(`${LOG_PREFIX} Chromium exited (${detail}). Last output:\n${tail.join('\n')}`)
+            } else {
+                logger.warn?.(`${LOG_PREFIX} Chromium exited (${detail})`)
+            }
+        }
+
+        scheduleRestart()
+    }
+
+    function handleCdpEvent(run, msg) {
+        if (stopped || run.terminated) return
+        const { method, params = {}, sessionId } = msg
+
+        if (method === 'Page.javascriptDialogOpening') {
+            run.cdp?.send('Page.handleJavaScriptDialog', { accept: false }, sessionId ?? run.pageSessionId).catch(() => {})
+            return
+        }
+
+        if (method === 'Inspector.targetCrashed') {
+            if (!run.pageSessionId || sessionId === run.pageSessionId) {
+                lastError = 'Core page target crashed'
+                logger.error?.(`${LOG_PREFIX} ${lastError}; restarting`)
+                requestRestart(run)
+            }
+            return
+        }
+
+        if (method === 'Target.detachedFromTarget') {
+            if (run.pageSessionId && params.sessionId === run.pageSessionId) {
+                lastError = 'Core page target detached'
+                logger.warn?.(`${LOG_PREFIX} ${lastError}; restarting`)
+                requestRestart(run)
+            }
+            return
+        }
+
+        if (method === 'Target.targetDestroyed') {
+            if (run.pageTargetId && params.targetId === run.pageTargetId) {
+                lastError = 'Core page target destroyed'
+                logger.warn?.(`${LOG_PREFIX} ${lastError}; restarting`)
+                requestRestart(run)
+            }
+            return
+        }
+
+        if (method === 'Runtime.exceptionThrown') {
+            if (run.pageSessionId && sessionId && sessionId !== run.pageSessionId) return
+            const details = params.exceptionDetails || {}
+            const text = details.exception?.description || details.text || 'Uncaught exception'
+            logPageError('page:exception', text)
+            return
+        }
+
+        if (method === 'Runtime.consoleAPICalled') {
+            if (run.pageSessionId && sessionId && sessionId !== run.pageSessionId) return
+            if (params.type !== 'error') return
+            const args = Array.isArray(params.args) ? params.args : []
+            const text = args.map((a) => a?.value ?? a?.description ?? a?.type ?? '').join(' ')
+            logPageError('page:error', text)
+        }
+    }
+
+    async function bootstrapCdp(run, coreUrl) {
+        try {
+            const targetsRes = await run.cdp.send('Target.getTargets')
+            if (stopped || run.terminated) return
+
+            const targetInfos = Array.isArray(targetsRes?.targetInfos) ? targetsRes.targetInfos : []
+            const pageTarget = targetInfos.find((t) => t.type === 'page')
+            let targetId = pageTarget?.targetId
+            if (!targetId) {
+                const created = await run.cdp.send('Target.createTarget', { url: 'about:blank' })
+                if (stopped || run.terminated) return
+                targetId = created?.targetId
+            }
+            if (!targetId) {
+                throw new Error('Could not obtain a page target')
+            }
+            run.pageTargetId = targetId
+
+            // Target.targetDestroyed is only emitted when target discovery is enabled.
+            run.cdp.send('Target.setDiscoverTargets', { discover: true }).catch(() => {})
+
+            const attached = await run.cdp.send('Target.attachToTarget', {
+                targetId,
+                flatten: true,
+            })
+            if (stopped || run.terminated) return
+
+            const sessionId = attached?.sessionId
+            if (!sessionId) {
+                throw new Error('Target.attachToTarget returned no sessionId')
+            }
+            run.pageSessionId = sessionId
+
+            await run.cdp.send('Page.enable', {}, sessionId)
+            await run.cdp.send('Runtime.enable', {}, sessionId)
+            await run.cdp.send('Inspector.enable', {}, sessionId)
+            if (stopped || run.terminated) return
+
+            const token = mintToken()
+            const source = `window.__risuCoreToken = ${JSON.stringify(token)}; window.__risuCoreKey = ${JSON.stringify(coreKey)}`
+            await run.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source }, sessionId)
+            if (stopped || run.terminated) return
+
+            const navResult = await run.cdp.send('Page.navigate', { url: coreUrl }, sessionId)
+            if (stopped || run.terminated) return
+            if (navResult?.errorText) {
+                throw new Error(`Page.navigate failed: ${navResult.errorText}`)
+            }
+
+            state = 'running'
+            logger.info?.(`${LOG_PREFIX} Core launched (pid=${run.child.pid}, url=${coreUrl})`)
+        } catch (err) {
+            if (stopped || run.terminated) return
+            const msg = err?.message || String(err)
+            lastError = `CDP setup failed: ${msg}`
+            logger.error?.(`${LOG_PREFIX} ${lastError}`)
+            requestRestart(run)
+        }
+    }
+
+    function launch() {
+        if (restartTimer) {
+            clearTimeout(restartTimer)
+            restartTimer = null
+        }
+        if (stopped) return
+
+        if (launchCount > 0) {
+            restarts += 1
+        }
+        launchCount += 1
+        state = 'starting'
+        startedAt = Date.now()
+        connectedSince = null
+        disconnectedSince = startedAt
+
+        let profileDir = null
+        try {
+            const coreUrl = getCoreUrl()
+            profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risu-core-'))
+
+            const args = [
+                '--headless=new',
+                '--remote-debugging-pipe',
+                '--no-first-run',
+                '--no-default-browser-check',
+                '--disable-gpu',
+                '--disable-extensions',
+                '--mute-audio',
+                '--disable-background-timer-throttling',
+                '--disable-renderer-backgrounding',
+                '--disable-backgrounding-occluded-windows',
+                '--disable-features=Translate,MediaRouter,OptimizationHints',
+                // Plugin windows are laid out here at the device's size. Lazy lists
+                // (IntersectionObserver without a root) only see the part inside this
+                // window, so it must not be smaller than a device screen (headless
+                // default is 800x600: rows lower on the phone never loaded).
+                '--window-size=2560,2560',
+                `--user-data-dir=${profileDir}`,
+            ]
+            if (process.platform === 'linux') {
+                args.push('--disable-dev-shm-usage')
+                if (typeof process.getuid === 'function' && process.getuid() === 0) {
+                    args.push('--no-sandbox')
+                }
+            }
+            if (isHttpsUrl(coreUrl)) {
+                args.push('--ignore-certificate-errors')
+            }
+            args.push('about:blank')
+
+            const child = spawn(executable, args, {
+                stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+                windowsHide: true,
+            })
+
+            const run = {
+                child,
+                profileDir,
+                profileCleaned: false,
+                terminated: false,
+                killing: false,
+                killTimer: null,
+                stdioLines: createLineRingBuffer(MAX_STDIO_LINES),
+                cdp: null,
+                pageTargetId: null,
+                pageSessionId: null,
+            }
+            currentRun = run
+
+            child.stdout?.on('data', (chunk) => run.stdioLines.push(chunk))
+            child.stdout?.on('error', () => {})
+            child.stderr?.on('data', (chunk) => run.stdioLines.push(chunk))
+            child.stderr?.on('error', () => {})
+
+            child.on('error', (err) => {
+                if (run.terminated) return
+                lastError = `Spawn error: ${err?.message || err}`
+                logger.error?.(`${LOG_PREFIX} Failed to spawn Chromium (${executable}): ${err?.message || err}`)
+                handleRunTerminated(run, null, null)
+            })
+            child.on('exit', (code, signal) => {
+                handleRunTerminated(run, code, signal)
+            })
+            child.on('close', () => {
+                cleanupProfileDir(run)
+            })
+
+            const writePipe = child.stdio[3]
+            const readPipe = child.stdio[4]
+            if (!writePipe || !readPipe) {
+                lastError = 'CDP stdio pipes (fd3/fd4) unavailable'
+                logger.error?.(`${LOG_PREFIX} ${lastError}`)
+                requestRestart(run)
+                return
+            }
+
+            run.cdp = createCdpPipeClient(
+                writePipe,
+                readPipe,
+                (msg) => handleCdpEvent(run, msg),
+                (err) => {
+                    if (stopped || run.terminated || run.killing) return
+                    lastError = `CDP pipe error: ${err?.message || err}`
+                    logger.error?.(`${LOG_PREFIX} ${lastError}`)
+                    requestRestart(run)
+                }
+            )
+
+            startHealthCheck(run)
+            bootstrapCdp(run, coreUrl)
+        } catch (err) {
+            if (profileDir) {
+                try {
+                    fs.rmSync(profileDir, { recursive: true, force: true })
+                } catch {}
+            }
+            lastError = `Launch error: ${err?.message || err}`
+            logger.error?.(`${LOG_PREFIX} ${lastError}`)
+            scheduleRestart()
+        }
+    }
+
+    function onProcessExit() {
+        stopped = true
+        if (currentRun && !currentRun.terminated) {
+            try {
+                currentRun.child.kill()
+            } catch {}
+            cleanupProfileDir(currentRun)
+        }
+    }
+
+    function attachProcessHooks() {
+        if (processHooksAttached) return
+        processHooksAttached = true
+        // Only 'exit': server.cjs already handles SIGTERM/SIGINT/SIGHUP (flush, then
+        // process.exit), and adding signal listeners here would change that flow.
+        process.once('exit', onProcessExit)
+    }
+
+    function detachProcessHooks() {
+        if (!processHooksAttached) return
+        processHooksAttached = false
+        process.removeListener('exit', onProcessExit)
+    }
+
+    function start() {
+        if (disabled) return
+        if (started && !stopped) return
+
+        stopped = false
+        executable = findChromiumExecutable()
+        if (!executable) {
+            state = 'no-browser'
+            logger.warn?.(`${LOG_PREFIX} Chromium/Chrome/Edge를 찾지 못해 서버 코어를 띄우지 않습니다. RISU_CORE_CHROMIUM으로 경로를 지정하세요.`)
+            return
+        }
+
+        started = true
+        attachProcessHooks()
+        launch()
+    }
+
+    function stop() {
+        stopped = true
+        if (restartTimer) {
+            clearTimeout(restartTimer)
+            restartTimer = null
+        }
+        stopHealthCheck()
+        if (!disabled && state !== 'no-browser') {
+            state = 'stopped'
+        }
+        if (currentRun && !currentRun.terminated) {
+            killRun(currentRun)
+        } else {
+            detachProcessHooks()
+        }
+    }
+
+    function getStatus() {
+        return {
+            state,
+            pid: currentRun?.child?.pid ?? null,
+            executable,
+            restarts,
+            lastExit: lastExit ? { ...lastExit } : null,
+            lastError,
+            startedAt,
+        }
+    }
+
+    return {
+        start,
+        stop,
+        getStatus,
+    }
+}
+
+module.exports = { createCoreLauncher }

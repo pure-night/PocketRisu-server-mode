@@ -13,7 +13,9 @@ const fs = require('fs');
 const path = require('path');
 const { execSync } = require('child_process');
 
-const REPO = 'PocketRisu/PocketRisu';
+// Server mode: portable updates come from this fork's releases, never from
+// upstream PocketRisu (that would replace server mode with the original).
+const REPO = 'pure-night/PocketRisu-server-mode';
 const ROOT = path.resolve(__dirname, '..');
 
 const isWin = process.platform === 'win32';
@@ -37,7 +39,8 @@ function getCurrentVersion() {
     }
     try {
         const pkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf-8'));
-        return 'v' + pkg.version;
+        // Release tags are v<PocketRisu base>.<serverMode.build>, e.g. v1.19.0.1.
+        return `v${pkg.version}.${pkg.serverMode?.build ?? 0}`;
     } catch {
         return 'unknown';
     }

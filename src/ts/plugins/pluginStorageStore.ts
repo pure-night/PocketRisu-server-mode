@@ -24,13 +24,25 @@
 
 import { forageStorage } from "../globalApi.svelte";
 import { alertError } from "../alert";
-import { encodeStorageKeyComponent } from "../storage/persistentKv";
+import { decodeStorageKeyComponent, encodeStorageKeyComponent } from "../storage/persistentKv";
 
 const KV_PREFIX = "plugin-storage/";
 const DEFAULT_CACHE_CAP = 64 * 1024 * 1024;
 const SYNC_WRITE_ATTEMPTS = 3;
 const SYNC_WRITE_BACKOFF_MS = 500;
 const INDEX_STALE_MS = 30_000;
+
+// A missing value is also a dependency (a plugin may have chosen defaults).
+// Unknown consumers, synchronous V2 and enumeration retain the full reload.
+let coreReads: Set<string> | null = null;
+export function beginCoreStorageTracking(hasV2: boolean) {
+    coreReads = hasV2 ? null : new Set();
+}
+
+export function needsCorePluginReload(changedKeys: string[]): boolean {
+    const reads = coreReads;
+    return !reads || changedKeys.some(key => reads.has(key));
+}
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -119,6 +131,60 @@ function pendingOp(key: string): PendingOp | undefined {
 
 export function kvKeyFor(key: string): string {
     return KV_PREFIX + encodeStorageKeyComponent(key);
+}
+
+// The plugin key of a server kv key ("plugin-storage/<encoded>"), or null.
+export function keyFromKvKey(kvKey: unknown): string | null {
+    if (typeof kvKey !== "string" || !kvKey.startsWith(KV_PREFIX)) return null;
+    try {
+        return decodeStorageKeyComponent(kvKey.slice(KV_PREFIX.length));
+    } catch {
+        return null;
+    }
+}
+
+// Another page (or the server core) wrote or removed these keys. Forget this
+// page's copy so the next read gets the server's. A key with a write of our
+// own still queued keeps it: that write lands after theirs. A preloaded (V2)
+// cache must keep every key for sync reads, so it is re-read before the old
+// value is replaced instead of being dropped.
+export async function invalidateKeys(keys: string[]): Promise<void> {
+    for (const key of keys) {
+        if (pendingOp(key)) continue;
+        tombstones.delete(key);
+        unparseable.delete(key);
+        if (!preloaded) {
+            cacheDelete(key);
+            knownHashes.delete(key);
+            continue;
+        }
+        let data: Uint8Array | null = null;
+        try {
+            data = await forageStorage.getItem(kvKeyFor(key));
+        } catch (e) {
+            console.warn(`[pluginStorage] re-read of "${key}" failed`, e);
+            continue;
+        }
+        if (pendingOp(key)) continue;
+        if (!data || data.length === 0) {
+            cacheDelete(key);
+            knownHashes.delete(key);
+            index.delete(key);
+            continue;
+        }
+        const text = decoder.decode(data);
+        try {
+            const value = JSON.parse(text);
+            index.set(key, data.length);
+            cacheSet(key, value, data.length, contentHash(text));
+        } catch (e) {
+            console.warn(`[pluginStorage] unparseable value for "${key}" — treating as missing`, e);
+            cacheDelete(key);
+            knownHashes.delete(key);
+            index.delete(key);
+            unparseable.add(key);
+        }
+    }
 }
 
 export function setCacheCap(bytes: number) {
@@ -240,6 +306,7 @@ function maybeRefreshInBackground() {
 }
 
 export async function getItem(key: string): Promise<any | null> {
+    coreReads?.add(key);
     await init();
     const hit = cacheGet(key);
     // A write still on its way to the server is what the caller expects to
@@ -392,6 +459,7 @@ export async function clear(): Promise<void> {
 }
 
 export function keys(): string[] {
+    coreReads = null;
     maybeRefreshInBackground();
     return [...index.keys()];
 }
@@ -401,6 +469,7 @@ export function key(i: number): string | null {
 }
 
 export function length(): number {
+    coreReads = null;
     maybeRefreshInBackground();
     return index.size;
 }
@@ -417,6 +486,7 @@ export function size(key: string): number | undefined {
 }
 
 export function has(key: string): boolean {
+    coreReads?.add(key);
     return index.has(key);
 }
 
@@ -466,6 +536,66 @@ async function topUpMissing(): Promise<void> {
     }
 }
 
+// Back from dormancy: take the server's copy of every key again, as on first
+// open, since change events sent while the page slept never arrived. A key
+// with a write of this page still queued keeps it (that write lands after).
+// A preloaded (V2) cache stays filled throughout so sync reads never see a
+// gap: values are swapped in from one bulk stream, then keys gone from the
+// server are dropped. Resolves true when any value differed.
+export async function reloadFromServer(): Promise<boolean> {
+    const before = new Map(knownHashes);
+    tombstones = new Set();
+    unparseable = new Set();
+    initPromise = null;
+    await init();
+    if (!preloaded) {
+        for (const key of [...cache.keys()]) if (!pendingOp(key)) cacheDelete(key);
+        for (const key of [...knownHashes.keys()]) if (!pendingOp(key)) knownHashes.delete(key);
+        // Not cached means read from the server on next use. Values the
+        // running plugins already read may have changed (a 0→1 toggle keeps
+        // its size), so any earlier read counts as a change.
+        return before.size > 0;
+    }
+    let changed = false;
+    const streamed = new Set<string>();
+    try {
+        await forageStorage.getPluginStorageAll((key, text) => {
+            if (pendingOp(key)) return;
+            streamed.add(key);
+            const hash = contentHash(text);
+            if (knownHashes.get(key) === hash && cache.has(key)) return;
+            let value: any;
+            try {
+                value = JSON.parse(text);
+            } catch {
+                cacheDelete(key);
+                knownHashes.delete(key);
+                index.delete(key);
+                unparseable.add(key);
+                changed = true;
+                return;
+            }
+            const bytes = encoder.encode(text).length;
+            index.set(key, bytes);
+            cacheSet(key, value, bytes, hash);
+            changed = true;
+        });
+    } catch (e) {
+        console.warn("[pluginStorage] bulk reload failed, re-reading cached keys one by one", e);
+        await invalidateKeys([...cache.keys()]);
+        return true;
+    }
+    for (const key of [...cache.keys()]) {
+        if (streamed.has(key) || pendingOp(key)) continue;
+        cacheDelete(key);
+        knownHashes.delete(key);
+        index.delete(key);
+        changed = true;
+    }
+    await topUpMissing();
+    return changed;
+}
+
 export function preloadAll(): Promise<void> {
     if (!preloadPromise) {
         preloadPromise = (async () => {
@@ -491,6 +621,7 @@ export function preloadAll(): Promise<void> {
 // `preloaded` or the LRU cap — values are read through the normal path and
 // may be evicted again afterwards.
 export async function snapshotAll(): Promise<Record<string, any>> {
+    coreReads = null;
     await refreshIndex();
     const out: Record<string, any> = {};
     // defineProperty so a stored "__proto__" key stays an own property (same
@@ -522,6 +653,7 @@ export async function snapshotAll(): Promise<Record<string, any>> {
 // ── sync API (V2 plugins; valid only after preloadAll) ─────────────────────
 
 export function getItemSync(key: string): any | null {
+    coreReads = null;
     const hit = cacheGet(key);
     if (hit) return hit.value;
     if (!preloaded && index.has(key)) {
@@ -567,6 +699,7 @@ export function clearSync(): void {
 
 // Test-only: drop all in-memory state.
 export function _resetForTests() {
+    coreReads = null;
     index = new Map();
     initPromise = null;
     cache = new Map();

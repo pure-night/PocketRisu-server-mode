@@ -50,8 +50,14 @@
 // its older copy over them. Boots are not stored, so after a restart every
 // other page counts as stale until it reloads; with no stored holder (a new
 // install) the first write adopts as before.
+// opts.takeOverOnBoot: "the page opened last wins" instead of the rules
+// above — a page that boots takes the lock at once, and every page loaded
+// before it is stale from then on: its next write is refused, and it shows
+// the deactivated-tab dialog when the user comes back to it, as a second tab
+// in the same browser does. For a single user moving between devices.
 function createSessionLock(opts = {}) {
     const now = opts.now || Date.now;
+    const takeOverOnBoot = opts.takeOverOnBoot === true;
     const onActiveChange = typeof opts.onActiveChange === 'function' ? opts.onActiveChange : () => {};
     const MAX_TRACKED_BOOTS = 50;
 
@@ -69,8 +75,9 @@ function createSessionLock(opts = {}) {
     const idleWaiters = new Set();
     const claimedFrom = new Map(); // claimed id -> the holder it replaced
 
+    // Returns true when the lock moved to this id.
     function register(id, missedWrites = false) {
-        if (typeof id !== 'string' || id === '') return;
+        if (typeof id !== 'string' || id === '') return false;
         // Delete-then-set refreshes insertion order so pruning drops the
         // longest-unseen sessions (bounded memory; single-user scale anyway).
         boots.delete(id);
@@ -86,13 +93,15 @@ function createSessionLock(opts = {}) {
             // duplicated from it, boots with the holder's id. Nobody holds
             // the lock then, and it does not adopt a free one.
             if (active && active.id === id) revokeAll();
-            return;
+            return false;
         }
-        if (!active) {
+        if (!active || (takeOverOnBoot && active.id !== id)) {
             setActive({ id, lastWriteAt: now() });
+            return true;
         }
         // A re-register of the CURRENT active id (same-tab reload / OS tab
         // restore, with the client persisting its id) keeps the lock as-is.
+        return false;
     }
 
     function checkWrite(id, userActive = false) {

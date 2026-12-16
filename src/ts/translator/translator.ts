@@ -17,6 +17,7 @@ import { getModuleRegexScripts } from "../process/modules"
 import { getNodetextToSentence, sleep } from "../util"
 import { processScriptFull } from "../process/scripts"
 import { playNotificationSound } from '../notificationSound'
+import { isCoreRuntime } from '../core/coreFlag'
 
 let cache={
     origin: [''],
@@ -26,7 +27,23 @@ let cache={
 let bergamotTranslate: (text: string, from: string, to: string, html?: boolean) => Promise<string>|null = null
 
 const llmTranslateCache = new Map<string, string>()
+// Preserve the reverse lookup used by the two composer fields. Only reuse
+// a pair if the shared entry still maps its source to this exact text.
+const llmReversePairs = new Map<string, { source: string; reverse: boolean }>()
 const llmTranslateCachePrefix = 'cache/llm-translate/'
+const htmlTranslateCache = new Map<string, string>()
+const htmlTranslateCachePrefix = 'cache/html-translate/'
+
+export interface TranslateHTMLOptions {
+    requestBody?: (text: string, regenerate: boolean) => Promise<{ value: string; fresh: boolean }>
+    // The core is generating. Replaces the local doingChat check below.
+    coreBusy?: () => boolean
+    skipDisplay?: boolean
+    abortSignal?: AbortSignal
+    onCacheState?: (cached: boolean) => void
+    onError?: (error: string) => void
+    onPersistError?: (error: unknown) => void
+}
 
 // An empty translation (a blocked or blank reply) is not a translation: it
 // changes nothing in the cache (an empty regenerate keeps the translation that
@@ -44,6 +61,7 @@ async function getPersistentLLMCache(text: string): Promise<string | null> {
     const storageKey = await makeHashedStorageKey(llmTranslateCachePrefix, text)
     const payload = await readPersistentJson<{ key: string, value: string }>(storageKey)
     if (!payload || payload.key !== text) {
+        llmTranslateCache.delete(text)
         return null
     }
     llmTranslateCache.set(text, payload.value)
@@ -58,31 +76,106 @@ async function setPersistentLLMCache(text: string, value: string) {
     })
 }
 
+function buildHtmlTranslateCacheKey(db: ReturnType<typeof getDatabase>, html: string): string {
+    const bergamotHtml = db.translatorType === 'bergamot' && !!db.htmlTranslation
+    return JSON.stringify({
+        v: 1,
+        type: db.translatorType,
+        to: db.translator || 'en',
+        inputLang: db.translatorInputLanguage ?? '',
+        sourceLang: db.aiModel?.startsWith('novellist') ? 'ja' : 'en',
+        htmlTranslation: bergamotHtml,
+        combineTranslation: bergamotHtml ? false : !!db.combineTranslation,
+        html,
+    })
+}
+
+async function getPersistentHtmlCache(cacheKey: string): Promise<string | null> {
+    const storageKey = await makeHashedStorageKey(htmlTranslateCachePrefix, cacheKey)
+    const payload = await readPersistentJson<{ key: string, value: string }>(storageKey)
+    if (!payload || payload.key !== cacheKey) {
+        return null
+    }
+    htmlTranslateCache.set(cacheKey, payload.value)
+    return payload.value
+}
+
+async function setPersistentHtmlCache(cacheKey: string, value: string): Promise<void> {
+    const storageKey = await makeHashedStorageKey(htmlTranslateCachePrefix, cacheKey)
+    await writePersistentJson(storageKey, {
+        key: cacheKey,
+        value,
+    })
+}
+
+export async function getHtmlTranslateCache(html: string): Promise<string | null> {
+    const db = getDatabase()
+    if (!html || db.translatorType === 'llm' || db.translatorType === 'none') {
+        return null
+    }
+    const cacheKey = buildHtmlTranslateCacheKey(db, html)
+    let cached = htmlTranslateCache.get(cacheKey) ?? null
+    if (!cached) {
+        try {
+            cached = await getPersistentHtmlCache(cacheKey)
+        } catch (err) {
+            console.warn('[translator] failed to read persistent HTML translation cache:', err)
+            cached = null
+        }
+    }
+    return isUsableTranslation(cached) ? cached : null
+}
+
+export async function clearHtmlTranslateCache(): Promise<void> {
+    htmlTranslateCache.clear()
+    await clearPersistentPrefix(htmlTranslateCachePrefix)
+}
+
 let waitTrans = 0
 
 export function getCurrentTranslatorPreset(): TranslatorPreset {
     return getCurrentTranslatorPresetFromState(getDatabase())
 }
 
-export async function translate(text:string, reverse:boolean) {
+export async function translate(
+    text:string,
+    reverse:boolean,
+    exarg?:{skipCache?:boolean, abortSignal?:AbortSignal, onError?:(error:string) => void}
+) {
     let db = getDatabase()
-    if(!reverse){
-        const ind = cache.origin.indexOf(text)
-        if(ind !== -1){
-            return cache.trans[ind]
+    // The long-lived core shares the persistent LLM cache with settings and
+    // message editors. A text-only pair has neither a revision nor a provider.
+    if (!exarg?.skipCache && db.translatorType === 'llm') {
+        const pair = llmReversePairs.get(text)
+        if (pair && pair.reverse !== reverse) {
+            if (await getLLMCache(pair.source) === text) return pair.source
+            llmReversePairs.delete(text)
         }
-    }
-    else{
-        const ind = cache.trans.indexOf(text)
-        if(ind !== -1){
-            return cache.origin[ind]
+    } else if (!exarg?.skipCache) {
+        if(!reverse){
+            const ind = cache.origin.indexOf(text)
+            if(ind !== -1){
+                return cache.trans[ind]
+            }
+        }
+        else{
+            const ind = cache.trans.indexOf(text)
+            if(ind !== -1){
+                return cache.origin[ind]
+            }
         }
     }
 
-    return runTranslator(text, reverse, db.translator,db.aiModel.startsWith('novellist') ? 'ja' : 'en')
+    return runTranslator(text, reverse, db.translator, db.aiModel.startsWith('novellist') ? 'ja' : 'en', exarg)
 }
 
-export async function runTranslator(text:string, reverse:boolean, from:string,target:string, exarg?:{translatorNote?:string}) {
+export async function runTranslator(
+    text:string,
+    reverse:boolean,
+    from:string,
+    target:string,
+    exarg?:{translatorNote?:string, skipCache?:boolean, abortSignal?:AbortSignal, onError?:(error:string) => void}
+) {
     const arg = {
 
         from: reverse ? from : target,
@@ -120,10 +213,22 @@ export async function runTranslator(text:string, reverse:boolean, from:string,ta
                 fullResult.push(chunk[0])
                 continue
             }
-            const result = await translateMain(trimed, arg);
+            let result: string
+            try {
+                if (exarg?.abortSignal?.aborted) return text
+                result = await translateMain(trimed, arg, exarg?.abortSignal)
+                if (exarg?.abortSignal?.aborted) return text
+            } catch (err) {
+                if (exarg?.abortSignal?.aborted) return text
+                const msg = err instanceof Error ? err.message : String(err)
+                notifyError(msg)
+                exarg?.onError?.(msg)
+                return text
+            }
 
             if(result.startsWith('ERR::')){
                 notifyError(result)
+                exarg?.onError?.(result)
                 return text
             }
 
@@ -137,6 +242,13 @@ export async function runTranslator(text:string, reverse:boolean, from:string,ta
 
     const result = fullResult.join("\n").trim()
 
+    if (getDatabase().translatorType === 'llm') {
+        if (result && result !== text && llmTranslateCache.get(text) === result) {
+            if (llmReversePairs.size >= 256) llmReversePairs.delete(llmReversePairs.keys().next().value!)
+            llmReversePairs.set(result, { source: text, reverse })
+        }
+        return result
+    }
     cache.origin.push(reverse ? result : text)
         
     cache.trans.push(reverse ? text : result)
@@ -146,11 +258,11 @@ export async function runTranslator(text:string, reverse:boolean, from:string,ta
 
 }
 
-async function translateMain(text:string, arg:{from:string, to:string, host:string, translatorNote?:string}){
+async function translateMain(text:string, arg:{from:string, to:string, host:string, translatorNote?:string}, abortSignal?: AbortSignal){
     let db = getDatabase()
     if(db.translatorType === 'llm'){
         const tr = arg.to || 'en'
-        return translateLLM(text, {to: tr, from: arg.from, translatorNote: arg.translatorNote})
+        return translateLLM(text, {to: tr, from: arg.from, translatorNote: arg.translatorNote, abortSignal})
     }
     if(db.translatorType === 'deepl'){
         const body = {
@@ -159,6 +271,7 @@ async function translateMain(text:string, arg:{from:string, to:string, host:stri
         }
         let url = db.deeplOptions.freeApi ? "https://api-free.deepl.com/v2/translate" : "https://api.deepl.com/v2/translate"
         const f = await globalFetch(url, {
+            abortSignal,
             headers: {
                 "Authorization": "DeepL-Auth-Key " + db.deeplOptions.key,
                 "Content-Type": "application/json"
@@ -180,6 +293,7 @@ async function translateMain(text:string, arg:{from:string, to:string, host:stri
                 const waitTime = waitTrans - Date.now()
                 waitTrans = Date.now() + 3000
                 await sleep(waitTime)
+                if (abortSignal?.aborted) return text
             }
         }
 
@@ -201,7 +315,7 @@ async function translateMain(text:string, arg:{from:string, to:string, host:stri
         if(db.deeplXOptions.token.trim() !== '') { headers["Authorization"] = "Bearer " + db.deeplXOptions.token}
         
         //Since the DeepLX API is non-CORS restricted, we can use the plain fetch function
-        const f = await globalFetch(url, { method: "POST", headers: headers, body: body, plainFetchForce:true, logCategory: 'translate', logSource: 'translate' })
+        const f = await globalFetch(url, { abortSignal, method: "POST", headers: headers, body: body, plainFetchForce:true, logCategory: 'translate', logSource: 'translate' })
 
         if(!f.ok){ return 'ERR::DeepLX API Error' + (await f.data) }
 
@@ -227,6 +341,7 @@ async function translateMain(text:string, arg:{from:string, to:string, host:stri
                         "User-Agent": ua,
                         "Accept": "*/*",
                     },
+                    abortSignal,
                     method: "GET",
                     logCategory: 'translate',
                     logSource: 'translate',
@@ -248,8 +363,9 @@ async function translateMain(text:string, arg:{from:string, to:string, host:stri
 
 
 
+    if (abortSignal?.aborted) return text
     const f = await fetch(url, {
-
+        signal: abortSignal,
         method: "GET",
 
     })
@@ -286,7 +402,14 @@ export function isExpTranslator(){
     return db.translatorType === 'llm' || db.translatorType === 'deepl' || db.translatorType === 'deeplX'
 }
 
-export async function translateHTML(html: string, reverse:boolean, charArg:simpleCharacterArgument|string = '', chatID:number, regenerate = false): Promise<string> {
+export async function translateHTML(
+    html: string,
+    reverse:boolean,
+    charArg:simpleCharacterArgument|string = '',
+    chatID:number,
+    regenerate = false,
+    options?: TranslateHTMLOptions,
+): Promise<string> {
     if(!html){
         return html
     }
@@ -310,6 +433,38 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
         }
     }
     let db = getDatabase()
+    if(db.translatorType === 'none'){
+        return html
+    }
+    if (options?.requestBody && !reverse && !isCoreRuntime()) {
+        const llm = db.translatorType === 'llm'
+        try {
+            // Like the original: while generating, slow translators only use the cache.
+            if (isExpTranslator() && options.coreBusy?.() && !(llm && await getLLMCache(html) !== null)) {
+                return html
+            }
+            if (!regenerate) {
+                const cached = llm ? await getLLMCache(html) : await getHtmlTranslateCache(html)
+                if (cached !== null) return applyEdittransRegex(cached, charArg, alwaysExistChar, chatID)
+            }
+            const result = await options.requestBody(html, regenerate)
+            // Only the core stores the raw translation. Its response already
+            // has edittrans applied, so discard any older local copy.
+            if (llm) {
+                llmTranslateCache.delete(html)
+                if (result.fresh && db.playMessageOnTranslateEnd) {
+                    playNotificationSound(db.translateSound, db.translateSoundVolume)
+                }
+            } else {
+                htmlTranslateCache.delete(buildHtmlTranslateCacheKey(db, html))
+            }
+            return result.value
+        } catch (error) {
+            // Avoid repeating a potentially paid request in the parser retry loop.
+            notifyError(error)
+            return html
+        }
+    }
     let DoingChat = get(doingChat)
     if(DoingChat){
         if(isExpTranslator()){
@@ -322,12 +477,37 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
         const tr = db.translator || 'en'
         const from = db.translatorInputLanguage
         let translated = false
-        const r = await translateLLM(html, {to: tr, from: from, regenerate, onCacheState: (cached) => { translated = !cached }})
-        if(translated && db.playMessageOnTranslateEnd){
+        const r = await translateLLM(html, {
+            to: tr,
+            from: from,
+            regenerate,
+            abortSignal: options?.abortSignal,
+            onCacheState: (cached) => {
+                translated = !cached
+                options?.onCacheState?.(cached)
+            },
+            onError: options?.onError,
+            onPersistError: options?.onPersistError,
+        })
+        if(translated && db.playMessageOnTranslateEnd && !isCoreRuntime()){
             playNotificationSound(db.translateSound, db.translateSoundVolume)
         }
 
         return applyEdittransRegex(r, charArg, alwaysExistChar, chatID)
+    }
+    const htmlCacheKey = !reverse ? buildHtmlTranslateCacheKey(db, html) : null
+    if (htmlCacheKey && !regenerate) {
+        const cachedHtml = await getHtmlTranslateCache(html)
+        if (cachedHtml !== null) {
+            options?.onCacheState?.(true)
+            return applyEdittransRegex(cachedHtml, charArg, alwaysExistChar, chatID)
+        }
+    }
+    let hadError = false
+    let lastError = ''
+    const noteError = (err: string) => {
+        hadError = true
+        if (!lastError) lastError = err
     }
     if(db.translatorType == "bergamot" && db.htmlTranslation) {
         const from = db.aiModel.startsWith('novellist') ? 'ja' : 'en'
@@ -337,11 +517,34 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
             const bergamotTranslator = await import('./bergamotTranslator')
             bergamotTranslate = bergamotTranslator.bergamotTranslate
         }
- 
-        return applyEdittransRegex(await bergamotTranslate(html, from, to, true), charArg, alwaysExistChar, chatID)
+
+        let rawBergamot: string
+        try {
+            rawBergamot = await bergamotTranslate(html, from, to, true)
+            if (options?.abortSignal?.aborted) return html
+        } catch (err) {
+            if (options?.abortSignal?.aborted) return html
+            const msg = err instanceof Error ? err.message : String(err)
+            notifyError(msg)
+            options?.onError?.(msg)
+            return html
+        }
+        if (htmlCacheKey && isUsableTranslation(rawBergamot)) {
+            htmlTranslateCache.set(htmlCacheKey, rawBergamot)
+            try {
+                await setPersistentHtmlCache(htmlCacheKey, rawBergamot)
+            } catch (err) {
+                console.warn('[translator] failed to persist HTML translation cache:', err)
+                options?.onPersistError?.(err)
+            }
+            options?.onCacheState?.(false)
+        }
+        return applyEdittransRegex(rawBergamot, charArg, alwaysExistChar, chatID)
     }
     const dom = new DOMParser().parseFromString(html, 'text/html');
     console.log(html)
+
+    const chunkTranslateOpts = { skipCache: regenerate, onError: noteError, abortSignal: options?.abortSignal }
 
     let promises: Promise<void>[] = [];
     let translationChunks: {
@@ -374,7 +577,7 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
             return
         }
 
-        const translated = await translate(text, reverse)
+        const translated = await translate(text, reverse, chunkTranslateOpts)
 
         const split = translated.split('■')
 
@@ -385,7 +588,7 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
             for(let i = 0; i < currentChunk.chunks.length; i++){
                 currentChunk.resolvers[i](
                     await translate(currentChunk.chunks[i]
-                , reverse))
+                , reverse, chunkTranslateOpts))
             }
         }
         
@@ -413,13 +616,14 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
             const translateChunks = (node.textContent || '').split(/\n\n+/g);
             let translatedChunksPromises: Promise<string>[] = [];
             for (const chunk of translateChunks) {
-                const translatedPromise = translate(chunk, reverse);
+                const translatedPromise = translate(chunk, reverse, chunkTranslateOpts);
                 translatedChunksPromises.push(translatedPromise);
             }
 
             const translatedChunks = await Promise.all(translatedChunksPromises);
             let translated = translatedChunks.join("\n\n");
-            if (!reprocessDisplayScript) {
+            if (options?.abortSignal?.aborted) return
+            if (!reprocessDisplayScript || options?.skipDisplay) {
                 node.textContent = translated;
                 return;
             }
@@ -518,11 +722,25 @@ export async function translateHTML(html: string, reverse:boolean, charArg:simpl
     await translateTranslationChunks(true, 0)
 
     await Promise.all(promises)
+    if (options?.abortSignal?.aborted) return html
     // Serialize the DOM back to HTML
     const serializer = new XMLSerializer();
     let translatedHTML = serializer.serializeToString(dom);
     // Remove the outer <html|body|head> tags
     translatedHTML = translatedHTML.replace(/<\/?(html|body|head)[^>]*>/g, '');
+
+    if (hadError) {
+        options?.onError?.(lastError || 'Translation failed')
+    } else if (htmlCacheKey && isUsableTranslation(translatedHTML)) {
+        htmlTranslateCache.set(htmlCacheKey, translatedHTML)
+        try {
+            await setPersistentHtmlCache(htmlCacheKey, translatedHTML)
+        } catch (err) {
+            console.warn('[translator] failed to persist HTML translation cache:', err)
+            options?.onPersistError?.(err)
+        }
+        options?.onCacheState?.(false)
+    }
 
     translatedHTML = applyEdittransRegex(translatedHTML, charArg, alwaysExistChar, chatID);
 
@@ -536,19 +754,36 @@ function needSuperChunkedTranslate(){
     return getDatabase().translatorType === 'deeplX'
 }
 
-async function translateLLM(text:string, arg:{to:string, from:string, regenerate?:boolean,translatorNote?:string, onCacheState?:(cached:boolean) => void}):Promise<string>{
+async function translateLLM(
+    text:string,
+    arg:{
+        to:string,
+        from:string,
+        regenerate?:boolean,
+        translatorNote?:string,
+        abortSignal?:AbortSignal,
+        onCacheState?:(cached:boolean) => void,
+        onError?:(error:string) => void,
+        onPersistError?:(error:unknown) => void,
+    }
+):Promise<string>{
     if(!text.trim()){
         return text
     }
     if(!arg.regenerate){
         // A cached translation (stored, imported or edited) wins over the
         // session's empty-reply marker.
-        const cacheMatch = llmTranslateCache.get(text)
+        const cacheMatch = isCoreRuntime() ? undefined : llmTranslateCache.get(text)
         if(isUsableTranslation(cacheMatch)){
             arg.onCacheState?.(true)
             return cacheMatch
         }
-        const persistedCacheMatch = await getPersistentLLMCache(text)
+        let persistedCacheMatch: string | null = null
+        try {
+            persistedCacheMatch = await getPersistentLLMCache(text)
+        } catch (err) {
+            console.warn('[translator] failed to read persistent LLM translation cache:', err)
+        }
         if (isUsableTranslation(persistedCacheMatch)) {
             arg.onCacheState?.(true)
             return persistedCacheMatch
@@ -605,21 +840,25 @@ async function translateLLM(text:string, arg:{to:string, from:string, regenerate
             }
         ]
     }
+    if (arg.abortSignal?.aborted) return cacheKey
     const rq = await requestChatData({
         formated,
         bias: {},
         useStreaming: false,
         noMultiGen: true,
         maxTokens: preset.maxResponse,
-    }, 'translate')
+    }, 'translate', arg.abortSignal ?? null)
+    if (arg.abortSignal?.aborted) return cacheKey
 
     if(rq.type === 'fail'){
         notifyError(rq.result)
-        return text
+        arg.onError?.(rq.result || 'Translation request failed')
+        return cacheKey
     }
     if(rq.type === 'streaming' || rq.type === 'multiline'){
         notifyError('Unexpected response type')
-        return text
+        arg.onError?.('Unexpected response type')
+        return cacheKey
     }
     const result = rq.result.replace(/<style-data style-index="(\d+)" ?\/?>/g, (match, p1) => {
         return styleDecodes[parseInt(p1)] ?? ''
@@ -627,7 +866,12 @@ async function translateLLM(text:string, arg:{to:string, from:string, regenerate
     if(isUsableTranslation(result)){
         llmEmptyReplies.delete(cacheKey)
         llmTranslateCache.set(cacheKey, result)
-        void setPersistentLLMCache(cacheKey, result)
+        try {
+            await setPersistentLLMCache(cacheKey, result)
+        } catch (err) {
+            console.warn('[translator] failed to persist LLM translation cache:', err)
+            arg.onPersistError?.(err)
+        }
     }
     else{
         llmEmptyReplies.add(cacheKey)
@@ -638,12 +882,15 @@ async function translateLLM(text:string, arg:{to:string, from:string, regenerate
 
 export async function clearLLMCache(): Promise<void> {
     llmTranslateCache.clear()
+    llmReversePairs.clear()
     llmEmptyReplies.clear()
     await clearPersistentPrefix(llmTranslateCachePrefix)
 }
 
 export async function getLLMCache(text:string):Promise<string | null>{
-    const cached = llmTranslateCache.get(text) ?? await getPersistentLLMCache(text)
+    // A phone can edit, import or clear entries without restarting the core.
+    const cached = isCoreRuntime() ? await getPersistentLLMCache(text)
+        : llmTranslateCache.get(text) ?? await getPersistentLLMCache(text)
     return isUsableTranslation(cached) ? cached : null
 }
 
@@ -670,10 +917,10 @@ export async function searchLLMCache(partialKey:string):Promise<{key: string, va
 }
 
 export async function setLLMCache(key:string, value:string):Promise<void>{
+    await setPersistentLLMCache(key, value)
     if(isUsableTranslation(value)) llmEmptyReplies.delete(key)
     else llmEmptyReplies.add(key)
     llmTranslateCache.set(key, value)
-    await setPersistentLLMCache(key, value)
 }
 
 export async function exportLLMCacheAsJSON():Promise<Record<string, string>>{
@@ -696,8 +943,7 @@ export async function importLLMCacheFromJSON(data:Record<string, string>):Promis
     let failed = 0
     for(const [key, value] of Object.entries(data)){
         try {
-            await setPersistentLLMCache(key, value)
-            llmTranslateCache.set(key, value)
+            await setLLMCache(key, value)
             count++
         } catch {
             failed++

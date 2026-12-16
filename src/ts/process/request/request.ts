@@ -4,7 +4,7 @@ import { globalFetch, fetchNative } from "../../globalApi.svelte";
 import { getModelInfo, LLMFlags, LLMFormat, type LLMModel } from "../../model/modellist";
 import { risuChatParser, risuEscape, risuUnescape } from "../../parser/parser.svelte";
 import { pluginProcess, pluginV2 } from "../../plugins/plugins.svelte";
-import { getCurrentCharacter, getCurrentChat, getDatabase, type character, type MessageGenerationInfo } from "../../storage/database.svelte";
+import { getCurrentCharacter, getCurrentChat, getDatabase, type character, type Chat, type MessageGenerationInfo } from "../../storage/database.svelte";
 import { tokenizeNum, encodeWithTokenizer } from "../../tokenizer";
 import { v4 as uuidv4 } from "uuid";
 import { simplifySchema, sleep } from "../../util";
@@ -41,8 +41,10 @@ import { resolveChatModelBinding, classicModelIdFor, buildModelPresetCredential,
 import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./modelPresetMessages";
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
+import { isCoreRuntime } from "src/ts/core/coreFlag";
 import {
-    startStatus, appendText, endStatus, setStatusTokenCounter, addBadge,
+    startStatus, markPhase, prepareRetryStatus, appendText, endStatus, setStatusTokenCounter, addBadge,
+    type EndStatusUsage, type RequestKind,
 } from "src/ts/status/requestStatus";
 
 export type ToolCall = {
@@ -140,12 +142,259 @@ export type requestDataResponse = {
 
 export interface StreamResponseChunk{[key:string]:string}
 
+interface RequestStatusLoopContext {
+    id: string
+    kind: RequestKind
+    chatId?: string
+    started: boolean
+    retryAttempt: number
+    pendingDoneUsage?: EndStatusUsage
+    pendingTextFromPreset: boolean
+}
+
+function noteLoopRetry(ctx: RequestStatusLoopContext | undefined): void {
+    if (!ctx) return
+    ctx.retryAttempt += 1
+    ctx.pendingDoneUsage = undefined
+    ctx.pendingTextFromPreset = false
+    if (ctx.started) {
+        safeStatus(() => markPhase(ctx.id, 'retrying', Date.now()))
+    }
+}
+
+function beginAttemptStatus(
+    genId: string,
+    init: { kind: RequestKind, label: string, chatId?: string },
+    ctx?: RequestStatusLoopContext,
+): void {
+    const now = Date.now()
+    if (ctx) {
+        ctx.pendingDoneUsage = undefined
+        ctx.pendingTextFromPreset = false
+        if (!ctx.started) {
+            ctx.started = true
+            safeStatus(() => startStatus(genId, {
+                kind: init.kind,
+                label: init.label,
+                chatId: init.chatId,
+                phase: ctx.retryAttempt > 0 ? 'retrying' : 'connecting',
+                retryAttempt: ctx.retryAttempt > 0 ? ctx.retryAttempt : undefined,
+                now,
+            }))
+        } else {
+            safeStatus(() => prepareRetryStatus(genId, { label: init.label, now }))
+        }
+    } else {
+        safeStatus(() => startStatus(genId, {
+            kind: init.kind,
+            label: init.label,
+            chatId: init.chatId,
+            phase: 'connecting',
+            now,
+        }))
+    }
+}
+
+function splitThoughtsText(text: string): { thinking: string, response: string } {
+    if (!text) return { thinking: '', response: '' }
+    if (!text.startsWith('<Thoughts>')) {
+        return { thinking: '', response: text }
+    }
+    const afterOpen = text.slice('<Thoughts>'.length)
+    const closeIdx = afterOpen.indexOf('</Thoughts>')
+    if (closeIdx === -1) {
+        return { thinking: afterOpen.replace(/^\n+/, ''), response: '' }
+    }
+    const thinking = afterOpen.slice(0, closeIdx).replace(/^\n+|\n+$/g, '')
+    const response = afterOpen.slice(closeIdx + '</Thoughts>'.length).replace(/^\n+/, '')
+    return { thinking, response }
+}
+
+function resolveClassicStatusLabel(
+    aiModel: string,
+    modelInfo: LLMModel | undefined,
+    db: ReturnType<typeof getDatabase>,
+): string {
+    if (aiModel === 'reverse_proxy' && db?.customProxyRequestModel) {
+        return db.customProxyRequestModel
+    }
+    if (aiModel === 'custom' && db?.currentPluginProvider) {
+        return db.currentPluginProvider
+    }
+    if (modelInfo?.format === LLMFormat.Ollama && db?.ollamaModel) {
+        return db.ollamaModel
+    }
+    if (aiModel.startsWith('pluginmodel:::')) {
+        const name = modelInfo?.shortName || modelInfo?.name
+        if (name && name !== aiModel) return name
+        return aiModel.slice('pluginmodel:::'.length) || aiModel
+    }
+    return modelInfo?.shortName || modelInfo?.name || aiModel || 'Unknown'
+}
+
+function commitClassicSuccessStatus(genId: string, res: requestDataResponse): void {
+    const now = Date.now()
+    const rawText = res.type === 'success'
+        ? (typeof res.result === 'string' ? res.result : '')
+        : res.type === 'multiline' && Array.isArray(res.result)
+            ? res.result.map(([, text]) => text).join('\n')
+            : ''
+    safeStatus(() => {
+        if (rawText) {
+            const { thinking, response } = splitThoughtsText(rawText)
+            if (thinking || response) {
+                appendText(genId, {
+                    thinking: thinking || undefined,
+                    response: response || undefined,
+                }, now)
+            }
+        }
+        endStatus(genId, 'done', { now })
+    })
+}
+
+function commitLoopSuccessStatus(ctx: RequestStatusLoopContext | undefined, res: requestDataResponse): void {
+    if (!ctx?.started) return
+    if (ctx.pendingTextFromPreset) {
+        const usage = ctx.pendingDoneUsage
+        ctx.pendingDoneUsage = undefined
+        ctx.pendingTextFromPreset = false
+        safeStatus(() => endStatus(ctx.id, 'done', { now: Date.now(), usage }))
+        return
+    }
+    if (res.type === 'success' || res.type === 'multiline') {
+        commitClassicSuccessStatus(ctx.id, res)
+    }
+}
+
+function finishLoopFailureStatus(
+    ctx: RequestStatusLoopContext | undefined,
+    outcome: 'failed' | 'aborted',
+    error?: string,
+): void {
+    if (!ctx?.started) return
+    safeStatus(() => endStatus(ctx.id, outcome, {
+        now: Date.now(),
+        error: outcome === 'failed' ? error : undefined,
+    }))
+}
+
+function observeClassicStream<T>(
+    stream: ReadableStream<T>,
+    genId: string,
+    opts: { abortSignal?: AbortSignal | null, isDeltaStream?: boolean },
+): ReadableStream<T> {
+    const reader = stream.getReader()
+    let prevThinking = ''
+    let prevResponse = ''
+    let finished = false
+    const onAbort = () => finish('aborted')
+
+    const finish = (outcome: 'done' | 'failed' | 'aborted', err?: unknown) => {
+        if (finished) return
+        finished = true
+        opts.abortSignal?.removeEventListener('abort', onAbort)
+        const finalOutcome = outcome === 'failed' && opts.abortSignal?.aborted ? 'aborted' : outcome
+        safeStatus(() => endStatus(genId, finalOutcome, {
+            now: Date.now(),
+            error: finalOutcome === 'failed'
+                ? (err instanceof Error ? err.message : (err !== undefined ? String(err) : undefined))
+                : undefined,
+        }))
+    }
+
+    if (opts.abortSignal) {
+        if (opts.abortSignal.aborted) {
+            finish('aborted')
+        } else {
+            opts.abortSignal.addEventListener('abort', onAbort, { once: true })
+        }
+    }
+
+    const observeChunk = (value: T) => {
+        const text = typeof value === 'string'
+            ? value
+            : (value && typeof value === 'object' && typeof (value as Record<string, unknown>)['0'] === 'string')
+                ? (value as Record<string, string>)['0']
+                : ''
+        if (!text) return
+        const now = Date.now()
+        if (opts.isDeltaStream) {
+            safeStatus(() => appendText(genId, { response: text }, now))
+            return
+        }
+        const { thinking, response } = splitThoughtsText(text)
+        let deltaThinking = ''
+        if (thinking) {
+            if (thinking.startsWith(prevThinking)) {
+                deltaThinking = thinking.slice(prevThinking.length)
+            } else if (thinking.length > prevThinking.length) {
+                deltaThinking = thinking.slice(prevThinking.length)
+            }
+            prevThinking = thinking
+        }
+        let deltaResponse = ''
+        if (response) {
+            if (response.startsWith(prevResponse)) {
+                deltaResponse = response.slice(prevResponse.length)
+            } else if (response.length > prevResponse.length) {
+                deltaResponse = response.slice(prevResponse.length)
+            }
+            prevResponse = response
+        }
+        if (deltaThinking || deltaResponse) {
+            safeStatus(() => appendText(genId, {
+                thinking: deltaThinking || undefined,
+                response: deltaResponse || undefined,
+            }, now))
+        }
+    }
+
+    return new ReadableStream<T>({
+        async pull(controller) {
+            try {
+                const { value, done } = await reader.read()
+                if (done) {
+                    finish(opts.abortSignal?.aborted ? 'aborted' : 'done')
+                    controller.close()
+                    return
+                }
+                observeChunk(value)
+                controller.enqueue(value)
+            } catch (err) {
+                finish(opts.abortSignal?.aborted ? 'aborted' : 'failed', err)
+                controller.error(err)
+            }
+        },
+        cancel(reason) {
+            finish(opts.abortSignal?.aborted ? 'aborted' : 'done')
+            return reader.cancel(reason)
+        },
+    })
+}
+
 export async function requestChatData(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
     const db = getDatabase()
     const fallBackModels:string[] = safeStructuredClone(db?.fallbackModels?.[model] ?? [])
     const tools = arg.tools ?? (await getTools())
     fallBackModels.push('')
     let da:requestDataResponse
+    const statusCtx: RequestStatusLoopContext | undefined = statusEnabled() && !arg.previewBody
+        ? {
+            id: arg.chatId ?? `aux-${uuidv4()}`,
+            kind: toRequestKind(model),
+            chatId: arg.realChatId,
+            started: false,
+            retryAttempt: 0,
+            pendingTextFromPreset: false,
+        }
+        : undefined
+    const hasNextFallback = (idx: number): boolean => {
+        for (let i = idx + 1; i < fallBackModels.length; i++) {
+            if (fallBackModels[i]) return true
+        }
+        return false
+    }
 
     if(arg.escape){
         arg.useStreaming = false
@@ -157,151 +406,189 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
         return m
     })
 
-    for(let fallbackIndex=0;fallbackIndex<fallBackModels.length;fallbackIndex++){
-        let trys = 0
+    try {
+        for(let fallbackIndex=0;fallbackIndex<fallBackModels.length;fallbackIndex++){
+            let trys = 0
 
-        if(fallbackIndex !== 0 && !fallBackModels[fallbackIndex]){
-            continue
-        }
+            if(fallbackIndex !== 0 && !fallBackModels[fallbackIndex]){
+                continue
+            }
 
-        while(true){
-            
-            if(abortSignal?.aborted){
-                return {
-                    type: 'fail',
-                    result: 'Aborted'
-                }
-            }
-    
-            // Replacers and triggers can mutate even nested message fields.
-            // Every retry and fallback must start from the unmodified prompt.
-            arg.formated = safeStructuredClone(originalFormated)
-            if(pluginV2.replacerbeforeRequest.size > 0){
-                for(const replacer of pluginV2.replacerbeforeRequest){
-                    arg.formated = await replacer(arg.formated, model)
-                }
-            }
-            
-            try{
-                const currentChar = getCurrentCharacter()
-                if(currentChar){
-                    const perf = performance.now()
-                    const d = await runTrigger(currentChar, 'request', {
-                        chat: getCurrentChat(),
-                        displayMode: true,
-                        displayData: JSON.stringify(arg.formated)
-                    })
-        
-                    if(d){
-                        const got = JSON.parse(d.displayData)
-                        if(!got || !Array.isArray(got)){
-                            throw new Error('Invalid return')
-                        }
-                        arg.formated = got
-                        console.log('Trigger time', performance.now() - perf)
+            while(true){
+                
+                if(abortSignal?.aborted){
+                    finishLoopFailureStatus(statusCtx, 'aborted')
+                    return {
+                        type: 'fail',
+                        result: 'Aborted'
                     }
                 }
-            }
-            catch(e){
-                console.error(e)
-            }
+        
+                // Replacers and triggers can mutate even nested message fields.
+                // Every retry and fallback must start from the unmodified prompt.
+                arg.formated = safeStructuredClone(originalFormated)
+                if(pluginV2.replacerbeforeRequest.size > 0){
+                    for(const replacer of pluginV2.replacerbeforeRequest){
+                        arg.formated = await replacer(arg.formated, model)
+                    }
+                }
+                
+                try{
+                    const currentChar = getCurrentCharacter()
+                    if(currentChar){
+                        const perf = performance.now()
+                        const d = await runTrigger(currentChar, 'request', {
+                            chat: getCurrentChat(),
+                            displayMode: true,
+                            displayData: JSON.stringify(arg.formated)
+                        })
             
-    
-            da = await requestChatDataMain({
-                ...arg,
-                staticModel: fallBackModels[fallbackIndex],
-                tools: tools,
-            }, model, abortSignal)
-
-            // A ModelPreset response that already executed tools must be returned
-            // as-is and NEVER re-run: the side effects (possibly writes) are done.
-            // This guard runs BEFORE the abort check and the success-path retries
-            // (banned charset / blank fallback) — otherwise a follow-up abort or a
-            // ban/blank hit would discard the result and the outer loop would
-            // replay the prompt, double-executing tools. after-replacers still run
-            // (transform only), but in a try/catch so a throwing plugin can't lose
-            // the side-effect record either.
-            if(da.type === 'success' && da.toolExecuted){
-                if(arg.escape) da.result = risuEscape(da.result)
-                for(const replacer of pluginV2.replacerafterRequest){
-                    try { da.result = await replacer(da.result, model) }
-                    catch(e){ console.error('[ModelPreset] after-replacer failed', e) }
+                        if(d){
+                            const got = JSON.parse(d.displayData)
+                            if(!got || !Array.isArray(got)){
+                                throw new Error('Invalid return')
+                            }
+                            arg.formated = got
+                            console.log('Trigger time', performance.now() - perf)
+                        }
+                    }
                 }
-                return {
-                    ...da,
-                    model: fallBackModels[fallbackIndex] || da.model
+                catch(e){
+                    console.error(e)
                 }
-            }
+                
+        
+                da = await runRequestChatDataMain({
+                    ...arg,
+                    staticModel: fallBackModels[fallbackIndex],
+                    tools: tools,
+                }, model, abortSignal, undefined, statusCtx)
 
-            if(abortSignal?.aborted){
-                return {
-                    type: 'fail',
-                    result: 'Aborted'
+                // A ModelPreset response that already executed tools must be returned
+                // as-is and NEVER re-run: the side effects (possibly writes) are done.
+                // This guard runs BEFORE the abort check and the success-path retries
+                // (banned charset / blank fallback) — otherwise a follow-up abort or a
+                // ban/blank hit would discard the result and the outer loop would
+                // replay the prompt, double-executing tools. after-replacers still run
+                // (transform only), but in a try/catch so a throwing plugin can't lose
+                // the side-effect record either.
+                if(da.type === 'success' && da.toolExecuted){
+                    if(arg.escape) da.result = risuEscape(da.result)
+                    for(const replacer of pluginV2.replacerafterRequest){
+                        try { da.result = await replacer(da.result, model) }
+                        catch(e){ console.error('[ModelPreset] after-replacer failed', e) }
+                    }
+                    commitLoopSuccessStatus(statusCtx, da)
+                    return {
+                        ...da,
+                        model: fallBackModels[fallbackIndex] || da.model
+                    }
                 }
-            }
 
-            if(da.type === 'success' && arg.escape){
-                da.result = risuEscape(da.result)
-            }
-
-            if(da.type === 'success' && pluginV2.replacerafterRequest.size > 0){
-                for(const replacer of pluginV2.replacerafterRequest){
-                    da.result = await replacer(da.result, model)
+                if(abortSignal?.aborted){
+                    finishLoopFailureStatus(statusCtx, 'aborted')
+                    return {
+                        type: 'fail',
+                        result: 'Aborted'
+                    }
                 }
-            }
 
-            if(da.type === 'success' && db.banCharacterset?.length > 0){
-                let failed = false
-                for(const set of db.banCharacterset){
-                    console.log(set)
-                    const checkRegex = new RegExp(`\\p{Script=${set}}`, 'gu')
-    
-                    if(checkRegex.test(da.result)){
-                        trys += 1
-                        failed = true
+                if(da.type === 'success' && arg.escape){
+                    da.result = risuEscape(da.result)
+                }
+
+                if(da.type === 'success' && pluginV2.replacerafterRequest.size > 0){
+                    for(const replacer of pluginV2.replacerafterRequest){
+                        da.result = await replacer(da.result, model)
+                    }
+                }
+
+                if(da.type === 'success' && db.banCharacterset?.length > 0){
+                    let failed = false
+                    for(const set of db.banCharacterset){
+                        console.log(set)
+                        const checkRegex = new RegExp(`\\p{Script=${set}}`, 'gu')
+        
+                        if(checkRegex.test(da.result)){
+                            trys += 1
+                            failed = true
+                            break
+                        }
+                    }
+        
+                    if(failed){
+                        noteLoopRetry(statusCtx)
+                        continue
+                    }
+                }
+        
+                if(da.type === 'success' && fallbackIndex !== fallBackModels.length-1 && db.fallbackWhenBlankResponse){
+                    if(da.result.trim() === ''){
+                        if(hasNextFallback(fallbackIndex)){
+                            noteLoopRetry(statusCtx)
+                        }
                         break
                     }
                 }
-    
-                if(failed){
-                    continue
+        
+                if(da.type !== 'fail' || da.noRetry){
+                    if(da.type === 'fail'){
+                        finishLoopFailureStatus(statusCtx, abortSignal?.aborted ? 'aborted' : 'failed', da.result)
+                    } else if(da.type !== 'streaming'){
+                        commitLoopSuccessStatus(statusCtx, da)
+                    }
+                    return {
+                        ...da,
+                        // fallBackModels[fallbackIndex] is '' for the primary (non-fallback)
+                        // attempt; keep the dispatcher's own model label (e.g. a ModelPreset
+                        // name) instead of clobbering it with the empty sentinel.
+                        model: fallBackModels[fallbackIndex] || da.model
+                    }
                 }
-            }
-    
-            if(da.type === 'success' && fallbackIndex !== fallBackModels.length-1 && db.fallbackWhenBlankResponse){
-                if(da.result.trim() === ''){
+
+                const nextTrys = trys + (da.failByServerError && db.antiServerOverloads ? -0.5 : 0) + 1
+                const isPluginModel = da.model === 'custom' || da.model?.startsWith('pluginmodel:::')
+                const willRetrySameModel = nextTrys <= db.requestRetrys
+                const willFallback = !willRetrySameModel && !isPluginModel && hasNextFallback(fallbackIndex)
+                if(willRetrySameModel || willFallback){
+                    noteLoopRetry(statusCtx)
+                }
+        
+                if(da.failByServerError){
+                    await sleep(1000)
+                    if(db.antiServerOverloads){
+                        trys -= 0.5 // reduce trys by 0.5, so that it will retry twice as much
+                    }
+                }
+                
+                trys += 1
+                if(trys > db.requestRetrys){
+                    if(fallbackIndex === fallBackModels.length-1 || isPluginModel){
+                        finishLoopFailureStatus(statusCtx, abortSignal?.aborted ? 'aborted' : 'failed', da.result)
+                        return da
+                    }
                     break
                 }
-            }
-    
-            if(da.type !== 'fail' || da.noRetry){
-                return {
-                    ...da,
-                    // fallBackModels[fallbackIndex] is '' for the primary (non-fallback)
-                    // attempt; keep the dispatcher's own model label (e.g. a ModelPreset
-                    // name) instead of clobbering it with the empty sentinel.
-                    model: fallBackModels[fallbackIndex] || da.model
-                }
-            }
-    
-            if(da.failByServerError){
-                await sleep(1000)
-                if(db.antiServerOverloads){
-                    trys -= 0.5 // reduce trys by 0.5, so that it will retry twice as much
-                }
-            }
-            
-            trys += 1
-            if(trys > db.requestRetrys){
-                const isPluginModel = da.model === 'custom' || da.model?.startsWith('pluginmodel:::')
-                if(fallbackIndex === fallBackModels.length-1 || isPluginModel){
-                    return da
-                }
-                break
-            }
-        }   
+            }   
+        }
+    } catch (err) {
+        finishLoopFailureStatus(
+            statusCtx,
+            abortSignal?.aborted ? 'aborted' : 'failed',
+            err instanceof Error ? err.message : String(err),
+        )
+        throw err
     }
 
+    if(da && (da.type === 'success' || da.type === 'multiline')){
+        commitLoopSuccessStatus(statusCtx, da)
+    } else if(!da || da.type === 'fail'){
+        finishLoopFailureStatus(
+            statusCtx,
+            abortSignal?.aborted ? 'aborted' : 'failed',
+            typeof da?.result === 'string' ? da.result : "All models failed",
+        )
+    }
 
     return da ?? {
         type: 'fail',
@@ -396,7 +683,70 @@ export function reformater(formated:OpenAIChat[],modelInfo:LLMModel|LLMFlags[]){
 }
 
 
-export async function requestChatDataMain(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
+export async function requestChatDataMain(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null, bindingChat?: Chat | null):Promise<requestDataResponse> {
+    return runRequestChatDataMain(arg, model, abortSignal, bindingChat)
+}
+
+async function dispatchClassicFormat(format: LLMFormat, targ: RequestDataArgumentExtended): Promise<requestDataResponse> {
+    switch(format){
+        case LLMFormat.OpenAICompatible:
+        case LLMFormat.Mistral:
+        case LLMFormat.NanoGPT:
+            return requestOpenAI(targ)
+        case LLMFormat.NanoGPTResponses:
+            return requestOpenAIResponseAPI(targ)
+        case LLMFormat.NanoGPTMessages:
+            return requestClaude(targ)
+        case LLMFormat.NanoGPTLegacy:
+            return requestOpenAILegacyInstruct(targ)
+        case LLMFormat.OpenAILegacyInstruct:
+            return requestOpenAILegacyInstruct(targ)
+        case LLMFormat.NovelAI:
+            return requestNovelAI(targ)
+        case LLMFormat.OobaLegacy:
+            return requestOobaLegacy(targ)
+        case LLMFormat.Plugin:
+            return requestPlugin(targ)
+        case LLMFormat.Ooba:
+            return requestOoba(targ)
+        case LLMFormat.VertexAIGemini:
+        case LLMFormat.GoogleCloud:
+            return requestGoogleCloudVertex(targ)
+        case LLMFormat.Kobold:
+            return requestKobold(targ)
+        case LLMFormat.NovelList:
+            return requestNovelList(targ)
+        case LLMFormat.Ollama:
+            return requestOllama(targ)
+        case LLMFormat.Cohere:
+            return requestCohere(targ)
+        case LLMFormat.Anthropic:
+        case LLMFormat.AnthropicLegacy:
+        case LLMFormat.AWSBedrockClaude:
+            return requestClaude(targ)
+        case LLMFormat.Horde:
+            return requestHorde(targ)
+        case LLMFormat.WebLLM:
+            return requestWebLLM(targ)
+        case LLMFormat.OpenAIResponseAPI:
+            return requestOpenAIResponseAPI(targ)
+        case LLMFormat.Echo:
+            return requestEcho(targ)
+    }
+
+    return {
+        type: 'fail',
+        result: (language.errors.unknownModel)
+    }
+}
+
+async function runRequestChatDataMain(
+    arg:requestDataArgument,
+    model:ModelModeExtended,
+    abortSignal:AbortSignal=null,
+    bindingChat?: Chat | null,
+    statusCtx?: RequestStatusLoopContext,
+):Promise<requestDataResponse> {
     const db = getDatabase()
     const targ:RequestDataArgumentExtended = arg
 
@@ -406,10 +756,10 @@ export async function requestChatDataMain(arg:requestDataArgument, model:ModelMo
     // is forced — fallbacks are classic model ids.
     let classicModel: string | undefined
     if(!arg.staticModel){
-        const currentChat = getCurrentChat()
+        const currentChat = bindingChat === undefined ? getCurrentChat() : bindingChat
         const binding = resolveChatModelBinding(currentChat, model, arg.moduleId)
         if(binding.kind === 'modelPreset'){
-            return requestModelPreset(targ, applyPromptPresetParams(binding.preset, currentChat, model), abortSignal, model)
+            return requestModelPreset(targ, applyPromptPresetParams(binding.preset, currentChat, model), abortSignal, model, currentChat?.id, statusCtx)
         }
         if(binding.kind === 'block'){
             return {
@@ -463,56 +813,59 @@ export async function requestChatDataMain(arg:requestDataArgument, model:ModelMo
 
     targ.formated = reformater(targ.formated, targ.modelInfo)
 
-    switch(format){
-        case LLMFormat.OpenAICompatible:
-        case LLMFormat.Mistral:
-        case LLMFormat.NanoGPT:
-            return requestOpenAI(targ)
-        case LLMFormat.NanoGPTResponses:
-            return requestOpenAIResponseAPI(targ)
-        case LLMFormat.NanoGPTMessages:
-            return requestClaude(targ)
-        case LLMFormat.NanoGPTLegacy:
-            return requestOpenAILegacyInstruct(targ)
-        case LLMFormat.OpenAILegacyInstruct:
-            return requestOpenAILegacyInstruct(targ)
-        case LLMFormat.NovelAI:
-            return requestNovelAI(targ)
-        case LLMFormat.OobaLegacy:
-            return requestOobaLegacy(targ)
-        case LLMFormat.Plugin:
-            return requestPlugin(targ)
-        case LLMFormat.Ooba:
-            return requestOoba(targ)
-        case LLMFormat.VertexAIGemini:
-        case LLMFormat.GoogleCloud:
-            return requestGoogleCloudVertex(targ)
-        case LLMFormat.Kobold:
-            return requestKobold(targ)
-        case LLMFormat.NovelList:
-            return requestNovelList(targ)
-        case LLMFormat.Ollama:
-            return requestOllama(targ)
-        case LLMFormat.Cohere:
-            return requestCohere(targ)
-        case LLMFormat.Anthropic:
-        case LLMFormat.AnthropicLegacy:
-        case LLMFormat.AWSBedrockClaude:
-            return requestClaude(targ)
-        case LLMFormat.Horde:
-            return requestHorde(targ)
-        case LLMFormat.WebLLM:
-            return requestWebLLM(targ)
-        case LLMFormat.OpenAIResponseAPI:
-            return requestOpenAIResponseAPI(targ)
-        case LLMFormat.Echo:
-            return requestEcho(targ)
+    // Server-core classic and plugin requests publish live status without
+    // altering non-server behavior, provider call contracts, or stream values.
+    const reportClassicStatus = isCoreRuntime() && statusEnabled() && !arg.previewBody
+    const classicGenId = reportClassicStatus
+        ? (statusCtx?.id ?? arg.chatId ?? `aux-${uuidv4()}`)
+        : null
+    if (classicGenId) {
+        const label = resolveClassicStatusLabel(targ.aiModel, targ.modelInfo, db)
+        beginAttemptStatus(classicGenId, {
+            kind: toRequestKind(model),
+            label,
+            chatId: arg.realChatId,
+        }, statusCtx)
     }
 
-    return {
-        type: 'fail',
-        result: (language.errors.unknownModel)
+    let res: requestDataResponse
+    try {
+        res = await dispatchClassicFormat(format, targ)
+    } catch (err) {
+        if (classicGenId && !statusCtx) {
+            const outcome = abortSignal?.aborted ? 'aborted' : 'failed'
+            safeStatus(() => endStatus(classicGenId, outcome, {
+                now: Date.now(),
+                error: outcome === 'failed' ? (err instanceof Error ? err.message : String(err)) : undefined,
+            }))
+        }
+        throw err
     }
+
+    if (classicGenId) {
+        if (res.type === 'streaming') {
+            return {
+                ...res,
+                result: observeClassicStream(res.result, classicGenId, {
+                    abortSignal,
+                    isDeltaStream: format === LLMFormat.Ollama,
+                }),
+            }
+        }
+        if (!statusCtx) {
+            if (res.type === 'success' || res.type === 'multiline') {
+                commitClassicSuccessStatus(classicGenId, res)
+            } else if (res.type === 'fail') {
+                const outcome = abortSignal?.aborted ? 'aborted' : 'failed'
+                safeStatus(() => endStatus(classicGenId, outcome, {
+                    now: Date.now(),
+                    error: outcome === 'failed' ? res.result : undefined,
+                }))
+            }
+        }
+    }
+
+    return res
 }
 
 
@@ -689,7 +1042,14 @@ function toAdapterToolDef(tool: MCPTool): AdapterToolDef {
 // byte) — see preset/adapter/reasoning.ts.
 const formatPresetReasoning = formatReasoningParts
 
-async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelPreset, abortSignal:AbortSignal=null, mode:ModelModeExtended='model'):Promise<requestDataResponse> {
+async function requestModelPreset(
+    arg:RequestDataArgumentExtended,
+    preset:ModelPreset,
+    abortSignal:AbortSignal=null,
+    mode:ModelModeExtended='model',
+    cacheChatKey?: string,
+    statusCtx?: RequestStatusLoopContext,
+):Promise<requestDataResponse> {
     const credential = buildModelPresetCredential(preset)
     const kind = preset.profileSnapshot.adapterKind
     // Actual wire model id, for logs and generationInfo. The preset NAME was
@@ -711,7 +1071,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
     // Uses uuid v4 (crypto.getRandomValues, available over plain HTTP) NOT
     // crypto.randomUUID (secure-context only — would throw on remote HTTP and
     // break the aux request before the try). Reporting is gated by db.showRequestStatus.
-    const genId = arg.chatId ?? `aux-${uuidv4()}`
+    const genId = statusCtx?.id ?? arg.chatId ?? `aux-${uuidv4()}`
     const statusKind = toRequestKind(mode)
     const reportStatus = statusEnabled() && !!genId
 
@@ -781,7 +1141,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             inputTokens: arg.generationInfo?.inputTokens,
             outputTokens: arg.generationInfo?.outputTokens,
             maxContext: arg.generationInfo?.maxContext,
-            jobKind: arg.realChatId ? 'main' : 'aux',
+            jobKind: !arg.realChatId ? 'aux' : isCoreRuntime() ? 'core' : 'main',
             streaming: resolvePresetStreaming(preset, arg),
             timeoutMs: (getDatabase().localNetworkTimeoutSec ?? 600) * 1000,
             fallbackFetch: proxiedFetch,
@@ -828,7 +1188,6 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
         && (caps?.includes('cache') ?? false)
         && !tools && !arg.previewBody
         && (cacheAuthKind === 'x-goog-api-key' || cacheAuthKind === 'google-service-account')) {
-        const cacheChatKey = getCurrentChat()?.id
         if (cacheChatKey) {
             cache = {
                 promptCaching: preset.promptCaching,
@@ -936,7 +1295,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
             anthropicCache1h: getDatabase().claude1HourCaching === true,
         }
         if (reportStatus) {
-            safeStatus(() => startStatus(genId, { kind: statusKind, label: preset.name, chatId: arg.realChatId, phase: 'connecting', now: Date.now() }))
+            beginAttemptStatus(genId, { kind: statusKind, label: preset.name, chatId: arg.realChatId }, statusCtx)
         }
         if(useStreaming){
             const gen = streamModelPreset(kind, preset, options, credential)
@@ -970,11 +1329,22 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
                                 if (cache && cachedTokens > 0) {
                                     addBadge(genId, { key: 'cache', text: language.requestStatus.cacheHit.replace('{n}', cachedTokens.toLocaleString()), tone: 'success' })
                                 }
+                                const usage = lastUsage?.completionTokens !== undefined
+                                    ? { responseTokens: lastUsage.completionTokens }
+                                    : undefined
+                                // For decoupledStreaming inside requestChatData, let the
+                                // retry/fallback loop commit terminal done/failed so a
+                                // retryable failure isn't marked terminal prematurely.
+                                if (statusCtx && preset.decoupledStreaming) {
+                                    if (finalOutcome === 'done') {
+                                        statusCtx.pendingTextFromPreset = true
+                                        statusCtx.pendingDoneUsage = usage
+                                    }
+                                    return
+                                }
                                 endStatus(genId, finalOutcome, {
                                     now: Date.now(),
-                                    usage: lastUsage?.completionTokens !== undefined
-                                        ? { responseTokens: lastUsage.completionTokens }
-                                        : undefined,
+                                    usage,
                                 })
                             })
                             logScope.setUsage(toLogUsage(lastUsage))
@@ -1007,11 +1377,17 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
                 if (cache && cachedTokens > 0) {
                     addBadge(genId, { key: 'cache', text: language.requestStatus.cacheHit.replace('{n}', cachedTokens.toLocaleString()), tone: 'success' })
                 }
+                const usage = response.usage?.completionTokens !== undefined
+                    ? { responseTokens: response.usage.completionTokens }
+                    : undefined
+                if (statusCtx) {
+                    statusCtx.pendingTextFromPreset = true
+                    statusCtx.pendingDoneUsage = usage
+                    return
+                }
                 endStatus(genId, 'done', {
                     now: Date.now(),
-                    usage: response.usage?.completionTokens !== undefined
-                        ? { responseTokens: response.usage.completionTokens }
-                        : undefined,
+                    usage,
                 })
             })
         }
@@ -1021,7 +1397,7 @@ async function requestModelPreset(arg:RequestDataArgumentExtended, preset:ModelP
         // A throw before the stream started (or instead of it) means onFinish
         // never fires, so the failed entry is flushed here.
         void logScope.close()
-        if (reportStatus) {
+        if (reportStatus && !statusCtx) {
             // Distinguish a user cancel from a real failure for the status toast.
             const outcome = abortSignal?.aborted ? 'aborted' : 'failed'
             safeStatus(() => endStatus(genId, outcome, { now: Date.now(), error: outcome === 'failed' ? (err instanceof Error ? err.message : String(err)) : undefined }))
@@ -1516,6 +1892,16 @@ async function requestPlugin(arg:RequestDataArgumentExtended):Promise<requestDat
         const v2Function = pluginV2.providers.get(model)
 
         if(arg.previewBody){
+            if(isCoreRuntime()){
+                return {
+                    type: 'success',
+                    result: JSON.stringify({
+                        formated: arg.formated,
+                        model,
+                        maxTokens: arg.maxTokens,
+                    })
+                }
+            }
             return {
                 type: 'success',
                 result: JSON.stringify({

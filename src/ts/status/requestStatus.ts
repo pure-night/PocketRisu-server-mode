@@ -66,6 +66,117 @@ export interface RequestStatusEntry {
     tokenSamples: { at: number, tokens: number }[]
 }
 
+// Sanitized wire view of a RequestStatusEntry for server-mode progress relay.
+// Deliberately omits raw text buffers (thinkingText/responseText), prompt/body
+// data, keys, and headers so only display metadata crosses the wire.
+export interface RequestStatusSnapshot {
+    id: string
+    chatId?: string
+    kind: RequestKind
+    label: string
+    phase: RequestPhase
+    thinkingTokens: number
+    responseTokens: number
+    tokPerSec: number
+    startedAt: number
+    lastChunkAt: number
+    endedAt?: number
+    retryAttempt?: number
+    badges: StatusBadge[]
+    error?: string
+}
+
+const VALID_REQUEST_PHASES = new Set<RequestPhase>([
+    'connecting', 'thinking', 'responding', 'retrying', 'stalled', 'background', 'done', 'failed', 'aborted',
+])
+const VALID_REQUEST_KINDS = new Set<RequestKind>(['main', 'translate', 'memory', 'emotion', 'sub'])
+const VALID_BADGE_TONES = new Set<NonNullable<StatusBadge['tone']>>(['info', 'success', 'warn'])
+
+function finiteNonNeg(value: unknown, fallback = 0): number {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : fallback
+}
+
+function clampString(value: unknown, maxLen: number): string {
+    if (typeof value !== 'string') return ''
+    return value.length > maxLen ? value.slice(0, maxLen) : value
+}
+
+export function sanitizeRequestStatusSnapshot(raw: unknown): RequestStatusSnapshot | null {
+    if (!raw || typeof raw !== 'object') return null
+    const r = raw as Record<string, unknown>
+    const id = clampString(r.id, 128).trim()
+    if (!id) return null
+    if (typeof r.phase !== 'string' || !VALID_REQUEST_PHASES.has(r.phase as RequestPhase)) return null
+    if (typeof r.kind !== 'string' || !VALID_REQUEST_KINDS.has(r.kind as RequestKind)) return null
+    const startedAt = finiteNonNeg(r.startedAt, -1)
+    if (startedAt < 0) return null
+    const lastChunkAt = finiteNonNeg(r.lastChunkAt, startedAt)
+    const endedAt = typeof r.endedAt === 'number' && Number.isFinite(r.endedAt) && r.endedAt >= 0 ? r.endedAt : undefined
+    const retryAttempt = typeof r.retryAttempt === 'number' && Number.isFinite(r.retryAttempt) && r.retryAttempt > 0
+        ? Math.floor(r.retryAttempt)
+        : undefined
+    const chatId = typeof r.chatId === 'string' && r.chatId.trim() ? clampString(r.chatId.trim(), 128) : undefined
+    const error = typeof r.error === 'string' && r.error ? clampString(r.error, 300) : undefined
+    const badges: StatusBadge[] = []
+    if (Array.isArray(r.badges)) {
+        for (const b of r.badges) {
+            if (!b || typeof b !== 'object') continue
+            const rec = b as Record<string, unknown>
+            const key = clampString(rec.key, 40).trim()
+            const text = clampString(rec.text, 120).trim()
+            if (!key || !text) continue
+            const tone = typeof rec.tone === 'string' && VALID_BADGE_TONES.has(rec.tone as NonNullable<StatusBadge['tone']>)
+                ? (rec.tone as StatusBadge['tone'])
+                : undefined
+            badges.push(tone ? { key, text, tone } : { key, text })
+            if (badges.length >= 8) break
+        }
+    }
+    const tokPerSec = Math.round(finiteNonNeg(r.tokPerSec, 0) * 10) / 10
+    const snap: RequestStatusSnapshot = {
+        id,
+        kind: r.kind as RequestKind,
+        label: clampString(r.label, 120),
+        phase: r.phase as RequestPhase,
+        thinkingTokens: Math.floor(finiteNonNeg(r.thinkingTokens, 0)),
+        responseTokens: Math.floor(finiteNonNeg(r.responseTokens, 0)),
+        tokPerSec,
+        startedAt,
+        lastChunkAt,
+        badges,
+    }
+    if (chatId !== undefined) snap.chatId = chatId
+    if (endedAt !== undefined) snap.endedAt = endedAt
+    if (retryAttempt !== undefined) snap.retryAttempt = retryAttempt
+    if (error !== undefined) snap.error = error
+    return snap
+}
+
+export function toRequestStatusSnapshot(entry: RequestStatusEntry): RequestStatusSnapshot {
+    return sanitizeRequestStatusSnapshot(entry)!
+}
+
+// Stable fingerprint of fields that affect rendered toast UI (excludes
+// lastChunkAt so per-chunk heartbeats don't spam the relay socket).
+export function requestStatusDisplayKey(snap: RequestStatusSnapshot): string {
+    const badgesKey = snap.badges.map((b) => `${b.key}:${b.text}:${b.tone ?? ''}`).join('|')
+    return [
+        snap.id,
+        snap.chatId ?? '',
+        snap.kind,
+        snap.label,
+        snap.phase,
+        snap.thinkingTokens,
+        snap.responseTokens,
+        snap.tokPerSec,
+        snap.startedAt,
+        snap.endedAt ?? '',
+        snap.retryAttempt ?? '',
+        badgesKey,
+        snap.error ?? '',
+    ].join('\u001f')
+}
+
 export const requestStatuses = writable<Map<string, RequestStatusEntry>>(new Map())
 
 // --- tuning ---------------------------------------------------------------
@@ -177,10 +288,14 @@ export interface StartStatusInit {
     label: string
     chatId?: string
     phase?: RequestPhase
+    retryAttempt?: number
     now: number
 }
 
 export function startStatus(id: string, init: StartStatusInit): void {
+    remoteStatusIds.delete(id)
+    remoteRawStartedAt.delete(id)
+    dismissedRemoteStarts.delete(id)
     requestStatuses.update((m) => {
         const next = new Map(m)
         next.set(id, {
@@ -194,6 +309,7 @@ export function startStatus(id: string, init: StartStatusInit): void {
             tokPerSec: 0,
             startedAt: init.now,
             lastChunkAt: init.now,
+            retryAttempt: init.retryAttempt,
             badges: [],
             thinkingText: '',
             responseText: '',
@@ -204,6 +320,28 @@ export function startStatus(id: string, init: StartStatusInit): void {
     })
     // Self-start the recompute timer; it self-stops once entries go terminal.
     startStatusTimer()
+}
+
+// Refresh per-attempt state when a retry or fallback starts on an existing live
+// entry: updates the model label and resets streamed buffers/samples while
+// preserving original startedAt, phase ('retrying'), and retryAttempt.
+export function prepareRetryStatus(id: string, init: { label: string, now: number }): void {
+    update(id, (e) => {
+        if (isTerminalPhase(e.phase)) return e
+        return {
+            ...e,
+            label: init.label,
+            thinkingTokens: 0,
+            responseTokens: 0,
+            tokPerSec: 0,
+            lastChunkAt: init.now,
+            badges: [],
+            thinkingText: '',
+            responseText: '',
+            textDirty: false,
+            tokenSamples: [{ at: init.now, tokens: 0 }],
+        }
+    })
 }
 
 export function markPhase(id: string, phase: RequestPhase, now: number): void {
@@ -319,11 +457,159 @@ async function finalRecount(id: string): Promise<void> {
     }
 }
 
+// Remote status entries mirrored from the server core on connected devices.
+// Kept tracked separately so local/normal mode is untouched and disconnects or
+// reconnects only prune stale remote entries.
+const remoteStatusIds = new Set<string>()
+const remoteRawStartedAt = new Map<string, number>()
+const dismissedRemoteStarts = new Map<string, number>()
+
+function rememberDismissedRemote(id: string, rawStartedAt: number): void {
+    dismissedRemoteStarts.set(id, rawStartedAt)
+    while (dismissedRemoteStarts.size > 64) {
+        const oldest = dismissedRemoteStarts.keys().next().value
+        if (oldest === undefined) break
+        dismissedRemoteStarts.delete(oldest)
+    }
+}
+
+// Mirror a sanitized core RequestStatusSnapshot into the local store without
+// starting the local recompute timer (the core owns tok/s and stall flips).
+export function applyRemoteRequestStatus(snapshot: RequestStatusSnapshot, serverNow?: number): void {
+    const clean = sanitizeRequestStatusSnapshot(snapshot)
+    if (!clean) return
+    if (dismissedRemoteStarts.get(clean.id) === clean.startedAt) return
+    if (dismissedRemoteStarts.has(clean.id)) {
+        dismissedRemoteStarts.delete(clean.id)
+    }
+    const localNow = Date.now()
+    const offset = typeof serverNow === 'number' && Number.isFinite(serverNow) ? localNow - serverNow : 0
+    const startedAt = Math.max(0, Math.round(clean.startedAt + offset))
+    const lastChunkAt = Math.max(startedAt, Math.round(clean.lastChunkAt + offset))
+    const endedAt = clean.endedAt !== undefined ? Math.max(startedAt, Math.round(clean.endedAt + offset)) : undefined
+    remoteStatusIds.add(clean.id)
+    remoteRawStartedAt.set(clean.id, clean.startedAt)
+    requestStatuses.update((m) => {
+        const next = new Map(m)
+        next.set(clean.id, {
+            id: clean.id,
+            chatId: clean.chatId,
+            kind: clean.kind,
+            label: clean.label,
+            phase: clean.phase,
+            thinkingTokens: clean.thinkingTokens,
+            responseTokens: clean.responseTokens,
+            tokPerSec: clean.tokPerSec,
+            startedAt,
+            lastChunkAt,
+            endedAt,
+            retryAttempt: clean.retryAttempt,
+            badges: clean.badges,
+            error: clean.error,
+            thinkingText: '',
+            responseText: '',
+            textDirty: false,
+            tokenSamples: [],
+        })
+        return next
+    })
+}
+
+export function removeRemoteRequestStatus(id: string): void {
+    remoteStatusIds.delete(id)
+    remoteRawStartedAt.delete(id)
+    dismissedRemoteStarts.delete(id)
+    requestStatuses.update((m) => {
+        if (!m.has(id)) return m
+        const next = new Map(m)
+        next.delete(id)
+        return next
+    })
+}
+
+// Drop any non-terminal remote entries that the server no longer reports as active.
+export function reconcileRemoteRequestStatuses(activeIds: ReadonlySet<string>): void {
+    if (remoteStatusIds.size === 0) return
+    requestStatuses.update((m) => {
+        let next: Map<string, RequestStatusEntry> | null = null
+        for (const id of [...remoteStatusIds]) {
+            if (activeIds.has(id)) continue
+            const cur = m.get(id)
+            if (!cur) {
+                remoteStatusIds.delete(id)
+                remoteRawStartedAt.delete(id)
+                continue
+            }
+            if (isTerminalPhase(cur.phase)) continue
+            remoteStatusIds.delete(id)
+            remoteRawStartedAt.delete(id)
+            dismissedRemoteStarts.delete(id)
+            next ??= new Map(m)
+            next.delete(id)
+        }
+        return next ?? m
+    })
+}
+
+// Safety net when a chat job reaches terminal state: remove any orphaned live
+// remote entry still bound to that chat so a toast cannot hang indefinitely.
+export function clearRemoteRequestStatusesForChat(chatId: string): void {
+    if (!chatId || remoteStatusIds.size === 0) return
+    requestStatuses.update((m) => {
+        let next: Map<string, RequestStatusEntry> | null = null
+        for (const id of [...remoteStatusIds]) {
+            const cur = m.get(id)
+            if (!cur || cur.chatId !== chatId || isTerminalPhase(cur.phase)) continue
+            remoteStatusIds.delete(id)
+            remoteRawStartedAt.delete(id)
+            dismissedRemoteStarts.delete(id)
+            next ??= new Map(m)
+            next.delete(id)
+        }
+        return next ?? m
+    })
+}
+
+export function clearRemoteRequestStatuses(opts: { includeTerminal?: boolean } = {}): void {
+    const includeTerminal = opts.includeTerminal === true
+    if (remoteStatusIds.size === 0 && dismissedRemoteStarts.size === 0) return
+    if (includeTerminal) dismissedRemoteStarts.clear()
+    requestStatuses.update((m) => {
+        let next: Map<string, RequestStatusEntry> | null = null
+        for (const id of [...remoteStatusIds]) {
+            const cur = m.get(id)
+            if (!cur) {
+                remoteStatusIds.delete(id)
+                remoteRawStartedAt.delete(id)
+                continue
+            }
+            if (!includeTerminal && isTerminalPhase(cur.phase)) continue
+            remoteStatusIds.delete(id)
+            remoteRawStartedAt.delete(id)
+            dismissedRemoteStarts.delete(id)
+            next ??= new Map(m)
+            next.delete(id)
+        }
+        return next ?? m
+    })
+}
+
 // Remove an entry outright (renderer calls this after the retention window for
 // terminal entries; also used to clear aborted/failed immediately if desired).
 export function clearStatus(id: string): void {
     requestStatuses.update((m) => {
-        if (!m.has(id)) return m
+        const cur = m.get(id)
+        if (!cur) return m
+        if (remoteStatusIds.has(id)) {
+            if (!isTerminalPhase(cur.phase)) {
+                const rawStart = remoteRawStartedAt.get(id)
+                if (rawStart !== undefined) rememberDismissedRemote(id, rawStart)
+            } else {
+                remoteStatusIds.delete(id)
+                remoteRawStartedAt.delete(id)
+                dismissedRemoteStarts.delete(id)
+            }
+        }
         const next = new Map(m)
         next.delete(id)
         return next
@@ -339,8 +625,9 @@ export function clearStatus(id: string): void {
 
 let tickTimer: ReturnType<typeof setInterval> | null = null
 
-function hasLiveEntries(m: Map<string, RequestStatusEntry>): boolean {
-    for (const e of m.values()) {
+function hasLiveLocalEntries(m: Map<string, RequestStatusEntry>): boolean {
+    for (const [id, e] of m) {
+        if (remoteStatusIds.has(id)) continue
         if (!isTerminalPhase(e.phase)) return true
     }
     return false
@@ -356,6 +643,7 @@ const tokenizing = new Set<string>()
 async function tokenizeDirty(): Promise<void> {
     const snapshot = get(requestStatuses)
     for (const [id, e] of snapshot) {
+        if (remoteStatusIds.has(id)) continue
         if (!e.textDirty || tokenizing.has(id) || isTerminalPhase(e.phase)) continue
         if (!e.thinkingText && !e.responseText) {
             update(id, (cur) => (cur.textDirty ? { ...cur, textDirty: false } : cur))
@@ -401,6 +689,13 @@ function tick(): void {
         if (m.size === 0) return m
         const next = new Map<string, RequestStatusEntry>()
         for (const [id, e] of m) {
+            // Remote entries mirrored from the server core carry authoritative
+            // tok/s, phase, and lifecycle from the core itself — skip local
+            // recomputation, stall flips, and abandon GC.
+            if (remoteStatusIds.has(id)) {
+                next.set(id, e)
+                continue
+            }
             // Safety net: a request that never ends (no chunk, no finish, no
             // abort — e.g. a promise that never settles) would keep a
             // non-terminal entry alive forever, and with it this 400ms timer.
@@ -422,7 +717,7 @@ function tick(): void {
     })
     // Authoritative token recount (async, off the sync path).
     void tokenizeDirty()
-    if (!hasLiveEntries(get(requestStatuses))) {
+    if (!hasLiveLocalEntries(get(requestStatuses))) {
         stopStatusTimer()
     }
 }

@@ -1,4 +1,5 @@
 import { describe, test, expect, vi } from 'vitest'
+import { applyPatch, type Operation } from 'fast-json-patch'
 
 // Stub out the heavy reactive modules so loading chatStorage.ts doesn't trigger
 // unrelated $effect chains that fail in a stripped-down test environment.
@@ -11,7 +12,7 @@ vi.mock('./database.svelte', () => ({
         && !Array.isArray(chat.message),
 }))
 
-const { chatToStub, stubToPlaceholder, convertStubsToPlaceholders, classifyChat } = await import('./chatStorage')
+const { applyWithChatStubs, chatToStub, stubToPlaceholder, convertStubsToPlaceholders, classifyChat } = await import('./chatStorage')
 type Chat = any
 type ChatStub = any
 
@@ -28,6 +29,36 @@ const blankChat = (overrides: Partial<Chat> = {}): Chat => ({
     localLore: [],
     id: 'c1',
     ...overrides,
+})
+
+describe('remote module edits after a chat reload', () => {
+    const path = '/characters/0/chats/0/modules/'
+    test.each([
+        { before: [], after: ['m'], op: { op: 'add', path: path + '0', value: 'm' } },
+        { before: ['m'], after: [], op: { op: 'remove', path: path + '0' } },
+        { before: ['a', 'b', 'c'], after: ['a', 'c'], op: { op: 'remove', path: path + '1' } },
+    ])('applies $before → $after once, in either delivery order', ({ before, after, op }) => {
+        for (const modules of [before, after]) {
+            const original = blankChat({ modules: [...modules], scriptstate: { $turn: '1' } })
+            const db = { characters: [{ chaId: 'bot', chats: [original] }] }
+            const base = [{ chaId: 'bot', chats: [chatToStub(blankChat({ modules: [...before] }))] }]
+            const patch = [op as Operation]
+            applyWithChatStubs(db.characters, base, patch, () => applyPatch(db, patch, true))
+            expect(db.characters[0].chats[0].modules).toEqual(after)
+            expect(original.modules).toEqual(modules)
+            expect(base[0].chats[0].modules).toEqual(before)
+        }
+    })
+
+    test('a failed patch restores the loaded body and variables before rebase', () => {
+        const original = blankChat({ modules: ['m'], message: [{ data: 'kept' }], scriptstate: { $turn: '1' } })
+        const db = { characters: [{ chaId: 'bot', chats: [original] }] }
+        const base = [{ chaId: 'bot', chats: [chatToStub(original)] }]
+        const patch: Operation[] = [{ op: 'remove', path: path + '0' }, { op: 'remove', path: path + '1' }]
+        expect(() => applyWithChatStubs(db.characters, base, patch, () => applyPatch(db, patch, true))).toThrow()
+        expect(db.characters[0].chats[0]).toBe(original)
+        expect(original).toMatchObject({ modules: ['m'], message: [{ data: 'kept' }], scriptstate: { $turn: '1' } })
+    })
 })
 
 describe('chatToStub', () => {

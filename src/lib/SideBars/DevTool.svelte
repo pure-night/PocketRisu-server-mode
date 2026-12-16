@@ -4,7 +4,9 @@
     import NumberInput from "../UI/GUI/NumberInput.svelte";
     import Button from "../UI/GUI/Button.svelte";
     import { previewChatGuardToast, previewPersistFailureToast } from "src/ts/globalApi.svelte";
-    import { alertMd, alertWait } from "src/ts/alert";
+    import { alertClear, alertMd, alertWait, notifyError } from "src/ts/alert";
+    import { alertStore } from "src/ts/stores.svelte";
+    import { previewCurrentChat } from "src/ts/core/coreClient";
     import Accordion from "../UI/Accordion.svelte";
     import { getCharToken, getChatToken } from "src/ts/tokenizer";
     import { tokenizePreset } from "src/ts/process/prompt";
@@ -14,7 +16,7 @@
     import { HardDriveUploadIcon, PlusIcon, TrashIcon } from "@lucide/svelte";
     import { selectSingleFile } from "src/ts/util";
     import { endAllGenerations } from "src/ts/process/generationState";
-    import { doingChat, previewFormated, previewBody, sendChat } from "src/ts/process/index.svelte";
+    import { doingChat, sendChat } from "src/ts/process/index.svelte";
     import SelectInput from "../UI/GUI/SelectInput.svelte";
     import { applyChatTemplate, chatTemplates } from "src/ts/process/templates/chatTemplate";
     import OptionInput from "../UI/GUI/OptionInput.svelte";
@@ -31,10 +33,15 @@
             return false
         }
         alertWait("Loading...")
-        await sendChat(-1, {
-            preview: previewJoin !== 'prompt',
-            previewPrompt: previewJoin === 'prompt'
+        const join = previewJoin
+        const result = await previewCurrentChat(join !== 'prompt').catch(error => {
+            notifyError(error)
+            return null
         })
+        if (!result) {
+            if ($alertStore.type === 'wait') alertClear()
+            return
+        }
 
         let md = ''
         const styledRole = {
@@ -44,17 +51,16 @@
             "assistant": "✨ Assistant",
         }
 
-        if(previewJoin === 'prompt'){
+        if(result.kind === 'body'){
             md += '### Prompt\n'
-            md += '```json\n' + JSON.stringify(JSON.parse(previewBody), null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
-            endAllGenerations()
+            md += '```json\n' + JSON.stringify(result.prompt, null, 2).replaceAll('```', '\\`\\`\\`') + '\n```\n'
             alertMd(md)
             return
         }
 
-        let formated = safeStructuredClone(previewFormated)
+        let formated = result.messages
 
-        if(previewJoin === 'yes'){
+        if(join === 'yes'){
             let newFormated = []
             let latestRole = ''
 
@@ -78,7 +84,6 @@
 
             md += '### Instruction\n'
             md += '```\n' + instructed.replaceAll('```', '\\`\\`\\`') + '\n```\n'
-            endAllGenerations()
             alertMd(md)
             return
         }
@@ -102,7 +107,6 @@
 
             md += '```\n' + formated[i].content.replaceAll('```', '\\`\\`\\`') + '\n```\n'
         }
-        endAllGenerations()
         alertMd(md)
     }
     

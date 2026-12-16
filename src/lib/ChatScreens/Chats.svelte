@@ -5,6 +5,7 @@
     import { getCharImage } from 'src/ts/characters';
     import { createSimpleCharacter, DBState, selectedCharID, ReloadChatPointer } from 'src/ts/stores.svelte';
     import { chatFoldedStateMessageIndex } from 'src/ts/globalApi.svelte';
+    import { serverChatDisplayActive } from 'src/ts/core/pluginUiClient';
     import { get } from 'svelte/store';
     import { scrollWithinContainer } from './scrollWithin';
     
@@ -59,6 +60,20 @@
         }) => void
     }
     let mountInstances: Map<number, ChatInstance> = new Map();
+    // Messages are mounted in a microtask, outside the $effect below. A mount()
+    // made while that effect runs becomes its child, and when the effect runs
+    // again in the same flush the message can be left out of every later
+    // update (its {{getvar}} etc. then stay stale until a reload).
+    const pendingMounts: Map<number, { target: HTMLElement, props: Record<string, any> }> = new Map();
+    let mountQueued = false;
+    function flushPendingMounts(){
+        mountQueued = false;
+        const jobs = [...pendingMounts];
+        pendingMounts.clear();
+        for(const [hash, job] of jobs){
+            mountInstances.set(hash, mount(Chat, job) as ChatInstance);
+        }
+    }
 
     //Non-cryptographic hash function to generate a unique hash for each message
     function hashCode(str:string):number {
@@ -139,13 +154,16 @@
             const activeStreamingMessage = i === activeStreamingIndex && message.role === 'char';
             const hashMessageData = activeStreamingMessage ? '' : message.data;
             let hashd = hashMessageData + (message.chatId ?? '') + i.toString() + messageLargePortrait.toString() + message.disabled?.toString() + reloadPointer.toString() + (message.swipeId ?? 0).toString() + (message.swipes?.length ?? 0).toString();
+            // A continued reply can keep both ID and last streamed text. Mount
+            // its committed body once even when streaming optimization is off.
+            if (serverChatDisplayActive() && currentChat?.isStreaming && i === messages.length - 1 && message.role === 'char') hashd += '|stream'
             const currentHash = hashCode(hashd);
             currentHashes.add(currentHash);
             if(!hashes.has(currentHash)){
                 const b = document.createElement('div');
                 b.setAttribute('x-hashed', currentHash.toString());
                 b.classList.add('chat-message-container');
-                const inst = mount(Chat, {
+                pendingMounts.set(currentHash, {
                     target: b,
                     props: {
                         message: message.data,
@@ -167,9 +185,7 @@
                         streamingOptimizationMode: performanceMode,
                         rawStreamingText: message.data,
                     },
-
                 })
-                mountInstances.set(currentHash, inst);
                 const nextElement = nextHash === 0 ? null : chatBody.querySelector(`[x-hashed="${nextHash}"]`);
                 if(nextElement){
                     chatBody.insertBefore(b, nextElement?.nextSibling);
@@ -179,15 +195,23 @@
                 }
             }
             else{
-                const inst = mountInstances.get(currentHash)
-                inst?.updateStreamingDisplay?.({
+                const streaming = {
                     isOptimizedStreamingMessage: activeStreamingMessage,
                     streamingOptimizationMode: performanceMode,
                     rawStreamingText: message.data,
-                })
+                }
                 // A message that stopped being the reroll target must also drop its
                 // swipe-delete control: onDeleteSwipe acts on the current last message.
-                inst?.updateRerollTarget?.(rerollTargetState(message, isRerollTarget))
+                const reroll = rerollTargetState(message, isRerollTarget)
+                const pending = pendingMounts.get(currentHash)
+                if(pending){
+                    Object.assign(pending.props, streaming, reroll)
+                }
+                else{
+                    const inst = mountInstances.get(currentHash)
+                    inst?.updateStreamingDisplay?.(streaming)
+                    inst?.updateRerollTarget?.(reroll)
+                }
             }
             nextHash = currentHash;
 
@@ -196,6 +220,7 @@
         //@ts-expect-error Set<T> requires type arg, and Set.difference needs 'esnext' lib (polyfilled by Core-js)
         const toRemove:Set = hashes.difference(currentHashes);
         toRemove.forEach((hash) => {
+            pendingMounts.delete(hash);
             const inst = mountInstances.get(hash);
             if(inst){
                 unmount(inst);
@@ -208,11 +233,16 @@
         });
 
         hashes = currentHashes;
+        if(pendingMounts.size && !mountQueued){
+            mountQueued = true;
+            queueMicrotask(flushPendingMounts);
+        }
     };
 
     onDestroy(() => {
         console.log('Unmounting Chats');
         hashes.clear();
+        pendingMounts.clear();
         mountInstances.forEach((inst) => {
             unmount(inst);
         });
