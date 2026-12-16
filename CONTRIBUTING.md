@@ -12,7 +12,6 @@ Open an issue in this repository. Include the version shown on the home screen (
 
 - Open pull requests against the `server-mode` branch.
 - For larger changes, open an issue first so we can agree on the direction.
-- Run `pnpm run check` and `pnpm test` before opening the pull request.
 
 ## What we look for
 
@@ -34,7 +33,6 @@ Open an issue in this repository. Include the version shown on the home screen (
 
 - PR은 `server-mode` 브랜치로 보냅니다.
 - 규모가 큰 변경은 먼저 이슈를 통해 방향을 조율합니다.
-- PR을 올리기 전에 `pnpm run check`와 `pnpm test`를 실행합니다.
 
 ### 기준
 
