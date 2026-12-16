@@ -75,16 +75,16 @@
 <div class="h-full w-full flex flex-col overflow-y-auto items-center">
     {#if !$OpenRealmStore}
       <!-- Temporary: refresh this page and the server core (plugins may ask for a refresh). -->
-      <div class="relative flex flex-col items-center">
-        <Title />
+      <div class="flex flex-col items-center">
         <button
-          class="absolute left-full top-[2.75rem] -translate-y-1/2 ml-2 p-2 rounded-full text-textcolor2 hover:text-textcolor hover:bg-darkbutton transition-colors"
+          class="mt-4 -mb-4 p-2 rounded-full text-textcolor2 hover:text-textcolor hover:bg-darkbutton transition-colors"
           title="새로고침"
           aria-label="새로고침"
           onclick={() => void reloadAppAndCore()}
         >
           <RefreshCwIcon size={20} />
         </button>
+        <Title />
       </div>
       <!-- Left: PocketRisu base version only. Right: server mode build and its update. -->
       <div class="mt-1 flex items-start justify-center gap-6 text-sm text-textcolor2">
