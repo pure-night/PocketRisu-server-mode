@@ -37,6 +37,9 @@ It was built from PocketRisu keeping four things:
 - Plugin v2 is not recommended.
 - Real-time games among plugins are not recommended. They may not work properly.
 - Termux (Android) is not supported.
+- When you need to refresh, don't use the browser's refresh; use the refresh button on the home screen. It refreshes the server too.
+
+  <img src="assets/server-mode-refresh.png" alt="Refresh button on the home screen" width="420" />
 
 
 ## Documentation
