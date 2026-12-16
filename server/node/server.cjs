@@ -6890,6 +6890,7 @@ coreHost = createCoreHost({
     logger: console,
     getDbEtag: getCurrentDbEtag,
     getLauncherStatus: () => coreLauncher?.getStatus() ?? null,
+    refreshCoreToken: async () => coreLauncher ? coreLauncher.refreshToken() : true,
 });
 coreHost.attachRoutes(app);
 

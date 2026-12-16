@@ -329,7 +329,7 @@ function writeCoreKeyFile(savePath, coreKey) {
     return keyPath;
 }
 
-function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, draftStore = null, getActiveChat = null }) {
+function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, draftStore = null, getActiveChat = null }) {
     if (!savePath) throw new Error('createCoreHost requires savePath');
     if (typeof checkAuth !== 'function') throw new Error('createCoreHost requires checkAuth');
 
@@ -1815,6 +1815,10 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             if (!await checkAuth(req, res)) return;
             if (activeJobsByChat.size > 0) {
                 return res.status(409).json({ error: 'A chat is still being generated' });
+            }
+            // Without a fresh token the reloaded core cannot sign in.
+            if (refreshCoreToken && !await refreshCoreToken()) {
+                return res.json({ ok: false });
             }
             const sent = sendToCore({ type: 'reload-page' });
             return res.json({ ok: sent });

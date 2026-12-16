@@ -516,9 +516,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
             await run.cdp.send('Inspector.enable', {}, sessionId)
             if (stopped || run.terminated) return
 
-            const token = mintToken()
-            const source = `window.__risuCoreToken = ${JSON.stringify(token)}; window.__risuCoreKey = ${JSON.stringify(coreKey)}`
-            await run.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source }, sessionId)
+            await injectToken(run)
             if (stopped || run.terminated) return
 
             const navResult = await run.cdp.send('Page.navigate', { url: coreUrl }, sessionId)
@@ -719,6 +717,31 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
         }
     }
 
+    // The token expires a few minutes after it is minted, and a page reload
+    // reuses the injected script, so a reload needs a freshly minted one.
+    async function injectToken(run) {
+        const source = `window.__risuCoreToken = ${JSON.stringify(mintToken())}; window.__risuCoreKey = ${JSON.stringify(coreKey)}`
+        const added = await run.cdp.send('Page.addScriptToEvaluateOnNewDocument', { source }, run.pageSessionId)
+        const previous = run.tokenScriptId
+        run.tokenScriptId = added?.identifier ?? null
+        if (previous) {
+            await run.cdp.send('Page.removeScriptToEvaluateOnNewDocument', { identifier: previous }, run.pageSessionId).catch(() => {})
+        }
+    }
+
+    // Called before the core page reloads itself.
+    async function refreshToken() {
+        const run = currentRun
+        if (!run || run.terminated || !run.cdp || !run.pageSessionId) return false
+        try {
+            await injectToken(run)
+            return true
+        } catch (err) {
+            logger.warn?.(`${LOG_PREFIX} Could not refresh the core token: ${err?.message || err}`)
+            return false
+        }
+    }
+
     function getStatus() {
         return {
             state,
@@ -735,6 +758,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
         start,
         stop,
         getStatus,
+        refreshToken,
     }
 }
 
