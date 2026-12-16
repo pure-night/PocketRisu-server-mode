@@ -1,28 +1,21 @@
 <p align="center">
-  <strong>English</strong> | <a href="../ko/remote.md">한국어</a> | <a href="../de/remote.md">Deutsch</a> | <a href="../cn/remote.md">简体中文</a> | <a href="../es/remote.md">Español</a> | <a href="../vi/remote.md">Tiếng Việt</a> | <a href="../zh-Hant/remote.md">繁體中文</a>
+  <strong>English</strong> | <a href="../ko/remote.md">한국어</a>
 </p>
 
 # Remote Access Guide
 
-There are two ways to access PocketRisu running on your PC from another device (smartphone, tablet, another PC).
+There are three ways to access PocketRisu Server Mode running on your PC from another device (smartphone, tablet, another PC).
 
-- [1. Quick Tunnel](#1-quick-tunnel) — Built into PocketRisu. No additional app required. URL changes on server restart.
-- [2. Tailscale](#2-tailscale) — Based on a private network (VPN). Persistent URL.
+- [1. Tailscale](#1-tailscale) — Private network (VPN). No domain needed. Recommended.
+- [2. Reverse proxy](#2-reverse-proxy) — nginx, Nginx Proxy Manager, etc. For your own domain.
+- [3. Cloudflare Tunnel](#3-cloudflare-tunnel) — Named tunnel on a Cloudflare account. For your own domain without opening ports.
 
-
-## 1. Quick Tunnel
-
-A built-in feature of PocketRisu that issues a temporary remote access URL.
-
-1. On your PC, in PocketRisu: Settings > Remote Access > "Open Remote Access"
-2. Scan the displayed QR code with your smartphone camera, or enter the URL directly in another device's browser.
-
-> The URL changes whenever the server restarts. For a persistent URL, use [Tailscale](#2-tailscale).
+> Quick Tunnel (Settings > Remote Access > "Open Remote Access") is not recommended.
 
 
 ---
 
-## 2. Tailscale
+## 1. Tailscale
 
 Builds a private network (VPN) accessible only from devices logged in with the same account. The URL persists across server restarts.
 
@@ -53,6 +46,22 @@ https://your-pc-name.tail-something.ts.net
 ```
 
 Find the exact address from your PC's entry in the Tailscale app's device list. Bookmark it in the browser, and from then on you only need to start the server on the PC to access from any device.
+
+
+---
+
+## 2. Reverse proxy
+
+If you already run a reverse proxy (nginx, Nginx Proxy Manager, Caddy, etc.) with your own domain, forward it to `http://localhost:6001` (or the server's address) and use HTTPS.
+
+If you forced response buffering on, turn it off for `/api/core/events`.
+
+
+---
+
+## 3. Cloudflare Tunnel
+
+With a Cloudflare account and a domain on Cloudflare, create a named tunnel (Zero Trust > Networks > Tunnels) and route a hostname to `http://localhost:6001`. No port forwarding is needed, and the URL stays the same.
 
 
 ---

@@ -1,15 +1,14 @@
 <p align="center">
-  <strong>English</strong> | <a href="../ko/install.md">한국어</a> | <a href="../de/install.md">Deutsch</a> | <a href="../cn/install.md">简体中文</a> | <a href="../es/install.md">Español</a> | <a href="../vi/install.md">Tiếng Việt</a> | <a href="../zh-Hant/install.md">繁體中文</a>
+  <strong>English</strong> | <a href="../ko/install.md">한국어</a>
 </p>
 
 # Installation Guide
 
-PocketRisu can be installed in four ways.
+PocketRisu Server Mode can be installed in three ways.
 
 - [1. Portable Package](#1-portable-package) — Pre-compiled binary. No Node.js required.
-- [2. Docker](#2-docker) — Container environment.
-- [3. Install Script](#3-install-script) — Automatic build from source. For Linux/macOS servers.
-- [4. Git Clone](#4-git-clone) — Manual source build. For developers / advanced users.
+- [2. Docker](#2-docker) — Container environment. Chromium is included.
+- [3. Git Clone](#3-git-clone) — Manual source build. For developers / advanced users.
 
 
 ## System Requirements
@@ -17,29 +16,28 @@ PocketRisu can be installed in four ways.
 | Item        | Minimum             | Recommended                  |
 | ----------- | ------------------- | ---------------------------- |
 | **CPU**     | 1 core              | 2+ cores                     |
-| **RAM**     | 1 GB (run only)     | 4+ GB (build included)       |
-| **Disk**    | 1 GB                | 2+ GB                        |
+| **RAM**     | 2 GB (run only)     | 4+ GB (build included)       |
+| **Disk**    | 2 GB                | 4+ GB                        |
+| **Browser** | Chromium, Chrome, or Edge on the server machine | (included in Docker) |
 | **Node.js** | 22.12+              | (not required for portable/Docker) |
-
-The portable package and Docker do not require a build step and can run on 1 GB of RAM. Direct builds (Git Clone, install script) consume significant memory during build, so 4 GB or more is recommended.
 
 
 ---
 
 ## 1. Portable Package
 
-Download and run a pre-compiled binary. No Node.js, Docker, or other tools required. Supports Windows, macOS (Apple Silicon), and Linux (x64/ARM).
+Download and run a pre-compiled binary. Supports Windows, macOS (Apple Silicon), and Linux (x64/ARM).
 
 ### Download
 
-Get the file for your OS from the [Releases page](https://github.com/PocketRisu/PocketRisu/releases).
+Get the file for your OS from the [Releases page](https://github.com/pure-night/PocketRisu-server-mode/releases).
 
-| OS                      | File                                      |
-| ----------------------- | ----------------------------------------- |
-| Windows (x64)           | `PocketRisu-vX.X.X-win-x64.zip`           |
-| macOS (Apple Silicon)   | `PocketRisu-vX.X.X-macos-arm64.tar.gz`    |
-| Linux (x64)             | `PocketRisu-vX.X.X-linux-x64.tar.gz`      |
-| Linux (ARM)             | `PocketRisu-vX.X.X-linux-arm64.tar.gz`    |
+| OS                      | File                                                   |
+| ----------------------- | ------------------------------------------------------ |
+| Windows (x64)           | `PocketRisu-server-mode-vX.X.X.X-win-x64.zip`          |
+| macOS (Apple Silicon)   | `PocketRisu-server-mode-vX.X.X.X-macos-arm64.tar.gz`   |
+| Linux (x64)             | `PocketRisu-server-mode-vX.X.X.X-linux-x64.tar.gz`     |
+| Linux (ARM)             | `PocketRisu-server-mode-vX.X.X.X-linux-arm64.tar.gz`   |
 
 ### Run
 
@@ -50,9 +48,9 @@ Extract the zip and double-click `PocketRisu.exe`. A browser opens automatically
 **macOS**
 
 ```bash
-tar -xzf PocketRisu-vX.X.X-macos-arm64.tar.gz
-xattr -cr PocketRisu-vX.X.X-macos-arm64
-open PocketRisu-vX.X.X-macos-arm64/PocketRisu.app
+tar -xzf PocketRisu-server-mode-vX.X.X.X-macos-arm64.tar.gz
+xattr -cr PocketRisu-server-mode-vX.X.X.X-macos-arm64
+open PocketRisu-server-mode-vX.X.X.X-macos-arm64/PocketRisu.app
 ```
 
 The `xattr` command is a one-time step to bypass the "Apple cannot verify" warning.
@@ -60,43 +58,16 @@ The `xattr` command is a one-time step to bypass the "Apple cannot verify" warni
 **Linux**
 
 ```bash
-tar -xzf PocketRisu-vX.X.X-linux-*.tar.gz
-cd PocketRisu-vX.X.X-linux-*
+tar -xzf PocketRisu-server-mode-vX.X.X.X-linux-*.tar.gz
+cd PocketRisu-server-mode-vX.X.X.X-linux-*
 ./start.sh
 ```
 
 Open `http://localhost:6001` in your browser.
 
-### Headless Server (One-line Download)
-
-For Linux/macOS servers without a GUI, fetch and run the latest version in one command.
-
-**Linux (x64):**
-
-```bash
-VERSION=$(curl -s https://api.github.com/repos/PocketRisu/PocketRisu/releases/latest | grep -o '"tag_name":"[^"]*"' | cut -d'"' -f4)
-curl -fsSL "https://github.com/PocketRisu/PocketRisu/releases/download/${VERSION}/PocketRisu-${VERSION}-linux-x64.tar.gz" -o pocketrisu.tar.gz
-tar -xzf pocketrisu.tar.gz && rm pocketrisu.tar.gz
-cd PocketRisu-${VERSION}-linux-x64
-./start.sh
-```
-
-**Linux (ARM):** Replace `linux-x64` with `linux-arm64` in the command above.
-
-**macOS (Apple Silicon):**
-
-```bash
-VERSION=$(curl -s https://api.github.com/repos/PocketRisu/PocketRisu/releases/latest | grep -o '"tag_name":"[^"]*"' | cut -d'"' -f4)
-curl -fsSL "https://github.com/PocketRisu/PocketRisu/releases/download/${VERSION}/PocketRisu-${VERSION}-macos-arm64.tar.gz" -o pocketrisu.tar.gz
-tar -xzf pocketrisu.tar.gz && rm pocketrisu.tar.gz
-xattr -cr PocketRisu-${VERSION}-macos-arm64
-cd PocketRisu-${VERSION}-macos-arm64
-./start.sh
-```
-
 ### Update
 
-Click "Update now" in the update popup on the web UI home screen, or run the update script in the installation folder.
+Run the update script in the installation folder. It downloads the latest release of this repository.
 
 - **Windows**: Double-click `update.bat`
 - **macOS / Linux**: `./update.sh`
@@ -108,11 +79,11 @@ Data in the `save/` folder is preserved.
 
 ## 2. Docker
 
-Runs on a system with Docker or Docker Desktop installed.
+Works anywhere Docker / Docker Desktop is installed.
 
 ### Install Docker
 
-- **Windows / macOS**: Install [Docker Desktop](https://www.docker.com/products/docker-desktop/).
+- **Windows / macOS**: Download and install [Docker Desktop](https://www.docker.com/products/docker-desktop/)
 - **Linux**:
   ```bash
   curl -fsSL https://get.docker.com | sh
@@ -121,7 +92,7 @@ Runs on a system with Docker or Docker Desktop installed.
 ### Run
 
 ```bash
-curl -L https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/docker-compose.yml -o docker-compose.yml
+curl -L https://raw.githubusercontent.com/pure-night/PocketRisu-server-mode/server-mode/docker-compose.yml -o docker-compose.yml
 docker compose up -d
 ```
 
@@ -135,77 +106,26 @@ docker compose pull && docker compose up -d
 
 ### Data Location
 
-All data (chats, characters, etc.) is stored in the Docker volume `risuai-save`. Data is preserved across updates.
-
-To hide public usage statistics and stop fetching them, set the server environment variable `RISU_PUBLIC_STATS_CHECK=false` and restart. Update checks are controlled separately by `RISU_UPDATE_CHECK`.
+All data (chats, characters, etc.) is stored in the Docker volume (`risuai-save`). Updates do not affect it.
 
 
 ---
 
-## 3. Install Script
+## 3. Git Clone
 
-Fetches the source and builds automatically with Node.js. Runs on Linux/macOS servers. Use this if you want to manage updates via `git pull`.
-
-### Prerequisites
-
-Node.js 22.12 or later is required:
+Download and build the source step by step. Requires Node.js 22.12+ and pnpm.
 
 ```bash
-node --version
-# v22.12.0 or later
-```
-
-Install from the [official Node.js site](https://nodejs.org/) if not present.
-
-### Install
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/install.sh | bash
-```
-
-A status message is shown when installation finishes.
-
-### Start Server
-
-```bash
-cd ~/pocketrisu
-pnpm runserver
-```
-
-Open `http://localhost:6001` in your browser.
-
-### Update
-
-```bash
-cd ~/pocketrisu
-./update.sh
-```
-
-> **One-time note for v1.5.x → v1.6.0**: If you installed via `install.sh` during the Risuai-NodeOnly era (v1.5.x or earlier), replace `update.sh` with the new version once before your first v1.6.0 update. (The repository was renamed to PocketRisu, and the old `update.sh` cannot find the new source directory.)
->
-> ```bash
-> curl -fsSL https://raw.githubusercontent.com/PocketRisu/PocketRisu/main/update.sh -o update.sh && chmod +x update.sh
-> ./update.sh
-> ```
->
-> Subsequent updates run with `./update.sh` as usual.
-
-
----
-
-## 4. Git Clone
-
-Manually clone and build the source. For developers who need to modify or debug code.
-
-```bash
-git clone https://github.com/PocketRisu/PocketRisu.git
-cd PocketRisu
+git clone -b server-mode https://github.com/pure-night/PocketRisu-server-mode.git
+cd PocketRisu-server-mode
 pnpm install
 pnpm build
-pnpm runserver
+node server/node/server.cjs
 ```
 
 Open `http://localhost:6001` in your browser.
+
+Start the server with `node`, not `pnpm runserver`.
 
 ### Update
 
@@ -213,9 +133,17 @@ Open `http://localhost:6001` in your browser.
 git pull
 pnpm install
 pnpm build
-# Restart server
-pnpm runserver
+# Restart the server
+node server/node/server.cjs
 ```
+
+
+---
+
+## After Installing
+
+- An existing PocketRisu `save` folder or volume can be used as is.
+- See the [server mode guide](server-mode.md) for first start and usage.
 
 
 ---
