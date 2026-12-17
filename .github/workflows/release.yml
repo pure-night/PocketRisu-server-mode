@@ -43,7 +43,8 @@ jobs:
             package.json
             pnpm-lock.yaml
             update.sh
-          retention-days: 1
+          # Kept for a week so a macOS job re-run days later still has it.
+          retention-days: 7
 
   portable:
     needs: build
@@ -365,7 +366,10 @@ jobs:
 
   release:
     needs: portable
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Runs even when the macOS job could not get a runner, so the other
+    # platforms are not held back. Re-running the failed jobs later adds the
+    # macOS package to the same release.
+    if: ${{ always() && startsWith(github.ref, 'refs/tags/v') && needs.portable.result != 'skipped' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all portable artifacts
@@ -374,12 +378,28 @@ jobs:
           pattern: portable-*
           merge-multiple: true
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: ${{ github.ref_name }}
-          generate_release_notes: true
-          draft: true
-          files: |
-            PocketRisu-server-mode-*
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          shopt -s nullglob
+          files=(PocketRisu-server-mode-*)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # Made by an earlier attempt and maybe published already: only add
+            # the packages, so a published release does not go back to draft.
+            if [ ${#files[@]} -gt 0 ]; then
+              gh release upload "$TAG" "${files[@]}" --clobber
+            fi
+          else
+            for p in win-x64 linux-x64 linux-arm64; do
+              found=(PocketRisu-server-mode-*-"$p".*)
+              if [ ${#found[@]} -eq 0 ]; then
+                echo "The $p package is missing, so the release was not created."
+                exit 1
+              fi
+            done
+            gh release create "$TAG" "${files[@]}" --draft --title "$TAG" --generate-notes --verify-tag
+          fi
