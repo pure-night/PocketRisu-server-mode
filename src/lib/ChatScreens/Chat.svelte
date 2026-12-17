@@ -45,8 +45,9 @@
     let bodyRoot:HTMLElement|null = $state(null)
 
     // A chat image that fails to load (often one that has not reached this
-    // page yet) is loaded again at once, twice more a little later, and a
-    // last time 5 seconds after that. Then it is left as it is.
+    // page yet) is loaded again at once, twice more a little later, and then
+    // every 5 seconds until it loads or leaves the page. A client coming back
+    // from sleep can be without a connection for longer than any fixed count.
     $effect(() => {
         const root = bodyRoot
         if (!root) return
@@ -56,7 +57,6 @@
             const original = img.dataset.originalSrc ?? img.getAttribute('src') ?? ''
             if (!original || original.startsWith('data:')) return
             const tries = Number(img.dataset.reloadTries ?? 0)
-            if (tries >= 4) return
             img.dataset.originalSrc = original
             img.dataset.reloadTries = String(tries + 1)
             const reload = () => {
@@ -66,7 +66,7 @@
                     : `${original}${original.includes('?') ? '&' : '?'}reload=${Date.now()}`
             }
             if (tries === 0) reload()
-            else setTimeout(reload, tries === 3 ? 5000 : tries * 1500)
+            else setTimeout(reload, tries >= 3 ? 5000 : tries * 1500)
         }
         root.addEventListener('error', onImageError, true)
         return () => root.removeEventListener('error', onImageError, true)
