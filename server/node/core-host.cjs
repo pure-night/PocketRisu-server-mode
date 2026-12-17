@@ -12,11 +12,10 @@ const CORE_EMOTIONS_FILENAME = '__core_emotions.json';
 const CORE_BATCHES_FILENAME = '__core_batches.json';
 const CORE_BATCH_ARTIFACTS_DIR = '__core_batch_artifacts';
 const CORE_WS_PATH = '/api/core/ws';
-// Plugin UI relay (experiment): V3 plugins run only in the core; the phone's
-// screen is mirrored to the core and the plugins' screen changes come back.
+// Plugin UI relay: V3 plugins run only in the core; the client's screen is
+// mirrored to the core and the plugins' screen changes come back.
 const PLUGIN_UI_WS_PATH = '/api/plugin-ui/ws';
 const PLUGIN_UI_TICKET_TTL_MS = 30_000;
-const PLUGIN_UI_ENABLED = process.env.RISU_PLUGIN_SERVER_UI === '1';
 const ROOT_DB_KEY = 'database/database.bin';
 const AUTH_TIMEOUT_MS = 10_000;
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -1778,14 +1777,13 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
 
         app.get('/api/plugin-ui/config', async (req, res) => {
             if (!await checkAuth(req, res)) return;
-            return res.json({ enabled: PLUGIN_UI_ENABLED });
+            return res.json({ enabled: true });
         });
 
         // The phone's WebSocket cannot carry the auth headers, so it first
         // gets a short-lived one-time ticket over an authenticated request.
         app.post('/api/plugin-ui/ticket', async (req, res) => {
             if (!await checkAuth(req, res)) return;
-            if (!PLUGIN_UI_ENABLED) return res.status(404).json({ error: 'Plugin UI relay is off' });
             const now = Date.now();
             for (const [t, exp] of pluginUiTickets) {
                 if (exp < now) pluginUiTickets.delete(t);
@@ -1852,7 +1850,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     const ticket = reqUrl.searchParams.get('ticket') || '';
                     const exp = pluginUiTickets.get(ticket);
                     pluginUiTickets.delete(ticket);
-                    if (!PLUGIN_UI_ENABLED || !exp || exp < Date.now()) {
+                    if (!exp || exp < Date.now()) {
                         socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
                         socket.destroy();
                         return;
@@ -1969,7 +1967,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                         ws.send(JSON.stringify({
                             type: 'hello_ack',
                             jobs: [...jobsById.keys()],
-                            serverDisplay: PLUGIN_UI_ENABLED,
+                            serverDisplay: true,
                             sseClients: sseClients.size,
                         }));
                         notifyActiveChat();

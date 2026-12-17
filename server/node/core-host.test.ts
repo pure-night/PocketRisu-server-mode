@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import express from 'express'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -7,9 +7,6 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { WebSocket } from 'ws'
 import pkg from './core-host.cjs'
-
-vi.hoisted(() => { vi.stubEnv('RISU_PLUGIN_SERVER_UI', '1') })
-afterAll(() => vi.unstubAllEnvs())
 
 let server: Server
 let host: ReturnType<typeof pkg.createCoreHost>
