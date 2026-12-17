@@ -78,6 +78,8 @@ export class DomMirror {
     private pendingShadow = new Set<Element>()
     private flushTimer: ReturnType<typeof setTimeout> | null = null
     private started = false
+    // Attributes the remote added to our own elements, with the value it set.
+    private remoteAttrs = new Map<Element, Map<string, string>>()
 
     constructor(opts: DomMirrorOptions) {
         this.opts = opts
@@ -329,6 +331,7 @@ export class DomMirror {
             if (this.nodeOf.get(id) === node) this.nodeOf.delete(id)
             this.firstSent.delete(id)
         }
+        this.remoteAttrs.delete(node as Element)
         node.childNodes.forEach((c) => this.forget(c))
         const root = this.rootOf.get(node)
         if (root) this.forget(root)
@@ -374,6 +377,14 @@ export class DomMirror {
     // sends again whatever still exists), and our own nodes count as unsent.
     resetForNewRemote() {
         this.observer.takeRecords()
+        // So do attributes it added to our elements: plugins mark what they
+        // already watch, and would not watch the new session's copy.
+        for (const [el, attrs] of this.remoteAttrs) {
+            for (const [name, value] of attrs) {
+                if (el.getAttribute(name) === value) el.removeAttribute(name)
+            }
+        }
+        this.remoteAttrs.clear()
         for (const [id, node] of Array.from(this.nodeOf)) {
             if (this.FIXED_IDS.includes(id) || this.isLocal(id)) continue
             const parentId = node.parentNode ? this.idOf.get(node.parentNode) : undefined
@@ -413,7 +424,11 @@ export class DomMirror {
             for (const entry of batch.at ?? []) {
                 const el = this.nodeOf.get(entry.i) as Element | undefined
                 if (!el || el.nodeType !== Node.ELEMENT_NODE) continue
-                for (const [name, value] of Object.entries(entry.a)) this.setAttr(el, name, value)
+                const ours = this.isLocal(entry.i) || this.FIXED_IDS.includes(entry.i)
+                for (const [name, value] of Object.entries(entry.a)) {
+                    if (ours) this.noteRemoteAttr(el, name, value)
+                    this.setAttr(el, name, value)
+                }
             }
             for (const entry of batch.tx ?? []) {
                 const t = this.nodeOf.get(entry.i)
@@ -453,6 +468,18 @@ export class DomMirror {
                 }
             }
         }
+    }
+
+    private noteRemoteAttr(el: Element, name: string, value: string | null) {
+        let attrs = this.remoteAttrs.get(el)
+        if (value === null) {
+            attrs?.delete(name)
+            return
+        }
+        // One we had before the remote changed it stays ours.
+        if (!attrs?.has(name) && el.hasAttribute(name)) return
+        if (!attrs) this.remoteAttrs.set(el, (attrs = new Map()))
+        attrs.set(name, value)
     }
 
     private setAttr(el: Element, name: string, value: string | null) {

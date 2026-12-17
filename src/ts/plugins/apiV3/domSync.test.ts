@@ -73,3 +73,32 @@ test('without shadowOf, shadow roots are not sent (as before)', () => {
     src.flush()
     expect(JSON.stringify(sent)).not.toContain('"s":')
 })
+
+test('a new remote session takes away the attributes the old one added to our elements', () => {
+    const phoneDoc = document.implementation.createHTMLDocument('')
+    const coreDoc = document.implementation.createHTMLDocument('')
+    const toCore: DomBatch[] = []
+    const toPhone: DomBatch[] = []
+    const phone = new DomMirror({ doc: phoneDoc, prefix: 'p', send: (b) => toCore.push(b), styleText: true, sanitize: true, flushDelayMs: 0 })
+    const core = new DomMirror({ doc: coreDoc, prefix: 's', send: (b) => toPhone.push(b), styleText: true, sanitize: false, flushDelayMs: 0 })
+    phone.start()
+    core.start()
+    phoneDoc.body.innerHTML = '<div class="chat" title="mine"></div>'
+    core.applyRemote(phone.snapshot())
+    const coreChat = coreDoc.body.querySelector('.chat')!
+    // A plugin marks the element it watches and changes one we already had.
+    coreChat.setAttribute('x-watched', '1')
+    coreChat.setAttribute('title', 'plugin')
+    coreDoc.body.setAttribute('x-body-mark', '1')
+    core.flush()
+    for (const b of toPhone.splice(0)) phone.applyRemote(b)
+    const chat = phoneDoc.body.querySelector('.chat')!
+    expect(chat.getAttribute('x-watched')).toBe('1')
+    expect(phoneDoc.body.getAttribute('x-body-mark')).toBe('1')
+
+    phone.resetForNewRemote()
+    expect(chat.hasAttribute('x-watched')).toBe(false)
+    expect(phoneDoc.body.hasAttribute('x-body-mark')).toBe(false)
+    expect(chat.getAttribute('title')).toBe('plugin')
+    expect(JSON.stringify(phone.snapshot())).not.toContain('x-watched')
+})
