@@ -518,7 +518,10 @@ const resolvedPermissionKeys = new Set<string>()
 // A reroll hides the old reply on this page at once (like the original app);
 // the real trim happens only on the core's copy. The trimmed chat must never be
 // saved from here, so it stays save-blocked until the next server reload.
-const trimmedRerollJobIds = new Set<string>()
+// A reload while the job runs can bring the old reply back, so the IDs of what
+// each job hid are kept: only those are hidden again, never the new reply.
+const trimmedRerollJobs = new Map<string, Set<string>>()
+const rerollTrimsAfterSync = new Set<string>()
 const rerollTrimmedChatIds = new Set<string>()
 
 // ---- edits made here while the core works on the chat ----
@@ -732,12 +735,29 @@ function findLoadedChat(chaId: string, chatId: string) {
 
 // Same messages the core's reroll removes (coreRunner), on this page only.
 function trimRerollPreview(chaId: string, chatId: string, jobId: string): void {
-    if (trimmedRerollJobIds.has(jobId) || syncingChatIds.has(chatId)) return
+    const hidden = trimmedRerollJobs.get(jobId)
+    if (syncingChatIds.has(chatId)) {
+        if (!hidden) rerollTrimsAfterSync.add(jobId)
+        return
+    }
     const found = findLoadedChat(chaId, chatId)
     if (!found) return
 
     const msgs = found.chat.message
-    trimmedRerollJobIds.add(jobId)
+    const hide = (from: number, to: number) => {
+        rerollTrimmedChatIds.add(chatId)
+        for (const msg of msgs.slice(from, to)) if (msg && typeof msg === 'object') removedByPreview.add(msg)
+        msgs.splice(from, to - from)
+        found.char.reloadKeys += 1
+    }
+    if (hidden) {
+        for (let i = msgs.length - 1; i >= 0; i--) {
+            if (hidden.has(msgs[i]?.chatId ?? '')) hide(i, i + 1)
+        }
+        return
+    }
+    const ids = new Set<string>()
+    trimmedRerollJobs.set(jobId, ids)
     if (msgs.some((m) => m?.chatId === tempStreamId(jobId))) return
 
     let end = msgs.length
@@ -755,10 +775,8 @@ function trimRerollPreview(chaId: string, chatId: string, jobId: string): void {
         end--
     }
     if (end < msgs.length) {
-        rerollTrimmedChatIds.add(chatId)
-        for (const msg of msgs.slice(end)) if (msg && typeof msg === 'object') removedByPreview.add(msg)
-        msgs.splice(end)
-        found.char.reloadKeys += 1
+        for (const msg of msgs.slice(end)) if (msg?.chatId) ids.add(msg.chatId)
+        hide(end, msgs.length)
     }
 }
 
@@ -858,6 +876,10 @@ export async function syncChatFromServer(chaId: string, chatId: string): Promise
         console.error(`[coreClient] failed to reload chat ${chaId}/${chatId}:`, err)
     } finally {
         syncingChatIds.delete(chatId)
+        const job = get(coreJobs).get(chatId)
+        if (job?.mode === 'reroll' && (trimmedRerollJobs.has(job.jobId) || rerollTrimsAfterSync.delete(job.jobId))) {
+            trimRerollPreview(chaId, chatId, job.jobId)
+        }
         if (redrawAfterSync.delete(chatId)) redrawChats()
     }
 }
@@ -866,7 +888,8 @@ function noteTerminalJob(jobId: string, unobserved: { error?: string } | null = 
     terminalJobs.set(jobId, unobserved)
     if (terminalJobs.size > 50) terminalJobs.delete(terminalJobs.keys().next().value!)
     streamTexts.delete(jobId)
-    trimmedRerollJobIds.delete(jobId)
+    trimmedRerollJobs.delete(jobId)
+    rerollTrimsAfterSync.delete(jobId)
 }
 
 function latestCharMessageText(chaId: string, chatId: string): string {
@@ -1885,7 +1908,8 @@ export function stopCoreClient(): void {
     initialStatusChecked = false
     statusPollInFlight = null
     pendingSendChatIds.clear()
-    trimmedRerollJobIds.clear()
+    trimmedRerollJobs.clear()
+    rerollTrimsAfterSync.clear()
     rerollTrimmedChatIds.clear()
     handlingPermissionKeys.clear()
     resolvedPermissionKeys.clear()

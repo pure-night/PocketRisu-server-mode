@@ -328,6 +328,53 @@ test.each([true, false])('continuation stream and deltas respect the server targ
     await vi.waitFor(() => expect(messages.map(m => m.data)).toEqual(separate ? ['original', 'new text'] : ['new text']))
 })
 
+test.each(['after', 'during'])('a reroll keeps the old reply hidden when the chat reloads %s its start, never the new one', async order => {
+    const sse = openMockSse()
+    const chat = mocks.db.characters[0].chats[0] as any
+    const old = () => [{ role: 'user', data: 'hi', chatId: 'a' }, { role: 'char', data: 'old', chatId: 'b' }]
+    const shown = () => chat.message.map((m: { data: string }) => m.data)
+    let server = old()
+    let release = () => {}
+    chat.message = old()
+    mocks.reload.mockImplementation(async () => {
+        await new Promise<void>(resolve => { release = resolve })
+        chat.message = server
+        return {}
+    })
+    const reload = async () => {
+        const calls = mocks.reload.mock.calls.length
+        sse.push({ type: 'chat-updated', chaId: 'char', chatId: 'chat', revision: `r${calls}` })
+        await vi.waitFor(() => expect(mocks.reload).toHaveBeenCalledTimes(calls + 1))
+    }
+    const settled = () => vi.waitFor(() => expect(chat.message).toBe(server))
+    mocks.fetch.mockImplementation(async (url: string) => url === '/api/core/events' ? sse.response
+        : Response.json({ connected: true, jobs: [], chatChanges: [] }))
+    startCoreClient()
+    await vi.waitFor(() => expect(mocks.fetch.mock.calls.some(c => c[0] === '/api/core/events')).toBe(true))
+
+    const start = () => sse.push({ type: 'job', ...job, mode: 'reroll', state: 'queued' })
+    if (order === 'after') {
+        start()
+        await vi.waitFor(() => expect(shown()).toEqual(['hi']))
+        await reload()
+    } else {
+        await reload()
+        start()
+        await vi.waitFor(() => expect(get(coreJobs).has('chat')).toBe(true))
+    }
+    release()
+    await settled()
+    await vi.waitFor(() => expect(shown()).toEqual(['hi']))
+    expect(isCoreChatSaveBlocked('chat')).toBe(true)
+
+    server = [...old().slice(0, 1), { role: 'char', data: 'new', chatId: 'c' }]
+    await reload()
+    release()
+    await settled()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    expect(shown()).toEqual(['hi', 'new'])
+})
+
 test('mirrors live request-status over SSE, respects showRequestStatus=false, and cleans up on job end or disconnect', async () => {
     const sse = openMockSse()
     let connected = true
