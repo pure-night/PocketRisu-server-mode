@@ -1,7 +1,6 @@
 <script lang="ts">
     import { popupStore } from "src/ts/stores.svelte";
-    import { sleep } from "src/ts/util";
-    import { onDestroy, onMount } from "svelte";
+    import { onMount } from "svelte";
 
     let styleString = $derived.by(() => {
         let styleString = '';
@@ -23,19 +22,25 @@
         return styleString;
     });
 
-    const close = (() => {
+    const close = () => {
+        const openId = popupStore.openId;
         setTimeout(() => {
+            // The tap was on a menu button, which already closed this menu or
+            // opened another one.
+            if(popupStore.openId !== openId) return;
             popupStore.children = null;
+            popupStore.openId = 0;
         }, 10);
-    });
+    };
 
-    onMount(async () => {
-        await sleep(0)
-        document.addEventListener('click', close);
-    })
-
-    onDestroy(() => {
-        document.removeEventListener('click', close);
+    onMount(() => {
+        // After the tap that opened this menu. Cancelled when the menu is gone
+        // first; a listener left behind would close every later menu at once.
+        const timer = setTimeout(() => document.addEventListener('click', close), 0);
+        return () => {
+            clearTimeout(timer);
+            document.removeEventListener('click', close);
+        };
     })
 
 </script>
