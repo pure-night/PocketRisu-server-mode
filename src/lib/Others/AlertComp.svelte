@@ -125,6 +125,14 @@
             if (copiedKey === key) copiedKey = null
         }, 1500)
     }
+    // Answering a dialog writes the result ('yes', the typed text) over its
+    // message, and the dialog stays on screen while it closes. Keep showing the
+    // message it was opened with.
+    const openedWith: Record<string, string> = {}
+    function messageOf(type: string): string {
+        if ($alertStore.type === type) openedWith[type] = $alertStore.msg
+        return openedWith[type] ?? ''
+    }
     $effect.pre(() => {
         showDetails = false;
         translatedStackTrace = '';
@@ -662,7 +670,7 @@
     {/snippet}
 
     <div class="flex flex-col gap-2">
-        <span class="text-textcolor whitespace-pre-wrap wrap-break-word">{$alertStore.msg}</span>
+        <span class="text-textcolor whitespace-pre-wrap wrap-break-word">{messageOf('error')}</span>
         {#if $alertStore.submsg}
             <span class="text-textcolor2 text-sm">{$alertStore.submsg}</span>
         {/if}
@@ -712,7 +720,7 @@
     }}
 >
     <div class="flex flex-col gap-2">
-        <span class="whitespace-pre-wrap">{$alertStore.msg}</span>
+        <span class="whitespace-pre-wrap">{messageOf('normal')}</span>
         {#if $alertStore.submsg}
             <span class="text-textcolor2 text-sm">{$alertStore.submsg}</span>
         {/if}
@@ -734,7 +742,7 @@
 >
     <div class="overflow-y-auto">
         <span class="chattext prose chattext2" class:prose-invert={$ColorSchemeTypeStore === 'dark'}>
-            {#await ParseMarkdown($alertStore.msg) then msg}
+            {#await ParseMarkdown(messageOf('markdown')) then msg}
                 {@html msg}
             {/await}
         </span>
@@ -754,7 +762,7 @@
         }
     }}
 >
-    <span class="whitespace-pre-wrap text-textcolor">{$alertStore.msg}</span>
+    <span class="whitespace-pre-wrap text-textcolor">{messageOf('ask')}</span>
     {#snippet footer()}
         <ShButton variant="outline" onclick={() => alertStore.set({ type: 'none', msg: 'no' })}>{language.no}</ShButton>
         <ShButton onclick={() => alertStore.set({ type: 'none', msg: 'yes' })}>{language.yes}</ShButton>
@@ -770,8 +778,8 @@
         }
     }}
 >
-    {#if $alertStore.type === 'pluginconfirm'}
-        {@const parts = $alertStore.msg.split('\n\n')}
+    {#if messageOf('pluginconfirm')}
+        {@const parts = messageOf('pluginconfirm').split('\n\n')}
         {@const mainPart = parts[0] ?? ''}
         {@const confirmMessage = parts[1] ?? ''}
         {@const mainParts = mainPart.split('\n')}
@@ -838,7 +846,7 @@
     }}
 >
     {#snippet title()}
-        {$alertStore.msg}
+        {messageOf('confirmMulti')}
     {/snippet}
     {#snippet description()}
         {#if $alertStore.submsg}
@@ -870,8 +878,8 @@
     closeOnOutsideClick={false}
 >
     <div class="flex flex-col gap-3">
-        {#if $alertStore.msg}
-            <p class="text-textcolor whitespace-pre-wrap">{$alertStore.msg}</p>
+        {#if messageOf('input')}
+            <p class="text-textcolor whitespace-pre-wrap">{messageOf('input')}</p>
         {/if}
         <TextInput
             bind:value={input}

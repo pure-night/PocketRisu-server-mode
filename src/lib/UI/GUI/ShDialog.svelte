@@ -14,6 +14,7 @@
     import { Dialog } from 'bits-ui';
     import { XIcon } from '@lucide/svelte';
     import { handleDialogCloseAutoFocus } from './dialogFocusPolicy';
+    import { dialogCloseStyle } from './dialogCloseStyle';
     import { cn } from 'src/lib/utils';
 
     interface Props {
@@ -82,9 +83,11 @@
 <Dialog.Root bind:open {onOpenChange}>
     <Dialog.Portal>
         <Dialog.Overlay
+            style={dialogCloseStyle(open)}
             class={cn('fixed inset-0 bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0', tierClasses[tier], overlayClass)}
         />
         <Dialog.Content
+            style={dialogCloseStyle(open)}
             class={cn(contentBase, tierClasses[tier], sizeClasses[size], contentClass)}
             escapeKeydownBehavior={closeOnEscape ? 'close' : 'ignore'}
             interactOutsideBehavior={closeOnOutsideClick ? 'close' : 'ignore'}

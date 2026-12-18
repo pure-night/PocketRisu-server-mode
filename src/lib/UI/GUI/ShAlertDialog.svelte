@@ -11,6 +11,7 @@
     import { cn } from 'src/lib/utils';
     import type { ShDialogTier } from './ShDialog.svelte';
     import { handleDialogCloseAutoFocus } from './dialogFocusPolicy';
+    import { dialogCloseStyle } from './dialogCloseStyle';
 
     interface Props {
         open?: boolean;
@@ -72,9 +73,11 @@
 <AlertDialog.Root bind:open {onOpenChange}>
     <AlertDialog.Portal>
         <AlertDialog.Overlay
+            style={dialogCloseStyle(open)}
             class={cn('fixed inset-0 bg-black/50 data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0', tierClasses[tier])}
         />
         <AlertDialog.Content
+            style={dialogCloseStyle(open)}
             class={cn(contentBase, tierClasses[tier], sizeClasses[size], contentClass)}
             escapeKeydownBehavior={closeOnEscape ? 'close' : 'ignore'}
             interactOutsideBehavior={closeOnOutsideClick ? 'close' : 'ignore'}
