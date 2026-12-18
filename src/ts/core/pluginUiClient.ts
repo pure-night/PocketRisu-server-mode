@@ -10,6 +10,7 @@ import { DomMirror, type DomBatch } from 'src/ts/plugins/apiV3/domSync'
 import { applyProviderSnapshot } from 'src/ts/plugins/pluginProviders.svelte'
 import { isNodeServer } from 'src/ts/platform'
 import { isCoreRuntime } from './coreFlag'
+import { fixBatchUnits, watchFrameHeight } from './frameViewport'
 import type { DisplayTarget } from './chatDisplay.svelte'
 import { language } from 'src/lang'
 import { downloadFile, forageStorage } from 'src/ts/globalApi.svelte'
@@ -728,6 +729,7 @@ function openFrame(name: string) {
             doc.addEventListener(type, (e) => onFrameTouch(frame, e as TouchEvent), { capture: true, passive: true })
         }
         doc.addEventListener('scroll', (e) => onFrameScroll(frame, e), { capture: true, passive: true })
+        watchFrameHeight(doc)
         const pending = frame.pending
         frame.pending = []
         for (const data of pending) applyFrameData(frame, data)
@@ -889,6 +891,7 @@ function applyFrameData(frame: PhoneFrame, data: any) {
                 if (!modalIds.has(m.getId(dialog) ?? '') && isModal(dialog)) dialog.close()
             }
         }
+        fixBatchUnits(data.batch as DomBatch, m.nodeOf)
         keepScrollOwner(frame, () => m.applyRemote(data.batch as DomBatch))
         repaintCanvases(frame.name)
         if (modalIds) {
