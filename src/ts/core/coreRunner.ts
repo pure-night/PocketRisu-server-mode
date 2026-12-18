@@ -228,6 +228,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
     let running: RunningJob | null = null
     let draining = false
     let activeChat: ActiveChat | null | undefined
+    let otherRoomToggles = false
     let idleChat: ActiveChat | null = null
     let display: ReturnType<typeof createChatDisplay> | undefined
     let pendingDisplay: { chatId: string; outputs: Set<string>; done: Promise<void> } | null = null
@@ -931,7 +932,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             }
             hydrated = true
             current.editable = true
-            loadTogglesFromChat(activeChat)
+            loadRoomToggles(activeChat)
 
             if (abortController.signal.aborted) {
                 finalize('aborted')
@@ -1493,7 +1494,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             }
             hydrated = true
             current.editable = true
-            loadTogglesFromChat(activeChat)
+            loadRoomToggles(activeChat)
             reportBatchProgress(jobId, progress, failures)
 
             const poEntries = batchKind === 'po' && parsedPo?.ok ? parsedPo.file.entries : null
@@ -2019,7 +2020,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                 if (index >= 0 && (!msg || (messageId && msg.chatId !== messageId))) {
                     throw new Error('Message changed before translation')
                 }
-                loadTogglesFromChat(chat)
+                loadRoomToggles(chat)
                 abortController.signal.throwIfAborted()
                 let error: string | undefined
                 let fresh = false
@@ -2042,7 +2043,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                 if (!text || !db.translator || db.translatorType === 'none') throw new Error('Input translation is disabled')
                 const chat = await ensureChatHydrated(char.chats, chatIdx, char.chaId)
                 if (!chat || chat._placeholder) throw new Error('Chat unavailable for translation')
-                loadTogglesFromChat(chat)
+                loadRoomToggles(chat)
                 abortController.signal.throwIfAborted()
                 let error: string | undefined
                 const translation = await awaitPluginCall(translate(text, req.translateReverse, {
@@ -2062,7 +2063,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             if (!activeChat || activeChat._placeholder) {
                 throw new Error(`Failed to hydrate chat: ${chaId}/${chatId}`)
             }
-            loadTogglesFromChat(activeChat)
+            loadRoomToggles(activeChat)
 
             abortController.signal.throwIfAborted()
             if (typeof text === 'string') {
@@ -2135,6 +2136,15 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
         }
     }
 
+    // The client applies a chat's bound toggles when the user opens it, and what
+    // they switch after that is saved before a send. So the open chat runs with
+    // the current values; only another room's job needs its bound ones loaded.
+    function loadRoomToggles(chat: Chat) {
+        const otherRoom = activeChat?.chatId !== chat.id
+        if (otherRoom || otherRoomToggles) loadTogglesFromChat(chat)
+        otherRoomToggles = otherRoom
+    }
+
     // Only the writer's persisted selection can move the idle core. UI snapshots
     // (including the empty screen during boot) and job targets are not navigation.
     async function selectIdleChat() {
@@ -2167,10 +2177,9 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             display?.watch(null)
             return
         }
-        const changed = switching || get(selectedCharID) !== live.charIdx || live.char.chatPage !== live.chatIdx
         live.char.chatPage = live.chatIdx
         selectedCharID.set(live.charIdx)
-        if (changed) loadTogglesFromChat(chat)
+        loadRoomToggles(chat)
         idleChat = desired
         display?.watch(desired)
     }
@@ -2233,7 +2242,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                     // even when it restores the previous selection indices.
                     if (idleChat && idleChat.chatId !== next.chatId) {
                         const previous = findHydratedChat(idleChat.chaId, idleChat.chatId)
-                        if (previous) loadTogglesFromChat(previous.chat)
+                        if (previous) loadRoomToggles(previous.chat)
                     }
                 } else if (next.kind === 'batch') {
                     await executeBatchJob(next)

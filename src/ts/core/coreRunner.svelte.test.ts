@@ -4,7 +4,7 @@ import { isChatSaveBlockedByCore } from '../storage/chatStorage'
 import { get } from 'svelte/store'
 import { selectedCharID, createSimpleCharacter } from '../stores.svelte'
 import { ParseMarkdown } from '../parser/parser.svelte'
-import { getCurrentCharacter } from '../storage/database.svelte'
+import { getCurrentCharacter, loadTogglesFromChat } from '../storage/database.svelte'
 import { activeChatWriter } from './activeChat'
 import type { DisplayTarget } from './chatDisplay.svelte'
 import { addBadge, appendText, endStatus, markPhase, requestStatuses, startStatus } from '../status/requestStatus'
@@ -233,6 +233,29 @@ test('idle selection follows room IDs, not array position, and never replaces an
     select('deleted')
     await Promise.resolve()
     expect(get(selectedCharID)).toBe(-1)
+})
+
+test('the open chat keeps its current toggles; only another room loads its bound ones, and back', async () => {
+    const char = db.characters[0]
+    const room = (id: string) => ({ id, message: [], _placeholder: false })
+    char.chats = [room('chat'), room('second')]
+    mocks.fetchChat.mockImplementation(async (_chaId: string, _index: number, id: string) => ({ chat: room(id), deltaBase: null }))
+    mocks.generate.mockResolvedValue(true)
+    const loaded = () => vi.mocked(loadTogglesFromChat).mock.calls.map(([chat]) => chat.id)
+    const run = async (jobId: string, chatId: string) => {
+        socket.receive({ ...send, jobId, chatId })
+        await vi.waitFor(() => expect(frames.find(f => f.jobId === jobId && f.type === 'job' && f.state !== 'started')?.state).toBe('done'))
+    }
+    socket.receive({ type: 'active-chat', target: { chaId: 'char', chatId: 'chat' } })
+    await vi.waitFor(() => expect(get(selectedCharID)).toBe(0))
+    await run('open', 'chat')
+    await run('again', 'chat')
+    expect(loaded()).toEqual([])
+    await run('other', 'second')
+    await vi.waitFor(() => expect(char.chatPage).toBe(0))
+    expect(loaded()).toEqual(['second', 'chat'])
+    await run('after', 'chat')
+    expect(loaded()).toEqual(['second', 'chat'])
 })
 
 test('a room moved during hydration is restored by ID, without overwriting the newly inserted room', async () => {
