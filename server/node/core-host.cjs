@@ -792,7 +792,13 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             if (origin === 'core') {
                 event.revision = crypto.randomUUID();
                 const job = activeJobsByChat.get(event.chatId);
-                if (job) job.revision = event.revision;
+                if (job) {
+                    job.revision = event.revision;
+                    // The saved chat has this reply now. Sent again to a page
+                    // that reconnects, the preview would show it twice.
+                    delete job.streamText;
+                    delete job.streamComplete;
+                }
                 recentChatChanges.set(event.chatId, event);
                 if (recentChatChanges.size > MAX_RECENT_FINISHED_JOBS) {
                     recentChatChanges.delete(recentChatChanges.keys().next().value);

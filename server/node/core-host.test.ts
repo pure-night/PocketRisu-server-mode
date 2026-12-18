@@ -207,6 +207,10 @@ it('keeps the separate continuation target when a phone reconnects mid-stream', 
     expect(await readStream(() => core.send(JSON.stringify({ ...stream, complete: true })), 1))
         .toMatchObject({ from: stream.text.length, append: '', complete: true })
     expect(await readStream()).toMatchObject({ ...stream, complete: true })
+    // Once the chat is saved the old text is not replayed; new text is sent in full.
+    host.broadcastDbEvent({ type: 'chat-updated', ...target, chatIndex: 0 }, 'core')
+    expect(await readStream(() => core.send(JSON.stringify({ ...stream, text: 'new reply, next' }))))
+        .toMatchObject({ text: 'new reply, next' })
 })
 
 it('forwards only room identity to the core, including an explicit return Home', async () => {
