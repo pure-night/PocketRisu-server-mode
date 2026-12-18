@@ -30,6 +30,7 @@ const mocks = vi.hoisted(() => ({
     playDeviceTts: vi.fn(),
     playAudioTts: vi.fn(),
     setEditHandler: vi.fn(),
+    setHydratedHandler: vi.fn(),
     node: true,
     sessionDeactivated: false,
     db: {
@@ -103,7 +104,7 @@ vi.mock('../storage/database.svelte', () => ({
     getDatabase: () => mocks.db,
 }))
 vi.mock('../storage/chatStorage', () => ({
-    reloadChatFromServer: mocks.reload, setCoreChatSaveBlocker: vi.fn(), setCoreBlockedEditHandler: mocks.setEditHandler, isHydrating: () => false,
+    reloadChatFromServer: mocks.reload, setCoreChatSaveBlocker: vi.fn(), setCoreBlockedEditHandler: mocks.setEditHandler, setChatHydratedHandler: mocks.setHydratedHandler, isHydrating: () => false,
 }))
 
 const job = { jobId: 'job', chaId: 'char', chatId: 'chat' }
@@ -373,6 +374,23 @@ test.each(['after', 'during'])('a reroll keeps the old reply hidden when the cha
     await settled()
     await new Promise(resolve => setTimeout(resolve, 20))
     expect(shown()).toEqual(['hi', 'new'])
+})
+
+test.each([[3, ['hi']], [4, ['hi', 'old']]])('a chat loaded during a reroll hides the old reply before the last stage (stage %i)', async (stage, expected) => {
+    const sse = openMockSse()
+    const chat = mocks.db.characters[0].chats[0] as any
+    chat._placeholder = true
+    mocks.fetch.mockImplementation(async (url: string) => url === '/api/core/events' ? sse.response
+        : Response.json({ connected: true, jobs: [], chatChanges: [] }))
+    startCoreClient()
+    await vi.waitFor(() => expect(mocks.fetch.mock.calls.some(c => c[0] === '/api/core/events')).toBe(true))
+    sse.push({ type: 'job', ...job, mode: 'reroll', state: 'started', stage })
+    await vi.waitFor(() => expect(get(coreJobs).has('chat')).toBe(true))
+
+    delete chat._placeholder
+    chat.message = [{ role: 'user', data: 'hi', chatId: 'a' }, { role: 'char', data: 'old', chatId: 'b' }]
+    mocks.setHydratedHandler.mock.calls.find((call) => call[0])![0]('char', 'chat')
+    expect(chat.message.map((m: { data: string }) => m.data)).toEqual(expected)
 })
 
 test('mirrors live request-status over SSE, respects showRequestStatus=false, and cleans up on job end or disconnect', async () => {

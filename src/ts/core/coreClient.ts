@@ -6,6 +6,7 @@ import type { OpenAIChat } from '../process/index.svelte'
 import {
     isHydrating,
     reloadChatFromServer,
+    setChatHydratedHandler,
     setCoreBlockedEditHandler,
     setCoreChatSaveBlocker,
 } from '../storage/chatStorage'
@@ -777,6 +778,17 @@ function trimRerollPreview(chaId: string, chatId: string, jobId: string): void {
     if (end < msgs.length) {
         for (const msg of msgs.slice(end)) if (msg?.chatId) ids.add(msg.chatId)
         hide(end, msgs.length)
+    }
+}
+
+// A chat loaded while the core rerolls it still holds the old reply on the
+// server. In the last stage (4) that reply can already be the new one.
+function noteChatHydrated(chaId: string, chatId: string): void {
+    const job = get(coreJobs).get(chatId)
+    if (!job) return
+    ensureEditBaseline(chaId, chatId)
+    if (job.mode === 'reroll' && (trimmedRerollJobs.has(job.jobId) || job.stage !== 4)) {
+        trimRerollPreview(chaId, chatId, job.jobId)
     }
 }
 
@@ -1850,6 +1862,7 @@ export function startCoreClient(): void {
     window.addEventListener('risu-session-deactivated', sessionDeactivatedHandler)
     setCoreChatSaveBlocker(isCoreChatSaveBlocked)
     setCoreBlockedEditHandler(noteBlockedEdit)
+    setChatHydratedHandler(noteChatHydrated)
     unsubSelectedCharForEmotion = selectedCharID.subscribe(() => {
         queueMicrotask(() => syncActiveChatEmotion())
     })
@@ -1915,6 +1928,7 @@ export function stopCoreClient(): void {
     resolvedPermissionKeys.clear()
     setCoreChatSaveBlocker(null)
     setCoreBlockedEditHandler(null)
+    setChatHydratedHandler(null)
     for (const pending of editTimers.values()) clearTimeout(pending.timer)
     editTimers.clear()
     editBaselines.clear()

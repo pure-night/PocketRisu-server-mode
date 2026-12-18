@@ -189,6 +189,13 @@ export function noteCoreBlockedEdit(chaId: string, chatId: string): void {
     coreBlockedEditHandler?.(chaId, chatId)
 }
 
+// A placeholder here just received its messages from the server.
+let chatHydratedHandler: ((chaId: string, chatId: string) => void) | null = null
+
+export function setChatHydratedHandler(fn: ((chaId: string, chatId: string) => void) | null): void {
+    chatHydratedHandler = fn
+}
+
 // ── Server fetch/save ───────────────────────────────────────────────────────
 
 export async function fetchChatFromServer(chaId: string, chatIndex: number, chatId: string): Promise<Chat | null> {
@@ -258,7 +265,13 @@ export async function ensureChatHydrated(
 
     // Deduplicate concurrent hydration for the same chat
     const existing = hydrationPromises.get(key)
-    if (existing) return existing
+    if (existing) {
+        const loaded = await existing
+        // The load in flight may have filled a chat list that a resync has
+        // replaced since: this one still holds the placeholder.
+        const current = loaded ? chats.findIndex(chat => chat?.id === chatId) : -1
+        return chats[current]?._placeholder ? ensureChatHydrated(chats, current, chaId) : loaded
+    }
 
     const promise = (async () => {
         hydrationInFlight.add(key)
@@ -300,6 +313,7 @@ export async function ensureChatHydrated(
             // Apply to memory — mark JustApplied to suppress the reactive write-back
             hydrationJustApplied.add(key)
             chats[currentIndex] = full
+            chatHydratedHandler?.(chaId, chatId)
 
             // Wait one tick so Svelte reactivity settles before allowing dirty tracking
             await tick()

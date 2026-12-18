@@ -196,6 +196,14 @@
         return await ensureCurrentChatReady(char.chats, char.chatPage, char.chaId)
     }
 
+    // Taking the settings from the server again (back after a long time away,
+    // another device's edit) can leave the open chat unloaded. A failed load
+    // shows its own retry button and is not repeated here.
+    $effect(() => {
+        if (!currentChatSlot || currentChatReady) return
+        untrack(() => { void ensureActiveChatReady().catch(() => {}) })
+    })
+
     // The load that failed never applied this chat's saved toggles (the
     // select/change paths do that only on success), so apply them here.
     async function retryChatLoad() {

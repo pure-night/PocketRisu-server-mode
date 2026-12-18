@@ -5,14 +5,15 @@ import { applyPatch, type Operation } from 'fast-json-patch'
 // unrelated $effect chains that fail in a stripped-down test environment.
 // Mirror the production isChatStub semantics including the hybrid guard so
 // the chat-data-loss tests below exercise the real intent.
-vi.mock('../globalApi.svelte', () => ({ forageStorage: { realStorage: null } }))
+const storage = vi.hoisted(() => ({ fetchChatContentDelta: vi.fn() }))
+vi.mock('../globalApi.svelte', () => ({ forageStorage: { realStorage: storage } }))
 vi.mock('./database.svelte', () => ({
     isChatStub: (chat: any) => chat
         && chat._stub === true
         && !Array.isArray(chat.message),
 }))
 
-const { applyWithChatStubs, chatToStub, stubToPlaceholder, convertStubsToPlaceholders, classifyChat } = await import('./chatStorage')
+const { applyWithChatStubs, chatToStub, stubToPlaceholder, convertStubsToPlaceholders, classifyChat, ensureChatHydrated } = await import('./chatStorage')
 type Chat = any
 type ChatStub = any
 
@@ -59,6 +60,25 @@ describe('remote module edits after a chat reload', () => {
         expect(db.characters[0].chats[0]).toBe(original)
         expect(original).toMatchObject({ modules: ['m'], message: [{ data: 'kept' }], scriptstate: { $turn: '1' } })
     })
+})
+
+test('a chat list replaced while its chat loads is filled too', async () => {
+    vi.stubGlobal('requestAnimationFrame', (cb: () => void) => setTimeout(cb, 0))
+    const list = () => [blankChat({ _placeholder: true })]
+    const before = list()
+    const after = list()
+    storage.fetchChatContentDelta.mockImplementation(async () => {
+        await new Promise(resolve => setTimeout(resolve, 5))
+        return { chat: blankChat({ message: [{ role: 'user', data: 'kept' }] }), deltaBase: null }
+    })
+    const first = ensureChatHydrated(before, 0, 'bot')
+    await ensureChatHydrated(after, 0, 'bot')
+    await first
+    for (const chats of [before, after]) {
+        expect(chats[0]._placeholder).toBeUndefined()
+        expect(chats[0].message[0].data).toBe('kept')
+    }
+    vi.unstubAllGlobals()
 })
 
 describe('chatToStub', () => {
