@@ -15,7 +15,7 @@ export type ChatEditOp =
 // Chat fields that are never sent: messages go per message, and list
 // metadata (name, folder, modules) is saved with the database as usual.
 const SKIPPED_CHAT_FIELDS = new Set([
-    'message', 'id', 'isStreaming', 'activeStreamingDisplayOptimizationMode', '_placeholder', '_stub',
+    'message', 'id', 'isStreaming', 'activeStreamingDisplayOptimizationMode', 'streamComplete', '_placeholder', '_stub',
     'lastDate', 'name', 'folderId', 'modules', 'suggestMessages',
 ])
 

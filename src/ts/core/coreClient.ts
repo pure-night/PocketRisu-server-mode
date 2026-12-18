@@ -792,7 +792,7 @@ function noteChatHydrated(chaId: string, chatId: string): void {
     }
 }
 
-function applyStreamText(chaId: string, chatId: string, jobId: string, text: string, separateContinuation: boolean): void {
+function applyStreamText(chaId: string, chatId: string, jobId: string, text: string, separateContinuation: boolean, complete: boolean): void {
     const activeJob = get(coreJobs).get(chatId)
     if (!activeJob || activeJob.jobId !== jobId) return
 
@@ -815,6 +815,7 @@ function applyStreamText(chaId: string, chatId: string, jobId: string, text: str
             streamedTexts.add(target)
             target.data = text
             found.chat.isStreaming = true
+            found.chat.streamComplete = complete
             found.char.reloadKeys += 1
             return
         }
@@ -838,6 +839,7 @@ function applyStreamText(chaId: string, chatId: string, jobId: string, text: str
         })
     }
     found.chat.isStreaming = true
+    found.chat.streamComplete = complete
     found.char.reloadKeys += 1
 }
 
@@ -1147,7 +1149,7 @@ function handleSseEvent(event: any): void {
             return
         }
         streamTexts.set(jobId, text)
-        applyStreamText(chaId, chatId, jobId, text, event.separateContinuation === true)
+        applyStreamText(chaId, chatId, jobId, text, event.separateContinuation === true, event.complete === true)
         return
     }
 

@@ -373,8 +373,60 @@ test('a reconnect during display joins the saved reply; display edits persist wi
     const result = lookup({ chaId: 'char', chatId: 'chat', messageId: 'reply', index: 1, swipe: 0, text: 'answer' }, 'answer')
     finish()
     expect(await result).toBe('done rendering')
+    await vi.waitFor(() => expect(ended()?.state).toBe('done'))
     expect(hook).toHaveBeenCalledOnce()
     expect(mocks.save.mock.calls.at(-1)![3].note).toBe('edited by display')
+})
+
+test('the finished text is marked complete while plugins still work on it, and again once they change it', async () => {
+    const streams = () => frames.filter(f => f.type === 'stream') as unknown as { text: string, complete?: boolean }[]
+    let next!: () => void
+    const step = () => new Promise<void>(resolve => { next = resolve })
+    mocks.generate.mockImplementation(async (_idx, options) => {
+        const chat = db.characters[0].chats[0] as any
+        chat.message.push({ role: 'char', data: 'answer', chatId: 'reply' })
+        chat.isStreaming = true
+        await step()
+        chat.isStreaming = false
+        await step()
+        chat.message.at(-1).data = 'corrected'
+        await step()
+        options.onOutputMessage('reply')
+        return true
+    })
+    socket.receive(send)
+    await vi.waitFor(() => expect(streams()).toHaveLength(1), { timeout: 3000 })
+    expect(streams()[0].complete).toBeUndefined()
+    next()
+    await vi.waitFor(() => expect(streams()).toHaveLength(2), { timeout: 3000 })
+    expect(streams()[1]).toMatchObject({ text: 'answer', complete: true })
+    next()
+    await vi.waitFor(() => expect(streams()).toHaveLength(3), { timeout: 3000 })
+    expect(streams()[2]).toMatchObject({ text: 'corrected', complete: true })
+    next()
+    await vi.waitFor(() => expect(ended()?.state).toBe('done'))
+})
+
+test('a page gets the drawn reply without waiting for its translation', async () => {
+    db.autoTranslate = true
+    let translated!: () => void
+    mocks.display.add(() => 'drawn')
+    mocks.translateHTML.mockImplementation(async (html: string) => {
+        await new Promise<void>(resolve => { translated = resolve })
+        return html
+    })
+    mocks.generate.mockImplementation(async (_idx, options) => {
+        db.characters[0].chats[0].message.push({ role: 'char', data: 'answer', chatId: 'reply' })
+        options.onOutputMessage('reply')
+        return true
+    })
+    socket.receive(send)
+    await vi.waitFor(() => expect(mocks.translateHTML).toHaveBeenCalledOnce())
+    const lookup = mocks.lookup.mock.calls[0][0]
+    expect(await lookup({ chaId: 'char', chatId: 'chat', messageId: 'reply', index: 1, swipe: 0, text: 'answer' }, 'answer')).toBe('drawn')
+    expect(ended()).toBeUndefined()
+    translated()
+    await vi.waitFor(() => expect(ended()?.state).toBe('done'))
 })
 
 test.each([true, false])('manual continue respects say-nothing and retains the previous swipes (enabled=%s)', async enabled => {

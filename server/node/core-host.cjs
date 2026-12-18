@@ -1093,12 +1093,17 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             }
             const job = jobsById.get(jobId);
             if (!job) return;
-            const update = streamUpdate(job.streamText, text);
+            let update = streamUpdate(job.streamText, text);
+            const complete = msg.complete === true;
+            // The text can stay the same when the reply turns out to be complete.
+            if (!update && complete !== !!job.streamComplete) update = { from: text.length, append: '' };
             job.streamText = text;
+            job.streamComplete = complete;
             if (job.mode === 'continue' && msg.separateContinuation === true) job.separateContinuation = true;
             if (update) broadcastSse({
                 type: 'stream', jobId, chaId, chatId, ...update,
                 ...(job.separateContinuation ? { separateContinuation: true } : {}),
+                ...(complete ? { complete: true } : {}),
             });
             return;
         }
@@ -1625,6 +1630,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     writeSseEvent(res, {
                         type: 'stream', jobId: job.jobId, chaId: job.chaId, chatId: job.chatId, text: job.streamText,
                         ...(job.separateContinuation ? { separateContinuation: true } : {}),
+                        ...(job.streamComplete ? { complete: true } : {}),
                     });
                 }
             }

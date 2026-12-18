@@ -161,6 +161,13 @@ export interface CoreRunnerHandle {
 
 const RECONNECT_DELAY_MS = 2000
 const STREAM_POLL_INTERVAL_MS = 300
+
+// The caller handles a failure of either promise itself.
+function firstOf(a: Promise<void>, b: Promise<void>): Promise<void> {
+    const first = Promise.race([a, b])
+    first.catch(() => {})
+    return first
+}
 const PLUGIN_CHECK_DEBOUNCE_MS = 1500
 const PLUGIN_SETTLE_MS = 1000
 // Headless core has no toaster UI to dismiss completed request statuses.
@@ -1034,6 +1041,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             const prevLastChatId = prevLast?.chatId ?? ''
             const prevLastData = typeof prevLast?.data === 'string' ? prevLast.data : ''
             let lastStreamedText: string | null = null
+            let lastComplete = false
             let streamTimer: ReturnType<typeof setInterval> | null = setInterval(() => {
                 const found = findHydratedChat(chaId, chatId)
                 if (!found) return
@@ -1045,11 +1053,15 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                     msgs.length > msgCountBeforeSend ||
                     (last.chatId ?? '') !== prevLastChatId ||
                     last.data !== prevLastData
-                if (!isNewOrUpdated || last.data === lastStreamedText) return
+                // Output triggers and plugins can still run for minutes after this.
+                const complete = !found.chat.isStreaming
+                if (!isNewOrUpdated || (last.data === lastStreamedText && complete === lastComplete)) return
                 lastStreamedText = last.data
+                lastComplete = complete
                 sendEvent({
                     type: 'stream', jobId, chaId, chatId, text: last.data,
                     ...(continueInputId ? { separateContinuation: true } : {}),
+                    ...(complete ? { complete: true } : {}),
                 })
             }, STREAM_POLL_INTERVAL_MS)
             // Forward sendChat's stage (1 prompt, 2 memory, 3 request, 4 post-process)
@@ -1191,6 +1203,9 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             }
 
             const renderer = display
+            // Pages wait for the drawn reply only, not for translation or suggestions.
+            let markDrawn = () => {}
+            const drawn = new Promise<void>((resolve) => { markDrawn = resolve })
             const postSaveOutputs = async () => {
                 if (!generated || detached || runError || abortController.signal.aborted) return
                 // Only the engine knows which output survived output triggers,
@@ -1209,6 +1224,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                         }
                     }
                 }
+                markDrawn()
                 if (abortController.signal.aborted) return
 
                 // Publish CharEmotion / imggen state after the chat body is safely committed.
@@ -1264,7 +1280,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             // Save the answer before awaiting a plugin. saveFinalChat repeats
             // the write, not the hooks, if they mutate the chat in the meantime.
             const done = persistResult(postSaveOutputs)
-            pendingDisplay = { chatId, outputs, done }
+            pendingDisplay = { chatId, outputs, done: firstOf(drawn, done) }
             try {
                 await done
             } finally {
@@ -1596,6 +1612,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                     const prevLastId = prevLast?.chatId ?? ''
                     const prevLastData = typeof prevLast?.data === 'string' ? prevLast.data : ''
                     let lastStreamed: string | null = null
+                    let lastComplete = false
                     streamTimer = setInterval(() => {
                         const f = findHydratedChat(chaId, chatId)
                         if (!f) return
@@ -1607,9 +1624,11 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                             msgs.length > beforeLen ||
                             (last.chatId ?? '') !== prevLastId ||
                             last.data !== prevLastData
-                        if (!changed || last.data === lastStreamed) return
+                        const complete = !f.chat.isStreaming
+                        if (!changed || (last.data === lastStreamed && complete === lastComplete)) return
                         lastStreamed = last.data
-                        sendEvent({ type: 'stream', jobId, chaId, chatId, text: last.data })
+                        lastComplete = complete
+                        sendEvent({ type: 'stream', jobId, chaId, chatId, text: last.data, ...(complete ? { complete: true } : {}) })
                     }, STREAM_POLL_INTERVAL_MS)
                 }
                 const stopItemPoll = () => {
@@ -1709,6 +1728,8 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                 // then run optional display/emotion/autoTranslate post-processing inside
                 // Pass 1's hook so any chat mutation triggers Pass 2 automatically.
                 let postprocessError: string | undefined = itemTtsError
+                let markDrawn = () => {}
+                const drawn = new Promise<void>((resolve) => { markDrawn = resolve })
                 const postSaveItem = async () => {
                     if (detached || abortController.signal.aborted) return
                     progress.currentStage = 'postprocess'
@@ -1746,6 +1767,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                                 }
                             }
                         }
+                        markDrawn()
                         if (!abortController.signal.aborted && emotionContext) {
                             const foundAfter = findHydratedChat(chaId, chatId)
                             const viewScreen = foundAfter?.char.viewScreen ?? char.viewScreen
@@ -1781,7 +1803,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                 reportBatchProgress(jobId, progress, failures)
 
                 const itemSaveDone = persistBatchChat(postSaveItem, false)
-                pendingDisplay = { chatId, outputs: itemOutputs, done: itemSaveDone }
+                pendingDisplay = { chatId, outputs: itemOutputs, done: firstOf(drawn, itemSaveDone) }
                 try {
                     await itemSaveDone
                 } catch (saveErr) {

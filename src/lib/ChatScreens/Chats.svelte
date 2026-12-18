@@ -117,9 +117,12 @@
         let loadEnd = messages.length - loadPages
         const currentChat = currentCharacter.chats?.[currentCharacter.chatPage]
         const configuredPerformanceMode = DBState.db.streamingDisplayOptimizationMode ?? 'off';
-        const performanceMode = currentChat?.isStreaming
+        const streamingPerformanceMode = currentChat?.isStreaming
             ? currentChat.activeStreamingDisplayOptimizationMode ?? configuredPerformanceMode
             : configuredPerformanceMode
+        // 'strong' shows raw text, only until the reply is complete.
+        const streamComplete = !!currentChat?.isStreaming && !!currentChat.streamComplete
+        const performanceMode = streamComplete && streamingPerformanceMode === 'strong' ? 'balanced' : streamingPerformanceMode
         const activeStreamingIndex = performanceMode !== 'off' && currentChat?.isStreaming
             ? messages.length - 1
             : -1
@@ -156,7 +159,7 @@
             let hashd = hashMessageData + (message.chatId ?? '') + i.toString() + messageLargePortrait.toString() + message.disabled?.toString() + reloadPointer.toString() + (message.swipeId ?? 0).toString() + (message.swipes?.length ?? 0).toString();
             // A continued reply can keep both ID and last streamed text. Mount
             // its committed body once even when streaming optimization is off.
-            if (serverChatDisplayActive() && currentChat?.isStreaming && i === messages.length - 1 && message.role === 'char') hashd += '|stream'
+            if (serverChatDisplayActive() && currentChat?.isStreaming && i === messages.length - 1 && message.role === 'char') hashd += streamComplete ? '|complete' : '|stream'
             const currentHash = hashCode(hashd);
             currentHashes.add(currentHash);
             if(!hashes.has(currentHash)){

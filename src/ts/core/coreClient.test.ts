@@ -329,6 +329,24 @@ test.each([true, false])('continuation stream and deltas respect the server targ
     await vi.waitFor(() => expect(messages.map(m => m.data)).toEqual(separate ? ['original', 'new text'] : ['new text']))
 })
 
+test('the preview is marked complete when the server says so, and not when the reply goes on', async () => {
+    const sse = openMockSse()
+    const chat = mocks.db.characters[0].chats[0] as any
+    mocks.fetch.mockImplementation(async (url: string) => url === '/api/core/events' ? sse.response
+        : Response.json({ connected: true, jobs: [], chatChanges: [] }))
+    startCoreClient()
+    await vi.waitFor(() => expect(mocks.fetch.mock.calls.some(c => c[0] === '/api/core/events')).toBe(true))
+    sse.push({ type: 'job', ...job, mode: 'send', state: 'started' })
+    sse.push({ type: 'stream', ...job, text: 'new' })
+    await vi.waitFor(() => expect(chat.message.at(-1)?.data).toBe('new'))
+    expect(chat).toMatchObject({ isStreaming: true, streamComplete: false })
+    sse.push({ type: 'stream', ...job, from: 3, append: '', complete: true })
+    await vi.waitFor(() => expect(chat).toMatchObject({ isStreaming: true, streamComplete: true }))
+    sse.push({ type: 'stream', ...job, from: 3, append: ' text' })
+    await vi.waitFor(() => expect(chat).toMatchObject({ isStreaming: true, streamComplete: false }))
+    expect(chat.message.at(-1).data).toBe('new text')
+})
+
 test.each(['after', 'during'])('a reroll keeps the old reply hidden when the chat reloads %s its start, never the new one', async order => {
     const sse = openMockSse()
     const chat = mocks.db.characters[0].chats[0] as any

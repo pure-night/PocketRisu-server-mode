@@ -2302,6 +2302,8 @@ export interface Chat{
     suggestMessages?:string[]
     isStreaming?:boolean
     activeStreamingDisplayOptimizationMode?:StreamingDisplayOptimizationMode
+    /** Client only: the server has the whole reply and is still post-processing it. */
+    streamComplete?:boolean
     scriptstate?:{[key:string]:string|number|boolean}
     modules?:string[]
     id?:string

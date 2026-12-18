@@ -523,7 +523,11 @@ export function chatDisplayLookup(chaId: string, index: number) {
     const msg = chat?.message?.[index]
     if (char?.chaId !== chaId || !chat?.id || msg?.role !== 'char' || !msg.chatId) return undefined
     // A stream is a preview, not a second output. Markdown still renders.
-    if (chat.isStreaming && index === chat.message.length - 1) return { lookup: async (input: string) => input }
+    // Once the reply is complete this page draws it, as the server only draws
+    // saved replies and plugins may work on this one for minutes before that.
+    if (chat.isStreaming && index === chat.message.length - 1) {
+        return chat.streamComplete ? undefined : { lookup: async (input: string) => input }
+    }
     const target = { chaId, chatId: chat.id, messageId: msg.chatId, index, swipe: msg.swipeId ?? 0, text: msg.data }
     return { lookup: (input: string) => requestDisplay(input, target) }
 }

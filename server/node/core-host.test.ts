@@ -179,7 +179,7 @@ it('keeps the separate continuation target when a phone reconnects mid-stream', 
         body: JSON.stringify({ ...target, mode: 'continue', text: '' }),
     })
     const jobId = await next
-    async function readStream(onOpen?: () => void) {
+    async function readStream(onOpen?: () => void, skip = 0) {
         const response = await fetch(`${base}/events`, { signal: AbortSignal.timeout(3000) })
         const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader()
         try {
@@ -193,7 +193,7 @@ it('keeps the separate continuation target when a phone reconnects mid-stream', 
                 for (const line of lines) {
                     if (!line.startsWith('data:')) continue
                     const event = JSON.parse(line.slice(5))
-                    if (event.type === 'stream') return event
+                    if (event.type === 'stream' && skip-- <= 0) return event
                 }
             }
         } finally {
@@ -203,6 +203,10 @@ it('keeps the separate continuation target when a phone reconnects mid-stream', 
     const stream = { type: 'stream', ...target, jobId, text: 'new reply', separateContinuation: true }
     expect(await readStream(() => core.send(JSON.stringify(stream)))).toMatchObject(stream)
     expect(await readStream()).toMatchObject(stream)
+    // Same text, now complete: sent once, and kept for the next page.
+    expect(await readStream(() => core.send(JSON.stringify({ ...stream, complete: true })), 1))
+        .toMatchObject({ from: stream.text.length, append: '', complete: true })
+    expect(await readStream()).toMatchObject({ ...stream, complete: true })
 })
 
 it('forwards only room identity to the core, including an explicit return Home', async () => {

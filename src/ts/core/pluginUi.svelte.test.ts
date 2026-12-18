@@ -397,6 +397,18 @@ test('reconnected message lookup uses room and message identity, and returns an 
     setPluginUiDisplayLookup(null)
 })
 
+test('a streaming reply is passed through until it is complete, then drawn by the page', async () => {
+    selected.set(0)
+    const { DBState } = await import('../stores.svelte')
+    const chat = DBState.db.characters[0].chats[0]
+    chat.isStreaming = true
+    expect(await chatDisplayLookup('c', 0)!.lookup('answer')).toBe('answer')
+    chat.streamComplete = true
+    expect(chatDisplayLookup('c', 0)).toBeUndefined()
+    delete chat.isStreaming
+    delete chat.streamComplete
+})
+
 test('only a modal dialog enters the top layer, and cancellation goes back to the plugin', async () => {
     const frame = 'dialogs'
     const deliver = (batch: object, modals?: string[]) => socket.receive({
