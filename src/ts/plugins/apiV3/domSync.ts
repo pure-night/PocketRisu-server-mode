@@ -557,6 +557,10 @@ export class DomMirror {
         const desired: Node[] = []
         for (const s of list) {
             const n = this.build(s)
+            // Removed here since our last batch, so the remote could not know
+            // when it made the list. Putting it back would leave a dead copy,
+            // such as a closed dialog over the whole page.
+            if (n && this.removed.has(n) && !n.isConnected) continue
             if (n && n !== target && !n.contains(target)) desired.push(n)
         }
         const desiredSet = new Set(desired)

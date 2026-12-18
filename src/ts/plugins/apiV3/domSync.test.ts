@@ -102,3 +102,71 @@ test('a new remote session takes away the attributes the old one added to our el
     expect(chat.getAttribute('title')).toBe('plugin')
     expect(JSON.stringify(phone.snapshot())).not.toContain('x-watched')
 })
+
+// Both directions: the app's page and the core's copy of it.
+function linked() {
+    const doc = document.implementation.createHTMLDocument('')
+    const copy = document.implementation.createHTMLDocument('')
+    const toCopy: DomBatch[] = []
+    const toPage: DomBatch[] = []
+    const opts = { styleText: true, sanitize: false, flushDelayMs: 60_000 }
+    const page = new DomMirror({ ...opts, doc, prefix: 'p', send: (b) => toCopy.push(b) })
+    const core = new DomMirror({ ...opts, doc: copy, prefix: 'c', send: (b) => toPage.push(b) })
+    page.start()
+    core.start()
+    const pageToCore = () => { page.flush(); for (const b of toCopy.splice(0)) core.applyRemote(b) }
+    const coreToPage = () => { core.flush(); for (const b of toPage.splice(0)) page.applyRemote(b) }
+    return { doc, copy, pageToCore, coreToPage }
+}
+
+test('a dialog the app just closed is not put back by a plugin change made before the core knew', () => {
+    const { doc, copy, pageToCore, coreToPage } = linked()
+    const dialog = doc.createElement('section')
+    dialog.textContent = 'allow?'
+    doc.body.append(dialog)
+    pageToCore()
+    expect(copy.querySelector('section')).not.toBeNull()
+
+    copy.body.append(copy.createElement('aside'))
+    dialog.remove()
+    coreToPage()
+    expect(doc.querySelector('aside')).not.toBeNull()
+    expect(doc.querySelector('section')).toBeNull()
+
+    pageToCore()
+    expect(copy.querySelector('section')).toBeNull()
+    expect(copy.querySelector('aside')).not.toBeNull()
+})
+
+test('an element a plugin just removed is not put back by a page change made before the page knew', () => {
+    const { doc, copy, pageToCore, coreToPage } = linked()
+    const panel = copy.createElement('aside')
+    copy.body.append(panel)
+    coreToPage()
+    expect(doc.querySelector('aside')).not.toBeNull()
+
+    doc.body.append(doc.createElement('section'))
+    panel.remove()
+    pageToCore()
+    expect(copy.querySelector('section')).not.toBeNull()
+    expect(copy.querySelector('aside')).toBeNull()
+
+    coreToPage()
+    expect(doc.querySelector('aside')).toBeNull()
+})
+
+test('an element the app moved is still placed by the remote list', () => {
+    const { doc, copy, pageToCore, coreToPage } = linked()
+    const item = doc.createElement('section')
+    const box = doc.createElement('main')
+    doc.body.append(item, box)
+    pageToCore()
+
+    copy.body.append(copy.createElement('aside'))
+    box.append(item)
+    coreToPage()
+    pageToCore()
+    coreToPage()
+    expect(doc.querySelectorAll('section').length).toBe(1)
+    expect(copy.querySelectorAll('section').length).toBe(1)
+})
