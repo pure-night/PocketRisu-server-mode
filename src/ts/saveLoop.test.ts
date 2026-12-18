@@ -23,6 +23,7 @@ vi.doMock('./storage/database.svelte', () => ({
     getDatabase: () => state.db,
     setDatabase: (db: Db) => { state.db = db },
     getCurrentCharacter: () => null,
+    isChatStub: (chat: any) => chat?._stub === true,
 }))
 vi.doMock('./alert', () => ({ alertError: vi.fn(), notifyError: vi.fn(), notifyInfo: vi.fn() }))
 for (const id of [
@@ -187,6 +188,23 @@ describe('autosave failure path (#114)', () => {
         expect(fake.server.db.modules[0].name).toBe('N')
         expect(state.db.characters[0].name).toBe('B')
         expect(state.db.modules[0].name).toBe('N')
+    })
+
+    test('a chat another device created survives a conflicting save of the same character', async () => {
+        vi.useFakeTimers()
+        const start = {
+            ...initialDb(),
+            characters: [{ chaId: 'c1', name: 'A', chatPage: 0, chats: [{ id: 'old', name: 'old', _stub: true }] }],
+        }
+        const { api, fake } = await boot(start)
+        state.db.characters[0].chats = [{ id: 'old', name: 'old', message: [], _placeholder: true }]
+        fake.foreign((db) => { db.characters[0].chats.unshift({ id: 'new', name: 'new', _stub: true }) })
+        await edit((db) => { db.characters[0].name = 'B'; db.first = 1 })
+
+        expect(await settle(api.flushSaves())).toBe(true)
+        expect(fake.server.db.characters[0].name).toBe('B')
+        expect(fake.server.db.characters[0].chats.map((c: any) => c.id)).toEqual(['new', 'old'])
+        expect(state.db.characters[0].chats.map((c: any) => c.id)).toEqual(['new', 'old'])
     })
 
     test('a failed rebase read keeps the etag held before it, so the retry rebases instead of overwriting the other device', async () => {

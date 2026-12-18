@@ -220,3 +220,58 @@ describe('mergeServerDbWithTrackedLocalChanges — deactivated-character list', 
         expect(server.nodeOnlyArchivedCharacters).toHaveLength(2)
     })
 })
+
+describe('mergeServerDbWithTrackedLocalChanges — tracked character with a baseline', () => {
+    const stub = (id: string, fields: Record<string, any> = {}) => ({ id, name: id, _stub: true, ...fields })
+    const full = (id: string, fields: Record<string, any> = {}) => ({ id, name: id, message: [{ data: id }], ...fields })
+    const convert = (chats: any[]) => chats.map(({ _stub, ...c }) => ({ ...c, message: [], _placeholder: true }))
+    const merge = (server: any, local: any, base: any, chat: [string, string][] = []) =>
+        mergeServerDbWithTrackedLocalChanges(
+            { characters: [server] } as any, { characters: [local] } as any, toSave({ character: ['a'], chat }) as any,
+            clone, convert, new Set(), { characters: [base] } as any,
+        ).mergedDb.characters[0] as any
+    const ids = (char: any) => char.chats.map((c: any) => c.id)
+
+    test('a chat created on another device survives when nothing was changed here', () => {
+        const base = chr('a', { chatPage: 0, chats: [stub('old')] })
+        const server = chr('a', { chatPage: 0, chats: [stub('new'), stub('old')] })
+        const local = chr('a', { chatPage: 0, chats: [full('old')] })
+        const merged = merge(server, local, base)
+        expect(ids(merged)).toEqual(['new', 'old'])
+        expect(merged.chats[0]).toMatchObject({ id: 'new', _placeholder: true })
+        expect(merged.chats[1].message).toEqual([{ data: 'old' }])
+        // Still the chat that was open here, at its new index.
+        expect(merged.chatPage).toBe(1)
+    })
+
+    test('fields and chat names come from the side that changed them', () => {
+        const base = chr('a', { desc: 'base', note: 'base', gone: 1, chats: [stub('x'), stub('y')] })
+        const server = chr('a', { desc: 'server', note: 'base', gone: 1, chats: [stub('x', { name: 'server' }), stub('y')] })
+        const local = chr('a', { desc: 'base', note: 'local', chats: [full('x'), full('y', { name: 'local' })] })
+        const merged = merge(server, local, base)
+        expect(merged).toMatchObject({ desc: 'server', note: 'local' })
+        expect('gone' in merged).toBe(false)
+        expect(merged.chats.map((c: any) => c.name)).toEqual(['server', 'local'])
+    })
+
+    test('a chat deleted on either side stays deleted, unless its body is still unsaved here', () => {
+        const base = chr('a', { chats: [stub('x'), stub('y'), stub('z')] })
+        const server = chr('a', { chats: [stub('x'), stub('y')] })
+        const local = chr('a', { chats: [full('x'), full('z')] })
+        expect(ids(merge(server, local, base))).toEqual(['x'])
+        expect(ids(merge(server, local, base, [['a', 'z']]))).toEqual(['x', 'z'])
+    })
+
+    test('chats created on both sides are kept, and an order changed here wins', () => {
+        const base = chr('a', { chats: [stub('x'), stub('y')] })
+        const server = chr('a', { chats: [stub('s'), stub('x'), stub('y')] })
+        expect(ids(merge(server, chr('a', { chats: [full('l'), full('x'), full('y')] }), base)).sort()).toEqual(['l', 's', 'x', 'y'])
+        expect(ids(merge(server, chr('a', { chats: [full('y'), full('x')] }), base))).toEqual(['s', 'y', 'x'])
+    })
+
+    test('chats without usable ids fall back to the whole local copy', () => {
+        const base = chr('a', { chats: [stub('x')] })
+        const local = chr('a', { desc: 'local', chats: [{ name: 'no id', message: [] }] })
+        expect(merge(chr('a', { desc: 'server', chats: [stub('x')] }), local, base)).toEqual(local)
+    })
+})

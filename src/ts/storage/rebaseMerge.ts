@@ -1,11 +1,119 @@
 import type { Database } from './database.svelte'
 import type { toSaveType } from './risuSave'
 
+const CHAT_META_KEYS = ['name', 'lastDate', 'folderId', 'modules'] as const
+// Device-local view state: kept as it is here, never taken from the server.
+const LOCAL_VIEW_KEYS = new Set(['chaId', 'chats', 'chatPage', 'reloadKeys'])
+
+/** Ids of a chat list, or null when a chat has no id or two share one. */
+function chatIdsOf(chats: any): string[] | null {
+    if (!Array.isArray(chats)) return null
+    const ids = chats.map((chat) => chat?.id)
+    if (ids.some((id) => typeof id !== 'string' || id.length === 0)) return null
+    return new Set(ids).size === ids.length ? ids : null
+}
+
+/**
+ * Three-way merge of one character: what this client changed since `base`
+ * comes from local, everything else from the server. A tracked character may
+ * hold no edit at all (the save tracks the open character whenever anything
+ * in it is touched), so copying it whole would undo another device's edits —
+ * a chat created there would be deleted.
+ *
+ * `unsavedChatIds` are chats with a local body still on its way to the
+ * server: kept even when another device removed them.
+ *
+ * Returns null when the chats cannot be matched by id.
+ */
+function mergeCharacter(
+    server: any, local: any, base: any,
+    convertChats: (chats: any[]) => any[],
+    normalizeValue: (value: any) => any,
+    unsavedChatIds: ReadonlySet<string>,
+): any | null {
+    const serverIds = chatIdsOf(server.chats)
+    const localIds = chatIdsOf(local.chats)
+    const baseIds = chatIdsOf(base.chats)
+    if (!serverIds || !localIds || !baseIds) return null
+
+    const changed = (localHolder: any, baseHolder: any, key: string): boolean => {
+        const inLocal = localHolder[key] !== undefined
+        const inBase = baseHolder[key] !== undefined
+        if (!inLocal || !inBase) return inLocal !== inBase
+        try {
+            return JSON.stringify(normalizeValue(localHolder[key])) !== JSON.stringify(baseHolder[key])
+        } catch {
+            return true
+        }
+    }
+    const copyKey = (target: any, source: any, key: string) => {
+        if (source[key] === undefined) delete target[key]
+        else target[key] = source[key]
+    }
+
+    const merged = { ...server }
+    for (const key of new Set([...Object.keys(local), ...Object.keys(base)])) {
+        if (!LOCAL_VIEW_KEYS.has(key) && changed(local, base, key)) copyKey(merged, local, key)
+    }
+
+    const byId = (chats: any[]) => new Map<string, any>(chats.map((chat) => [chat.id, chat]))
+    const serverChats = byId(server.chats)
+    const localChats = byId(local.chats)
+    const baseChats = byId(base.chats)
+    const kept = new Map<string, any>()
+    for (const [id, chat] of localChats) {
+        const serverChat = serverChats.get(id)
+        if (!serverChat) {
+            // New here, or deleted on another device.
+            if (!baseChats.has(id) || unsavedChatIds.has(id)) kept.set(id, chat)
+            continue
+        }
+        const baseChat = baseChats.get(id)
+        if (baseChat) {
+            for (const key of CHAT_META_KEYS) {
+                if (!changed(chat, baseChat, key)) copyKey(chat, serverChat, key)
+            }
+        }
+        kept.set(id, chat)
+    }
+    for (const [id, chat] of serverChats) {
+        // New on another device; one the baseline had was deleted here.
+        if (!localChats.has(id) && !baseChats.has(id)) kept.set(id, convertChats([chat])[0])
+    }
+
+    // The order is the server's unless it was changed here. Chats the other
+    // side does not have go right after the chat they follow there.
+    const common = (ids: string[], other: Map<string, any>) => ids.filter((id) => other.has(id)).join('\n')
+    const reorderedHere = common(localIds, baseChats) !== common(baseIds, localChats)
+    const [first, second] = reorderedHere ? [localIds, serverIds] : [serverIds, localIds]
+    const order = first.filter((id) => kept.has(id))
+    const placed = new Set(order)
+    let previous: string | null = null
+    for (const id of second) {
+        if (!kept.has(id)) continue
+        if (!placed.has(id)) {
+            order.splice(previous === null ? 0 : order.indexOf(previous) + 1, 0, id)
+            placed.add(id)
+        }
+        previous = id
+    }
+    merged.chats = order.map((id) => kept.get(id))
+
+    // chatPage is an index: keep pointing at the chat that is open here.
+    const page = typeof local.chatPage === 'number' ? local.chatPage : 0
+    const openIndex = order.indexOf(localIds[page])
+    merged.chatPage = openIndex >= 0 ? openIndex : Math.max(0, Math.min(page, order.length - 1))
+    copyKey(merged, local, 'reloadKeys')
+    return merged
+}
+
 /**
  * Merge the server's latest database with the changes this client still
  * tracks, for the full-write conflict path: root keys and tracked
  * presets/modules/characters come from the local copy, everything else from
- * the server. Pure — `clone` is injected so the caller keeps its own
+ * the server. With a baseline, a tracked character is merged field by field
+ * and chat by chat (see mergeCharacter); without one the local copy is taken
+ * whole. Pure — `clone` is injected so the caller keeps its own
  * structured-clone policy.
  *
  * Characters the server has deactivated meanwhile are NOT overlaid: putting
@@ -126,6 +234,8 @@ export function mergeServerDbWithTrackedLocalChanges(
     const mergedCharacters = Array.isArray(mergedDb.characters) ? mergedDb.characters : []
     const skippedArchivedCharIds: string[] = []
     const overlaidFromLocal = new Set<any>()
+    const baselineCharacters: any[] = Array.isArray(baselineDb?.characters) ? baselineDb.characters : []
+    const unsavedChatIds = new Set([...toSave.chat, ...pendingChats].map((entry) => entry?.[1]).filter(Boolean))
 
     for (const charId of trackedCharIds) {
         const localChar = localCharacters.find((char) => char?.chaId === charId)
@@ -135,13 +245,18 @@ export function mergeServerDbWithTrackedLocalChanges(
             continue
         }
         if (localChar) {
+            const baselineChar = baselineCharacters.find((char) => char?.chaId === charId)
             const clonedLocalChar = clone(localChar)
-            overlaidFromLocal.add(clonedLocalChar)
             if (mergedIndex >= 0) {
-                mergedCharacters[mergedIndex] = clonedLocalChar
+                const mergedChar = baselineChar
+                    ? mergeCharacter(mergedCharacters[mergedIndex], clonedLocalChar, baselineChar, convertChats, normalizeValue, unsavedChatIds)
+                    : null
+                mergedCharacters[mergedIndex] = mergedChar ?? clonedLocalChar
+                overlaidFromLocal.add(mergedCharacters[mergedIndex])
             }
             else {
                 mergedCharacters.push(clonedLocalChar)
+                overlaidFromLocal.add(clonedLocalChar)
             }
         }
         else if (mergedIndex >= 0) {
@@ -153,7 +268,7 @@ export function mergeServerDbWithTrackedLocalChanges(
         character.chats = convertChats(character.chats)
     }
     for (const [charId, chatId] of pendingChats) {
-        // A tracked character was overlaid whole, its chats included.
+        // A tracked character already carries its local chats.
         if (!charId || !chatId || trackedCharIds.has(charId)) continue
         const localChar = localCharacters.find((char) => char?.chaId === charId)
         const localChat = localChar?.chats?.find((chat: any) => chat?.id === chatId)
