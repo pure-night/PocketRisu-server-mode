@@ -854,6 +854,26 @@ async function drawFrameCanvas(frame: PhoneFrame, id: string, data: string) {
     if (old) setTimeout(() => URL.revokeObjectURL(old), 1000)
 }
 
+// Content that gets shorter moves the scroll position by itself. That is the
+// core's change, not the user's, so its scroll event must not count as theirs.
+function keepScrollOwner(frame: PhoneFrame, apply: () => void) {
+    const before = new Map<Element, { top: number; left: number }>()
+    for (const el of [...frame.fromCore.keys(), ...frame.userScrolled.keys()]) {
+        before.set(el, { top: el.scrollTop, left: el.scrollLeft })
+    }
+    apply()
+    for (const [el, was] of before) {
+        if (!el.isConnected) {
+            frame.fromCore.delete(el)
+            frame.userScrolled.delete(el)
+            continue
+        }
+        const top = el.scrollTop
+        const left = el.scrollLeft
+        if (top !== was.top || left !== was.left) frame.fromCore.set(el, { top, left })
+    }
+}
+
 function applyFrameData(frame: PhoneFrame, data: any) {
     const m = frame.mirror!
     if (data?.kind === 'canvas' && typeof data.id === 'string' && typeof data.data === 'string') {
@@ -869,7 +889,7 @@ function applyFrameData(frame: PhoneFrame, data: any) {
                 if (!modalIds.has(m.getId(dialog) ?? '') && isModal(dialog)) dialog.close()
             }
         }
-        m.applyRemote(data.batch as DomBatch)
+        keepScrollOwner(frame, () => m.applyRemote(data.batch as DomBatch))
         repaintCanvases(frame.name)
         if (modalIds) {
             for (const id of modalIds) {
@@ -891,8 +911,9 @@ function applyFrameData(frame: PhoneFrame, data: any) {
         const top = Number(data.top) || 0
         const left = Number(data.left) || 0
         frame.fromCore.set(el, { top, left })
-        el.scrollTop = top
-        el.scrollLeft = left
+        // At once: the steps of a CSS smooth scroll would look like the user's own.
+        if (typeof el.scrollTo === 'function') el.scrollTo({ top, left, behavior: 'instant' })
+        else { el.scrollTop = top; el.scrollLeft = left }
         return
     }
     if (data?.kind === 'props' && data.props && typeof data.props === 'object') {

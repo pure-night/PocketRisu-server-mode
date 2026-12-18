@@ -194,6 +194,8 @@ function frameGuest(Mirror: any, initialDevice: any) {
         if (scrollTimers.has(el)) return
         scrollTimers.set(el, setTimeout(() => {
             scrollTimers.delete(el)
+            // What was drawn so far goes first: the position may not exist without it.
+            mirror.flush()
             const id = scrollIdOf(el)
             if (id) postJson({ kind: 'scroll', id, top: el.scrollTop, left: el.scrollLeft })
         }, 50))
@@ -566,8 +568,9 @@ function frameGuest(Mirror: any, initialDevice: any) {
             const top = Number(d.top) || 0
             const left = Number(d.left) || 0
             fromPhone.set(el, { top, left })
-            el.scrollTop = top
-            el.scrollLeft = left
+            // At once, also under CSS scroll-behavior: smooth.
+            if (typeof el.scrollTo === 'function') el.scrollTo({ top, left, behavior: 'instant' })
+            else { el.scrollTop = top; el.scrollLeft = left }
             return
         }
         if (type === 'input' || type === 'change') {
