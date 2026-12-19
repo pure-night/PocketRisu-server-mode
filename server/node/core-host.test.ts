@@ -949,3 +949,39 @@ it('core-host propagates SSE client presence in hello_ack and live sse-clients c
     await vi.waitFor(() => expect(messagesB.some(m => m.type === 'sse-clients' && m.count === 0)).toBe(true))
 })
 
+it('keeps the timezone of the client that connected or sent last', async () => {
+    const onTimezoneChange = vi.fn()
+    const restart = () => pkg.createCoreHost({ savePath, checkAuth: async () => true, logger: {}, onTimezoneChange })
+    const tzHost = restart()
+    const app = express()
+    tzHost.attachRoutes(app)
+    const tzServer = createServer(app)
+    tzServer.listen(0, '127.0.0.1')
+    await once(tzServer, 'listening')
+    const url = `http://127.0.0.1:${(tzServer.address() as any).port}/api/core`
+    const events = async (headers: Record<string, string>) => {
+        const abort = new AbortController()
+        await fetch(`${url}/events`, { headers, signal: abort.signal })
+        abort.abort()
+    }
+    try {
+        expect(tzHost.getTimezone()).toBeNull()
+        await events({ 'x-risu-timezone': 'Asia/Seoul' })
+        await events({ 'x-risu-timezone': 'Asia/Seoul' })
+        expect(tzHost.getTimezone()).toBe('Asia/Seoul')
+        expect(onTimezoneChange).toHaveBeenCalledTimes(1)
+
+        await events({ 'x-risu-timezone': 'Not/AZone' })
+        await events({ 'x-risu-timezone': 'America/New_York', 'x-core-key': tzHost.getCoreKey() })
+        await events({})
+        expect(tzHost.getTimezone()).toBe('Asia/Seoul')
+
+        await fetch(`${url}/send`, { method: 'POST', headers: { 'x-risu-timezone': 'Asia/Tokyo' } })
+        expect(tzHost.getTimezone()).toBe('Asia/Tokyo')
+        expect(onTimezoneChange).toHaveBeenCalledTimes(2)
+        expect(restart().getTimezone()).toBe('Asia/Tokyo')
+    } finally {
+        tzServer.closeAllConnections()
+        await new Promise<void>(resolve => tzServer.close(() => resolve()))
+    }
+})

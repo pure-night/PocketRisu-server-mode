@@ -719,6 +719,12 @@ async function buildAuthHeaders(extra?: Record<string, string>): Promise<Record<
     return headers
 }
 
+// Time and date macros run in the core, which follows this client's timezone.
+function timezoneHeader(): Record<string, string> {
+    const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone
+    return timezone ? { 'x-risu-timezone': timezone } : {}
+}
+
 function tempStreamId(jobId: string): string {
     return `${TEMP_STREAM_PREFIX}${jobId}`
 }
@@ -1256,7 +1262,7 @@ async function connectEventStream(): Promise<void> {
     try {
         const res = await fetch('/api/core/events', {
             method: 'GET',
-            headers: await buildAuthHeaders({ Accept: 'text/event-stream' }),
+            headers: await buildAuthHeaders({ Accept: 'text/event-stream', ...timezoneHeader() }),
             credentials: 'same-origin',
             signal: controller.signal,
         })
@@ -1646,7 +1652,7 @@ export async function send(
     try {
         res = await fetch('/api/core/send', {
             method: 'POST',
-            headers: await buildAuthHeaders({ 'Content-Type': 'application/json' }),
+            headers: await buildAuthHeaders({ 'Content-Type': 'application/json', ...timezoneHeader() }),
             credentials: 'same-origin',
             body: JSON.stringify({
                 chaId, chatId, text, mode, waitForInput: mode === 'send' && !!text,

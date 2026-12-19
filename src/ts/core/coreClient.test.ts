@@ -1098,3 +1098,13 @@ test('P3 live auto TTS enforces active character/room/ttsMode, rechecks before p
     expect(mocks.notify).not.toHaveBeenCalled()
     sse.close()
 })
+
+test('the event stream carries this client\'s timezone', async () => {
+    const sse = openMockSse()
+    mocks.fetch.mockImplementation(async (url: string) => url === '/api/core/events' ? sse.response
+        : Response.json({ connected: true, jobs: [], chatChanges: [] }))
+    startCoreClient()
+    await vi.waitFor(() => expect(mocks.fetch.mock.calls.some(c => c[0] === '/api/core/events')).toBe(true))
+    const call = mocks.fetch.mock.calls.find(c => c[0] === '/api/core/events')!
+    expect(call[1].headers['x-risu-timezone']).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone)
+})

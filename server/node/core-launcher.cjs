@@ -209,7 +209,7 @@ function createCdpPipeClient(writePipe, readPipe, onEvent, onPipeError) {
     }
 }
 
-function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, logger = console }) {
+function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, getTimezone = () => null, logger = console }) {
     const disabled = String(process.env.RISU_CORE_LAUNCH || '').trim().toLowerCase() === 'off'
 
     let state = disabled ? 'disabled' : 'stopped'
@@ -443,7 +443,17 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
             return
         }
 
+        if (method === 'Target.attachedToTarget') {
+            // Plugin frames are sandboxed and run in processes of their own.
+            if (params.targetInfo?.type === 'iframe' && params.sessionId) {
+                run.frameSessionIds.add(params.sessionId)
+                applyTimezone(run, params.sessionId)
+            }
+            return
+        }
+
         if (method === 'Target.detachedFromTarget') {
+            run.frameSessionIds.delete(params.sessionId)
             if (run.pageSessionId && params.sessionId === run.pageSessionId) {
                 lastError = 'Core page target detached'
                 logger.warn?.(`${LOG_PREFIX} ${lastError}; restarting`)
@@ -514,6 +524,16 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
             await run.cdp.send('Page.enable', {}, sessionId)
             await run.cdp.send('Runtime.enable', {}, sessionId)
             await run.cdp.send('Inspector.enable', {}, sessionId)
+            if (stopped || run.terminated) return
+
+            await run.cdp.send('Target.setAutoAttach', {
+                autoAttach: true,
+                waitForDebuggerOnStart: false,
+                flatten: true,
+            }, sessionId).catch((err) => {
+                logger.warn?.(`${LOG_PREFIX} Could not follow plugin frames: ${err?.message || err}`)
+            })
+            await applyTimezone(run, sessionId)
             if (stopped || run.terminated) return
 
             await injectToken(run)
@@ -587,7 +607,11 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
             }
             args.push('about:blank')
 
+            const timezone = getTimezone()
             const child = spawn(executable, args, {
+                // Correct from the first line of every frame; refreshTimezone covers
+                // later changes. Windows does not read zone names from TZ.
+                env: timezone && process.platform !== 'win32' ? { ...process.env, TZ: timezone } : process.env,
                 stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
                 windowsHide: true,
             })
@@ -603,6 +627,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
                 cdp: null,
                 pageTargetId: null,
                 pageSessionId: null,
+                frameSessionIds: new Set(),
             }
             currentRun = run
 
@@ -742,6 +767,28 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
         }
     }
 
+    // Scripts in the core read the local time of whoever is using it, not the server's.
+    async function applyTimezone(run, sessionId) {
+        const timezoneId = getTimezone()
+        if (!timezoneId) return
+        try {
+            await run.cdp.send('Emulation.setTimezoneOverride', { timezoneId }, sessionId)
+        } catch (err) {
+            // A frame can be gone by the time the command arrives.
+            if (stopped || run.terminated || run.killing || sessionId !== run.pageSessionId) return
+            logger.warn?.(`${LOG_PREFIX} Could not set the core timezone: ${err?.message || err}`)
+        }
+    }
+
+    // Called when the client's timezone changes.
+    function refreshTimezone() {
+        const run = currentRun
+        if (!run || run.terminated || run.killing || !run.cdp || !run.pageSessionId) return
+        for (const sessionId of [run.pageSessionId, ...run.frameSessionIds]) {
+            applyTimezone(run, sessionId)
+        }
+    }
+
     function getStatus() {
         return {
             state,
@@ -759,6 +806,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, l
         stop,
         getStatus,
         refreshToken,
+        refreshTimezone,
     }
 }
 

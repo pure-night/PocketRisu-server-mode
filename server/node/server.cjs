@@ -6891,6 +6891,7 @@ coreHost = createCoreHost({
     getDbEtag: getCurrentDbEtag,
     getLauncherStatus: () => coreLauncher?.getStatus() ?? null,
     refreshCoreToken: async () => coreLauncher ? coreLauncher.refreshToken() : true,
+    onTimezoneChange: () => coreLauncher?.refreshTimezone(),
 });
 coreHost.attachRoutes(app);
 
@@ -9840,6 +9841,7 @@ function startCoreLauncher(proto, port) {
         mintToken: createServerJwt,
         coreKey: coreHost.getCoreKey(),
         isCoreConnected: coreHost.isCoreConnected,
+        getTimezone: coreHost.getTimezone,
         logger: console,
     });
     coreLauncher.start();

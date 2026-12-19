@@ -10,6 +10,7 @@ const { streamUpdate } = require('./core-stream.cjs');
 const CORE_KEY_FILENAME = '__core_key';
 const CORE_EMOTIONS_FILENAME = '__core_emotions.json';
 const CORE_BATCHES_FILENAME = '__core_batches.json';
+const CORE_TIMEZONE_FILENAME = '__core_timezone';
 const CORE_BATCH_ARTIFACTS_DIR = '__core_batch_artifacts';
 const CORE_WS_PATH = '/api/core/ws';
 // Plugin UI relay: V3 plugins run only in the core; the client's screen is
@@ -316,6 +317,16 @@ function decodeFilePathHeader(header) {
     }
 }
 
+function parseTimezone(value) {
+    if (typeof value !== 'string' || !/^[A-Za-z][A-Za-z0-9_+\-/]{0,63}$/.test(value)) return null;
+    try {
+        new Intl.DateTimeFormat('en-US', { timeZone: value });
+        return value;
+    } catch {
+        return null;
+    }
+}
+
 function writeCoreKeyFile(savePath, coreKey) {
     fs.mkdirSync(savePath, { recursive: true });
     const keyPath = path.join(savePath, CORE_KEY_FILENAME);
@@ -328,7 +339,7 @@ function writeCoreKeyFile(savePath, coreKey) {
     return keyPath;
 }
 
-function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, draftStore = null, getActiveChat = null }) {
+function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, onTimezoneChange = null, draftStore = null, getActiveChat = null }) {
     if (!savePath) throw new Error('createCoreHost requires savePath');
     if (typeof checkAuth !== 'function') throw new Error('createCoreHost requires checkAuth');
 
@@ -386,6 +397,30 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         } catch (err) {
             logger.warn?.('[CoreHost] Failed to persist emotions:', err?.message || err);
         }
+    }
+
+    const timezoneFilePath = path.join(savePath, CORE_TIMEZONE_FILENAME);
+    let timezone = null;
+    try {
+        if (fs.existsSync(timezoneFilePath)) {
+            timezone = parseTimezone(fs.readFileSync(timezoneFilePath, 'utf-8').trim());
+        }
+    } catch (err) {
+        logger.warn?.('[CoreHost] Failed to load the client timezone:', err?.message || err);
+    }
+
+    // The core works in the timezone of the client that connected or sent last.
+    function noteClientTimezone(req) {
+        if (hasCoreKeyHeader(req)) return;
+        const next = parseTimezone(req.headers['x-risu-timezone']);
+        if (!next || next === timezone) return;
+        timezone = next;
+        try {
+            fs.writeFileSync(timezoneFilePath, next, 'utf-8');
+        } catch (err) {
+            logger.warn?.('[CoreHost] Failed to save the client timezone:', err?.message || err);
+        }
+        onTimezoneChange?.();
     }
 
     function deleteTtsClip(clipId) {
@@ -1184,6 +1219,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
 
         app.post('/api/core/send', jsonParser, async (req, res) => {
             if (!await checkAuth(req, res)) return;
+            noteClientTimezone(req);
 
             const { chaId, chatId, text, mode } = req.body ?? {};
             const resolvedMode = mode === undefined ? 'send' : mode;
@@ -1609,6 +1645,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
 
         app.get('/api/core/events', async (req, res) => {
             if (!await checkAuth(req, res)) return;
+            noteClientTimezone(req);
 
             req.socket?.setTimeout?.(0);
             res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -2053,6 +2090,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         isRootDbWriteRequest,
         isCoreConnected,
         getCoreKey: () => coreKey,
+        getTimezone: () => timezone,
         broadcastDbEvent,
         notifyActiveChat,
         attachRoutes,
