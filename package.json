@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.19.0",
   "serverMode": {
-    "build": 6,
+    "build": 7,
     "repo": "pure-night/PocketRisu-server-mode",
     "branch": "server-mode"
   },
