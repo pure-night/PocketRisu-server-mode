@@ -110,6 +110,8 @@ function parseStage(value: unknown): number | undefined {
 }
 
 const STATUS_POLL_INTERVAL_MS = 30_000
+const USE_REPORT_INTERVAL_MS = 5 * 60_000
+const USE_EVENTS = ['pointerdown', 'keydown', 'wheel'] as const
 const SSE_RECONNECT_DELAY_MS = 3_000
 const SSE_STALE_AFTER_MS = 20_000
 const TEMP_STREAM_PREFIX = '__core_stream__'
@@ -1856,6 +1858,22 @@ export async function stop(chatId: string): Promise<void> {
     }
 }
 
+// The server reloads its core page when no client has been used for hours.
+let lastUseReportAt = 0
+async function reportUse() {
+    if (document.visibilityState === 'hidden' || Date.now() - lastUseReportAt < USE_REPORT_INTERVAL_MS) return
+    lastUseReportAt = Date.now()
+    try {
+        await fetch('/api/core/activity', {
+            method: 'POST',
+            headers: await buildAuthHeaders(),
+            credentials: 'same-origin',
+        })
+    } catch {
+        // The next use reports again.
+    }
+}
+
 export function startCoreClient(): void {
     if (started) return
     if (typeof window === 'undefined') return
@@ -1902,6 +1920,10 @@ export function startCoreClient(): void {
         }
     }
     document.addEventListener('visibilitychange', visibilityHandler)
+
+    for (const type of USE_EVENTS) window.addEventListener(type, reportUse, { capture: true, passive: true })
+    document.addEventListener('visibilitychange', reportUse)
+    void reportUse()
 }
 
 export function stopCoreClient(): void {
@@ -1950,6 +1972,9 @@ export function stopCoreClient(): void {
         document.removeEventListener('visibilitychange', visibilityHandler)
         visibilityHandler = null
     }
+    for (const type of USE_EVENTS) window.removeEventListener(type, reportUse, { capture: true })
+    document.removeEventListener('visibilitychange', reportUse)
+    lastUseReportAt = 0
     if (sessionDeactivatedHandler) {
         window.removeEventListener('risu-session-deactivated', sessionDeactivatedHandler)
         sessionDeactivatedHandler = null

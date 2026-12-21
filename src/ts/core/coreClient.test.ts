@@ -1108,3 +1108,24 @@ test('the event stream carries this client\'s timezone', async () => {
     const call = mocks.fetch.mock.calls.find(c => c[0] === '/api/core/events')!
     expect(call[1].headers['x-risu-timezone']).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone)
 })
+
+test('reports use at the start and on input, at most every few minutes', async () => {
+    mocks.fetch.mockImplementation(async (url: string) => {
+        if (url === '/api/core/events') return new Promise(() => {})
+        return Response.json({ connected: true, jobs: [], chatChanges: [] })
+    })
+    const reports = () => mocks.fetch.mock.calls.filter((call) => call[0] === '/api/core/activity').length
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+        startCoreClient()
+        await vi.waitFor(() => expect(reports()).toBe(1))
+        window.dispatchEvent(new Event('pointerdown'))
+        await Promise.resolve()
+        expect(reports()).toBe(1)
+        vi.setSystemTime(Date.now() + 5 * 60_000)
+        window.dispatchEvent(new Event('keydown'))
+        await vi.waitFor(() => expect(reports()).toBe(2))
+    } finally {
+        vi.useRealTimers()
+    }
+})

@@ -985,3 +985,70 @@ it('keeps the timezone of the client that connected or sent last', async () => {
         await new Promise<void>(resolve => tzServer.close(() => resolve()))
     }
 })
+
+it('reloads the core page once after a long time without use, and only while nothing works', async () => {
+    const refreshCoreToken = vi.fn(async () => true)
+    const idleHost = pkg.createCoreHost({
+        savePath, checkAuth: async () => true, logger: {}, refreshCoreToken,
+        idleReloadAfterMs: 150, idleCheckIntervalMs: 20,
+    })
+    const app = express()
+    idleHost.attachRoutes(app)
+    const idleServer = createServer(app)
+    idleHost.attachWebSocket(idleServer)
+    idleServer.listen(0, '127.0.0.1')
+    await once(idleServer, 'listening')
+    const url = `127.0.0.1:${(idleServer.address() as { port: number }).port}`
+    const idleCore = new WebSocket(`ws://${url}/api/core/ws`)
+    const received: string[] = []
+    let idle = false
+    idleCore.on('message', (raw) => {
+        const { type } = JSON.parse(raw.toString())
+        received.push(type)
+        if (type === 'idle-check' && idle) idleCore.send(JSON.stringify({ type: 'idle' }))
+    })
+    const count = (type: string) => received.filter(t => t === type).length
+    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+    const post = (path: string, body = {}) => fetch(`http://${url}/api/core/${path}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })
+    try {
+        await once(idleCore, 'open')
+        idleCore.send(JSON.stringify({ type: 'hello', key: idleHost.getCoreKey(), jobs: [] }))
+        await vi.waitFor(() => expect(count('hello_ack')).toBe(1))
+
+        // Never used since the start: nothing to reload for.
+        await wait(250)
+        expect(count('idle-check')).toBe(0)
+
+        await post('activity')
+        await wait(80)
+        expect(count('idle-check')).toBe(0)
+
+        // Due, but a plugin still works in the core.
+        await vi.waitFor(() => expect(count('idle-check')).toBeGreaterThan(1))
+        expect(count('reload-page')).toBe(0)
+        expect(refreshCoreToken).not.toHaveBeenCalled()
+
+        idle = true
+        await vi.waitFor(() => expect(count('reload-page')).toBe(1))
+        expect(refreshCoreToken).toHaveBeenCalledTimes(1)
+        const checks = count('idle-check')
+        await wait(250)
+        expect(count('idle-check')).toBe(checks)
+        expect(count('reload-page')).toBe(1)
+
+        // A running reply holds it back, and the time counts from its end.
+        const { jobId } = await (await post('send', { chaId: 'char', chatId: 'chat', text: 'hi' })).json()
+        await wait(250)
+        expect(count('idle-check')).toBe(checks)
+        idleCore.send(JSON.stringify({ type: 'job', jobId, state: 'done' }))
+        await wait(80)
+        expect(count('reload-page')).toBe(1)
+        await vi.waitFor(() => expect(count('reload-page')).toBe(2))
+    } finally {
+        idleCore.terminate()
+        idleServer.closeAllConnections()
+        await new Promise<void>(resolve => idleServer.close(() => resolve()))
+    }
+})

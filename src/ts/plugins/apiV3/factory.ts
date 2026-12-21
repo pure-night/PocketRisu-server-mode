@@ -1,4 +1,5 @@
 import { v4 } from "uuid";
+import { beginPluginWork } from "./pluginWork";
 
 type MsgType =
     | 'CALL_ROOT'
@@ -937,8 +938,10 @@ export class SandboxHost {
             if (data.type === 'CALL_ROOT' || data.type === 'CALL_INSTANCE') {
                 const response: RpcMessage = { type: 'RESPONSE', reqId: data.reqId };
                 const usedAbortIds: string[] = [];
+                const endWork = data.type === 'CALL_ROOT' ? beginPluginWork(data.method) : undefined;
                 const releaseSignals = () => {
                     for (const id of usedAbortIds) this.abortControllers.delete(id);
+                    endWork?.();
                 };
                 let transferables: Transferable[] = [];
                 let streamCleanups: (() => void)[] = [];

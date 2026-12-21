@@ -24,6 +24,12 @@ const CORE_RECONNECT_GRACE_MS = 10_000;
 const SSE_PING_INTERVAL_MS = 15_000;
 const PREVIEW_TIMEOUT_MS = 120_000;
 const CHAT_EDIT_TIMEOUT_MS = 60_000;
+// Memory piles up in a core page that runs for days, so the page is reloaded
+// once nobody has used a client for this long.
+const IDLE_RELOAD_AFTER_MS = 3 * 60 * 60_000;
+const IDLE_CHECK_INTERVAL_MS = 60_000;
+// Plugin window messages for a user's own input (a scroll can also come from the plugin).
+const PLUGIN_UI_INPUT_OPS = new Set(['ev', 'fev', 'menu', 'frame-edit']);
 const MAX_RECENT_FINISHED_JOBS = 20;
 const MAX_ACTIVE_REQUEST_STATUSES = 32;
 const MAX_SYNCED_EMOTIONS = 200;
@@ -339,7 +345,7 @@ function writeCoreKeyFile(savePath, coreKey) {
     return keyPath;
 }
 
-function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, onTimezoneChange = null, draftStore = null, getActiveChat = null }) {
+function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, onTimezoneChange = null, draftStore = null, getActiveChat = null, idleReloadAfterMs = IDLE_RELOAD_AFTER_MS, idleCheckIntervalMs = IDLE_CHECK_INTERVAL_MS }) {
     if (!savePath) throw new Error('createCoreHost requires savePath');
     if (typeof checkAuth !== 'function') throw new Error('createCoreHost requires checkAuth');
 
@@ -570,10 +576,41 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     const pendingPermissions = new Map(); // key -> { key, pluginName, permission, at }
     const pendingCoreAlerts = new Map(); // alertId -> dialog a script in the core is waiting on
     const pluginUiTickets = new Map(); // ticket -> expiresAt
+    let lastUsedAt = Date.now();
+    let usedSinceIdleReload = false;
     let activePhoneWs = null;          // newest phone connection wins
 
     function isPhoneConnected() {
         return !!(activePhoneWs && activePhoneWs.readyState === activePhoneWs.OPEN);
+    }
+
+    function noteUse() {
+        lastUsedAt = Date.now();
+        usedSinceIdleReload = true;
+    }
+
+    function isIdleReloadDue() {
+        return usedSinceIdleReload && Date.now() - lastUsedAt >= idleReloadAfterMs &&
+            isCoreConnected() && jobsById.size === 0 && activeRequestStatuses.size === 0 &&
+            pendingPreviews.size === 0 && pendingCoreAlerts.size === 0;
+    }
+
+    async function reloadCorePage() {
+        // Without a fresh token the reloaded core cannot sign in.
+        if (refreshCoreToken && !await refreshCoreToken()) return false;
+        return sendToCore({ type: 'reload-page' });
+    }
+
+    // The core answered that its plugins are not working on anything either.
+    // Its open chat comes back with the active-chat message after it reconnects.
+    async function reloadIdleCore() {
+        if (!isIdleReloadDue()) return;
+        usedSinceIdleReload = false;
+        if (await reloadCorePage()) {
+            logger.info?.('[CoreHost] Reloading the core page: no client was used for a while');
+        } else {
+            usedSinceIdleReload = true;
+        }
     }
 
     // Core -> phone. With no phone connected the message is dropped: what a
@@ -759,6 +796,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             activeJobsByChat.delete(job.chatId);
         }
         jobsById.delete(job.jobId);
+        noteUse();
         recentFinishedJobs.unshift(job);
         if (recentFinishedJobs.length > MAX_RECENT_FINISHED_JOBS) {
             recentFinishedJobs.length = MAX_RECENT_FINISHED_JOBS;
@@ -897,6 +935,10 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         }
         if (msg.type === 'pui') {
             sendToPhone(msg);
+            return;
+        }
+        if (msg.type === 'idle') {
+            void reloadIdleCore();
             return;
         }
         if (msg.type === 'job') {
@@ -1863,12 +1905,14 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             if (activeJobsByChat.size > 0) {
                 return res.status(409).json({ error: 'A chat is still being generated' });
             }
-            // Without a fresh token the reloaded core cannot sign in.
-            if (refreshCoreToken && !await refreshCoreToken()) {
-                return res.json({ ok: false });
-            }
-            const sent = sendToCore({ type: 'reload-page' });
-            return res.json({ ok: sent });
+            return res.json({ ok: await reloadCorePage() });
+        });
+
+        // A client reports now and then that someone is using it.
+        app.post('/api/core/activity', async (req, res) => {
+            if (!await checkAuth(req, res)) return;
+            noteUse();
+            return res.json({ ok: true });
         });
 
         app.post('/api/core/permission-answered', jsonParser, async (req, res) => {
@@ -1888,6 +1932,12 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     }
 
     function attachWebSocket(server) {
+        const idleTimer = setInterval(() => {
+            if (isIdleReloadDue()) sendToCore({ type: 'idle-check' });
+        }, idleCheckIntervalMs);
+        idleTimer.unref();
+        server.on('close', () => clearInterval(idleTimer));
+
         const wsServer = new WebSocketServer({ noServer: true });
 
         const phoneWsServer = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
@@ -1943,6 +1993,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     return;
                 }
                 if (!msg || typeof msg !== 'object' || msg.type !== 'pui') return;
+                if (PLUGIN_UI_INPUT_OPS.has(msg.op) && msg.evType !== 'scroll') noteUse();
                 sendToCore(msg);
             });
             ws.on('close', () => {

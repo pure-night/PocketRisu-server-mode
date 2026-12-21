@@ -49,6 +49,7 @@ import { processScript } from '../process/scripts'
 import { loadPlugins, pluginV2 } from '../plugins/plugins.svelte'
 import { v3ScriptHandlers } from '../plugins/apiV3/v3.svelte'
 import { noteCoreJobState } from './coreJobWaiters'
+import { isPluginWorking } from "../plugins/apiV3/pluginWork"
 import { handlePluginUiMessage, setPluginUiContextHandler, setPluginUiCoreJobChat, setPluginUiDisplayLookup, setPluginUiDisplayRunner, setPluginUiSender } from './pluginUiCore'
 import {
     getActiveCorePermissionRequests,
@@ -2401,8 +2402,18 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             }
             return
         }
+        if (msg.type === 'idle-check') {
+            // Nobody is using a client. The host reloads this page if nothing
+            // is still working here either.
+            if (!running && queue.length === 0 && !draining && previewingChatId === null &&
+                pluginReloadPromise === null && reloadingChats.size === 0 && !isPluginWorking()) {
+                sendEvent({ type: 'idle' })
+            }
+            return
+        }
         if (msg.type === 'reload-page') {
-            // Home refresh button. Only when idle, and after pending saves.
+            // Home refresh button or a long idle time. Only when idle, and after
+            // pending saves.
             if (running || queue.length > 0) {
                 return
             }

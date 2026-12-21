@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 import { startCoreRunner, type CoreRunnerHandle } from './coreRunner'
+import { beginPluginWork } from '../plugins/apiV3/pluginWork'
 import { isChatSaveBlockedByCore } from '../storage/chatStorage'
 import { get } from 'svelte/store'
 import { selectedCharID, createSimpleCharacter } from '../stores.svelte'
@@ -1328,3 +1329,31 @@ test('P4 general auto-suggest skips deleted output or user-message replacement b
     expect(db.characters[0].chats[0].suggestMessages).toEqual(['Manual 1'])
 })
 
+test('an unused core offers a reload only while neither a job nor a plugin request runs', async () => {
+    const asked = () => {
+        frames.length = 0
+        socket.receive({ type: 'idle-check' })
+        return frames.some(f => f.type === 'idle')
+    }
+    expect(asked()).toBe(true)
+
+    let finish!: (ok: boolean) => void
+    mocks.generate.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    socket.receive(send)
+    await vi.waitFor(() => expect(mocks.generate).toHaveBeenCalled())
+    expect(asked()).toBe(false)
+    finish(true)
+    await vi.waitFor(() => expect(asked()).toBe(true))
+
+    vi.useFakeTimers({ toFake: ['Date'] })
+    try {
+        const end = beginPluginWork('nativeFetch')!
+        expect(asked()).toBe(false)
+        end()
+        expect(asked()).toBe(false)
+        vi.setSystemTime(Date.now() + 61_000)
+        expect(asked()).toBe(true)
+    } finally {
+        vi.useRealTimers()
+    }
+})
