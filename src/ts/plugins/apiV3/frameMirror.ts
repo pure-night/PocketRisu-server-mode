@@ -139,6 +139,105 @@ function frameGuest(Mirror: any, initialDevice: any) {
         }
     }
 
+    // ---- very long text ----
+    // Chromium's line breaking gets far slower and takes gigabytes on one very
+    // long line of mixed scripts (Korean in code), and plugins share a process:
+    // 200,000 characters stopped all of them for minutes. The phone draws the
+    // text itself, so here such an element is not wrapped; it only keeps about
+    // the height it would have, for scrolling.
+    const LONG_TEXT = 20_000
+    const LONG_ATTR = 'data-pui-long'
+    const longRules = new Map<Element, { rule: CSSStyleRule; length: number }>()
+    let longSheet: CSSStyleSheet | null = null
+    let longSeq = 0
+    try {
+        longSheet = new CSSStyleSheet()
+        longSheet.insertRule(`[${LONG_ATTR}]{font-size:0!important;white-space:pre!important}`)
+        document.adoptedStyleSheets = [...document.adoptedStyleSheets, longSheet]
+    } catch { longSheet = null }
+    const sizeLong = (el: Element, width: number) => {
+        const long = longRules.get(el)
+        // Rather too tall than too short: a shorter one would pull the phone's scroll back.
+        if (long && width > 0) long.rule.style.height = `${Math.ceil(long.length * 260 / width)}px`
+    }
+    const longSizes = longSheet && typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver((entries) => {
+            for (const entry of entries) {
+                if (entry.target.isConnected) sizeLong(entry.target, entry.contentRect.width)
+                else unmarkLong(entry.target)
+            }
+        })
+        : null
+    const unmarkLong = (el: Element) => {
+        const long = longRules.get(el)
+        if (!long) return
+        longRules.delete(el)
+        longSizes?.unobserve(el)
+        el.removeAttribute(LONG_ATTR)
+        const index = Array.prototype.indexOf.call(longSheet!.cssRules, long.rule)
+        if (index >= 0) longSheet!.deleteRule(index)
+    }
+    const checkLong = (el: Element) => {
+        if (!longSizes || !(el instanceof HTMLElement)) return
+        // A text field has no ::after to keep its height, and plugins size it by its text.
+        if (el.localName === 'style' || el.localName === 'script' || el.localName === 'textarea') return
+        let length = 0
+        for (let n = el.firstChild; n; n = n.nextSibling) {
+            if (n.nodeType === 3) length += (n as Text).length
+        }
+        if (length <= LONG_TEXT) return unmarkLong(el)
+        const long = longRules.get(el)
+        if (long) {
+            long.length = length
+            return
+        }
+        const key = String(++longSeq)
+        const index = longSheet!.insertRule(`[${LONG_ATTR}="${key}"]::after{content:"";display:block}`, longSheet!.cssRules.length)
+        longRules.set(el, { rule: longSheet!.cssRules[index] as CSSStyleRule, length })
+        el.setAttribute(LONG_ATTR, key)
+        longSizes.observe(el)
+    }
+    const checkLongIn = (root: Node) => {
+        if (root.nodeType === 3) {
+            if ((root as Text).length > LONG_TEXT && root.parentElement) checkLong(root.parentElement)
+            return
+        }
+        const texts = document.createTreeWalker(root, 4)
+        for (let n = texts.nextNode(); n; n = texts.nextNode()) {
+            if ((n as Text).length > LONG_TEXT && n.parentElement) checkLong(n.parentElement)
+        }
+    }
+    if (longSizes) {
+        const watchLong = new MutationObserver((records) => {
+            for (const rec of records) {
+                rec.addedNodes.forEach(checkLongIn)
+                if (rec.type === 'characterData') checkLongIn(rec.target)
+                const el = rec.type === 'characterData' ? rec.target.parentElement : rec.target
+                if (el && longRules.has(el as Element)) checkLong(el as Element)
+            }
+        })
+        const watched = { childList: true, characterData: true, subtree: true }
+        watchLong.observe(document.documentElement, watched)
+        shadowListeners.push((root) => {
+            try { root.adoptedStyleSheets = [...root.adoptedStyleSheets, longSheet!] } catch {}
+            watchLong.observe(root, watched)
+            checkLongIn(root)
+        })
+        // The observer runs after the plugin's own code, which may already
+        // measure or scroll to what it just wrote.
+        for (const [proto, prop] of [[Node.prototype, 'textContent'], [Element.prototype, 'innerHTML']] as const) {
+            const desc = Object.getOwnPropertyDescriptor(proto, prop)
+            if (!desc?.set || !desc.configurable) continue
+            Object.defineProperty(proto, prop, {
+                ...desc,
+                set(this: Node, value: unknown) {
+                    desc.set!.call(this, value)
+                    if (typeof value === 'string' && value.length > LONG_TEXT) checkLongIn(this)
+                },
+            })
+        }
+    }
+
     let live = false
     const mirror = new Mirror({
         doc: document,
@@ -147,6 +246,8 @@ function frameGuest(Mirror: any, initialDevice: any) {
             if (live) sendBatch(batch)
         },
         skipElement: (el: Element) => el.localName === 'script',
+        // Marks this script puts on long text are for this document only.
+        skipAttr: (name: string) => name === LONG_ATTR,
         styleText: true,
         sanitize: false,
         flushDelayMs: 50,

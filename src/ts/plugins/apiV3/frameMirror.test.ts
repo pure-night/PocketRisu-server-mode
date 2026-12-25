@@ -320,3 +320,94 @@ describe('frameMirror form submission fallback', () => {
     })
 })
 
+describe('frameMirror very long text', () => {
+    function mountLong() {
+        const iframe = document.createElement('iframe')
+        document.body.appendChild(iframe)
+        const win = iframe.contentWindow as unknown as GuestWin
+        const doc = iframe.contentDocument!
+        const posted: string[] = []
+        const postSpy = vi.spyOn(win.parent, 'postMessage').mockImplementation((msg: unknown) => {
+            posted.push((msg as { json?: string }).json ?? '')
+        })
+        const rules: { text: string; style: { height: string } }[] = []
+        class Sheet {
+            cssRules = rules
+            insertRule(text: string, index = 0) {
+                rules.splice(index, 0, { text, style: { height: '' } })
+                return index
+            }
+            deleteRule(index: number) { rules.splice(index, 1) }
+        }
+        let sizes: (entries: unknown[]) => void = () => {}
+        const intervals: ReturnType<typeof setInterval>[] = []
+        runInNewContext(frameMirrorScript(null), {
+            window: win, document: doc, navigator: win.navigator,
+            URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
+            MutationObserver: win.MutationObserver, Document: win.Document, ShadowRoot: win.ShadowRoot,
+            Node: win.Node, Element: win.Element, HTMLElement: win.HTMLElement,
+            HTMLAnchorElement: win.HTMLAnchorElement, HTMLButtonElement: win.HTMLButtonElement,
+            HTMLInputElement: win.HTMLInputElement, HTMLTextAreaElement: win.HTMLTextAreaElement,
+            HTMLFormElement: win.HTMLFormElement, Event: win.Event, Blob: win.Blob,
+            CSSStyleSheet: Sheet,
+            ResizeObserver: class {
+                constructor(cb: (entries: unknown[]) => void) { sizes = cb }
+                observe() {}
+                unobserve() {}
+            },
+            setTimeout, clearTimeout,
+            setInterval: (fn: () => void, ms: number) => {
+                const id = setInterval(fn, ms)
+                intervals.push(id)
+                return id
+            },
+        })
+        cleanups.push(() => {
+            intervals.forEach(clearInterval)
+            postSpy.mockRestore()
+            iframe.remove()
+        })
+        const open = new win.MessageEvent('message', { data: { type: 'PUI_FRAME_IN', kind: 'open' } })
+        Object.defineProperty(open, 'source', { value: win.parent })
+        win.dispatchEvent(open)
+        return { doc, posted, rules, size: (target: Element, width: number) => sizes([{ target, contentRect: { width } }]) }
+    }
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 120))
+    const LONG = '가a '.repeat(10_000)
+
+    test('is not laid out in the core, at once and without telling the client', async () => {
+        const { doc, posted, rules, size } = mountLong()
+        const box = doc.createElement('div')
+        doc.body.appendChild(box)
+        box.innerHTML = LONG
+        // Before the observers run: plugins measure right after writing.
+        expect(box.hasAttribute('data-pui-long')).toBe(true)
+        size(box, 300)
+        expect(rules.at(-1)!.style.height).toBe('26000px')
+        await settle()
+        expect(box.textContent).toBe(LONG)
+        const sent = posted.join('')
+        expect(sent).toContain(LONG)
+        expect(sent).not.toContain('data-pui-long')
+    })
+
+    test('covers text nodes put in by hand and lets go when the text is short again', async () => {
+        const { doc, rules } = mountLong()
+        const pre = doc.createElement('pre')
+        pre.appendChild(doc.createTextNode(LONG))
+        const field = doc.createElement('textarea')
+        field.appendChild(doc.createTextNode(LONG))
+        const short = doc.createElement('p')
+        short.textContent = 'short'
+        doc.body.append(pre, field, short)
+        await settle()
+        expect(pre.hasAttribute('data-pui-long')).toBe(true)
+        expect(field.hasAttribute('data-pui-long')).toBe(false)
+        expect(short.hasAttribute('data-pui-long')).toBe(false)
+        expect(rules).toHaveLength(2)
+        pre.firstChild!.nodeValue = 'short'
+        await settle()
+        expect(pre.hasAttribute('data-pui-long')).toBe(false)
+        expect(rules).toHaveLength(1)
+    })
+})
