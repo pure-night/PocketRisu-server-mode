@@ -320,6 +320,59 @@ describe('frameMirror form submission fallback', () => {
     })
 })
 
+describe('frameMirror long calculations', () => {
+    test('messages arrive while a plugin calculates and yields', async () => {
+        const iframe = document.createElement('iframe')
+        document.body.appendChild(iframe)
+        const win = iframe.contentWindow as unknown as GuestWin
+        const postSpy = vi.spyOn(win.parent, 'postMessage').mockImplementation(() => {})
+        const native = vi.fn(() => Promise.resolve())
+        const scheduler = { yield: native }
+        const intervals: ReturnType<typeof setInterval>[] = []
+        // A message is a task of its own in browsers; Node hands over several at once.
+        class Channel {
+            port1: { onmessage: null | (() => void) } = { onmessage: null }
+            port2 = { postMessage: () => { setTimeout(() => this.port1.onmessage?.(), 0) } }
+        }
+        runInNewContext(frameMirrorScript(null), {
+            window: win, document: iframe.contentDocument!, navigator: win.navigator, scheduler, MessageChannel: Channel,
+            URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
+            MutationObserver: win.MutationObserver, Document: win.Document, ShadowRoot: win.ShadowRoot,
+            Node: win.Node, Element: win.Element, HTMLElement: win.HTMLElement,
+            HTMLAnchorElement: win.HTMLAnchorElement, HTMLButtonElement: win.HTMLButtonElement,
+            HTMLInputElement: win.HTMLInputElement, HTMLTextAreaElement: win.HTMLTextAreaElement,
+            HTMLFormElement: win.HTMLFormElement, Event: win.Event, MouseEvent: win.MouseEvent,
+            PointerEvent: win.PointerEvent, KeyboardEvent: win.KeyboardEvent, SubmitEvent: win.SubmitEvent,
+            Blob: win.Blob, File: win.File, FileReader: win.FileReader, DataTransfer: win.DataTransfer,
+            setTimeout, clearTimeout, clearInterval,
+            setInterval: (fn: () => void, ms?: number) => {
+                const id = setInterval(fn, ms)
+                intervals.push(id)
+                return id
+            },
+        })
+        cleanups.push(() => {
+            for (const id of intervals) clearInterval(id)
+            postSpy.mockRestore()
+            iframe.remove()
+        })
+
+        let messages = 0
+        const other = new Channel()
+        other.port1.onmessage = () => { messages++ }
+        other.port2.postMessage()
+        const order: number[] = []
+        for (let i = 0; i < 5; i++) {
+            const pair = [scheduler.yield().then(() => order.push(1)), scheduler.yield().then(() => order.push(2))]
+            await Promise.all(pair)
+        }
+
+        expect(native).not.toHaveBeenCalled()
+        expect(messages).toBe(1)
+        expect(order.slice(0, 4)).toEqual([1, 2, 1, 2])
+    })
+})
+
 describe('frameMirror very long text', () => {
     function mountLong() {
         const iframe = document.createElement('iframe')

@@ -139,6 +139,23 @@ function frameGuest(Mirror: any, initialDevice: any) {
         }
     }
 
+    // ---- long calculations ----
+    // Chromium resumes scheduler.yield() before any waiting timer or message, so
+    // a plugin that calculates for long and yields in between still stops every
+    // other plugin and its own buttons (they arrive as messages). Take a turn
+    // behind what is already waiting instead.
+    const sched = (globalThis as any).scheduler
+    if (typeof sched?.yield === 'function' && typeof MessageChannel === 'function') {
+        const turns: (() => void)[] = []
+        const turn = new MessageChannel()
+        turn.port1.onmessage = () => turns.shift()?.()
+        const takeTurn = () => new Promise<void>((resolve) => {
+            turns.push(resolve)
+            turn.port2.postMessage(0)
+        })
+        try { Object.defineProperty(sched, 'yield', { value: takeTurn, configurable: true, writable: true }) } catch {}
+    }
+
     // ---- very long text ----
     // Chromium's line breaking gets far slower and takes gigabytes on one very
     // long line of mixed scripts (Korean in code), and plugins share a process:
