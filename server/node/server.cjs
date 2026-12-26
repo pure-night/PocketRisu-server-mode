@@ -3505,6 +3505,9 @@ app.get('/', async (req, res, next) => {
         const head = root.querySelector('head')
         head.innerHTML = `<script>globalThis.__NODE__ = true; globalThis.__PATCH_SYNC__ = ${enablePatchSync}</script>` + head.innerHTML
         
+        // A browser that reopens a tab shows a stored page without asking, and
+        // that page would run the files of an older version.
+        res.setHeader('Cache-Control', 'no-store')
         res.send(root.toString())
     } catch (error) {
         console.log(error)
