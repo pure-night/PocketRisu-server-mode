@@ -5,6 +5,7 @@ describe('askReloadOnce', () => {
     let moduleListeners: [string, EventListener][] = []
     let confirmMock: ReturnType<typeof vi.fn>
     let askReloadOnce: typeof import('./chunkReload').askReloadOnce
+    let holdReloadQuestion: typeof import('./chunkReload').holdReloadQuestion
 
     beforeEach(async () => {
         hidden = false
@@ -14,7 +15,7 @@ describe('askReloadOnce', () => {
         vi.stubGlobal('confirm', confirmMock)
         // Each test loads the module anew; drop the listener it adds afterwards.
         const added = vi.spyOn(window, 'addEventListener')
-        askReloadOnce = (await import('./chunkReload')).askReloadOnce
+        ;({ askReloadOnce, holdReloadQuestion } = await import('./chunkReload'))
         moduleListeners = added.mock.calls.map(([type, fn]) => [type, fn] as [string, EventListener])
         added.mockRestore()
     })
@@ -48,6 +49,16 @@ describe('askReloadOnce', () => {
         document.dispatchEvent(new Event('visibilitychange'))
         expect(confirmMock).toHaveBeenCalledTimes(1)
         expect(reload).toHaveBeenCalledTimes(1)
+    })
+
+    test('stays quiet while the update popup is at work, and asks again after', () => {
+        const reload = vi.fn()
+        holdReloadQuestion(true)
+        askReloadOnce(reload)
+        expect(confirmMock).not.toHaveBeenCalled()
+        holdReloadQuestion(false)
+        askReloadOnce(reload)
+        expect(confirmMock).toHaveBeenCalledTimes(1)
     })
 
     test('cancel keeps the leave question', () => {

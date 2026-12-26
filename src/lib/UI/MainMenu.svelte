@@ -15,7 +15,7 @@
     import RealmTosGate from "./Realm/RealmTosGate.svelte";
     import { risuTosAccepted } from "src/ts/alert";
     import Title from "./Title.svelte";
-    import { serverModeVersionStore } from "src/ts/update";
+    import { updateInfoStore, updatePopupStore } from "src/ts/update";
     import { serverModeVer } from "src/ts/storage/database.svelte";
     import { isSecureContext } from "src/ts/secureContext";
     import { openSettings, SettingsRoute } from "src/ts/routing";
@@ -90,13 +90,13 @@
       <div class="mt-1 flex items-start justify-center gap-6 text-sm text-textcolor2">
         <span>PocketRisu v{getVersionString()}</span>
         <div class="flex flex-col items-end">
-          <span>{language.serverModeLabel} v{$serverModeVersionStore?.version ?? serverModeVer}</span>
-          {#if $serverModeVersionStore?.hasUpdate && $serverModeVersionStore.latestVersion}
+          <span>{language.serverModeLabel} v{$updateInfoStore?.currentVersion ?? serverModeVer}</span>
+          {#if $updateInfoStore?.hasUpdate}
             <button
               class="mt-1 px-3 py-0.5 rounded-full text-xs font-medium bg-green-900/30 text-green-400 border border-green-800/50 hover:bg-green-900/50 transition-colors"
-              onclick={() => { if ($serverModeVersionStore?.url) openURL($serverModeVersionStore.url) }}
+              onclick={() => updatePopupStore.set($updateInfoStore)}
             >
-              {language.serverModeNewVersion.replace('{{version}}', $serverModeVersionStore.latestVersion)}
+              {language.serverModeNewVersion.replace('{{version}}', $updateInfoStore.latestVersion)}
             </button>
           {/if}
         </div>

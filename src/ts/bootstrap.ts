@@ -4,7 +4,7 @@ import { v4 as uuidv4 } from 'uuid';
 import { get } from "svelte/store";
 import { setDatabase, defaultSdDataFunc, getDatabase, changeToThemePreset } from "./storage/database.svelte";
 import { chatDraftKey, sweepOrphanDrafts } from "./storage/chatDraft";
-import { checkServerModeUpdate } from "./update";
+import { checkRisuUpdate } from "./update";
 import { MobileGUI, MobileGUIStack, botMakerMode, selectedCharID, loadedStore, DBState, LoadingStatusState, bootBackupPromptStore, accountImportBlocking } from "./stores.svelte";
 import { recordDbTransferSize } from "./transferSize";
 import { loadPlugins } from "./plugins/plugins.svelte";
@@ -220,8 +220,7 @@ export async function loadData() {
             setTimeout(() => {
                 cleanChunks().catch(console.error)
             }, 5_000)
-            // PocketRisu itself shows only its version; only server mode offers updates.
-            checkServerModeUpdate()
+            checkRisuUpdate()
             // Server-side model-job recovery (jobRecovery.ts): slot journaled
             // responses from disconnected generations back into their chats.
             // Installs the return triggers (visibility / online) and runs the

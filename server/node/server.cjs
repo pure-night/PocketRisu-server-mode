@@ -1569,16 +1569,6 @@ if (existsSync(jwtSecretPath)) {
     writeFileSync(jwtSecretPath, jwtSecret, 'utf-8')
 }
 
-// ── Instance ID for anonymous usage analytics ────────────────────────────────
-const instanceIdPath = path.join(savePath, '__instance_id')
-let instanceId
-if (existsSync(instanceIdPath)) {
-    instanceId = readFileSync(instanceIdPath, 'utf-8').trim()
-} else {
-    instanceId = nodeCrypto.randomUUID()
-    writeFileSync(instanceIdPath, instanceId, 'utf-8')
-}
-
 const authCodePath = path.join(process.cwd(), 'save', '__authcode')
 const inlayDir = path.join(savePath, 'inlays')
 const inlayMigrationMarker = path.join(inlayDir, '.migrated_to_fs')
@@ -1700,22 +1690,13 @@ function stopTunnel() {
 
 // ── Update check ─────────────────────────────────────────────────────────────
 const UPDATE_CHECK_DISABLED = process.env.RISU_UPDATE_CHECK === 'false';
+// PocketRisu's own service: supporters and public stats only. Updates come from
+// this fork's releases (server-mode-update.cjs).
 const UPDATE_CHECK_URL = process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check';
 const PUBLIC_STATS_DISABLED = process.env.RISU_PUBLIC_STATS_CHECK === 'false';
 const PUBLIC_STATS_URL = (process.env.RISU_UPDATE_URL || 'https://risu-update-worker.nodridan.workers.dev/check').replace(/\/check$/, '/api/public-stats');
 
-// Re-read on each call so non-portable updates (docker/git pull) without a
-// process restart don't keep reporting the old version to the update worker.
-function getCurrentVersion() {
-    try {
-        const pkg = JSON.parse(readFileSync(path.join(process.cwd(), 'package.json'), 'utf-8'));
-        return pkg.version || '0.0.0';
-    } catch { return '0.0.0'; }
-}
-
 // ── Deployment type & self-update helpers ─────────────────────────────────────
-const GITHUB_REPO = 'PocketRisu/PocketRisu';
-
 const deploymentType = (() => {
     // Only portable builds have the .portable marker (created by CI release workflow).
     // Self-update is gated on this — all other types are inferred for analytics only.
@@ -1733,16 +1714,13 @@ const deploymentType = (() => {
     return 'unknown';
 })();
 
-function getSelfUpdateAssetInfo(version) {
-    const platformMap = { win32: 'win', linux: 'linux', darwin: 'macos' };
-    const platformName = platformMap[process.platform];
-    if (!platformName) return null;
-    const arch = process.arch; // x64, arm64
-    const ext = process.platform === 'win32' ? 'zip' : 'tar.gz';
-    const filename = `PocketRisu-v${version}-${platformName}-${arch}.${ext}`;
-    const url = `https://github.com/${GITHUB_REPO}/releases/download/v${version}/${filename}`;
-    return { platformName, arch, ext, filename, url };
-}
+const { createServerModeUpdate } = require('./server-mode-update.cjs');
+const serverModeUpdate = createServerModeUpdate({
+    root: process.cwd(),
+    deploymentType,
+    disabled: UPDATE_CHECK_DISABLED,
+    logger,
+});
 
 function isSafeInlayId(id) {
     return typeof id === 'string' &&
@@ -2096,31 +2074,6 @@ async function migrateInlaysToFilesystem() {
     }
 
     await fs.writeFile(inlayMigrationMarker, new Date().toISOString(), 'utf-8');
-}
-
-async function fetchLatestRelease(lang) {
-    if (UPDATE_CHECK_DISABLED) return null;
-    try {
-        const currentVersion = getCurrentVersion();
-        const params = new URLSearchParams({
-            v: currentVersion,
-            d: deploymentType,
-            os: `${process.platform}-${process.arch}`,
-            id: instanceId,
-        });
-        if (lang) params.set('l', String(lang).slice(0, 16));
-        const url = `${UPDATE_CHECK_URL}?${params}`;
-        const res = await fetch(url);
-        if (!res.ok) return null;
-        const data = await res.json();
-        if (data.hasUpdate) {
-            console.log(`[Update] New version available: v${data.latestVersion} (current: v${currentVersion}, ${data.severity})`);
-        }
-        return data;
-    } catch (e) {
-        logger.error('[Update] Failed to check for updates:', e.message);
-        return null;
-    }
 }
 
 // ── Session store for direct asset URL auth (F-0) ──────────────────────────
@@ -9268,79 +9221,9 @@ app.get('/api/supporters', async (req, res) => {
     }
 });
 
-// ── Server mode version ──────────────────────────────────────────────────────
-// Version = PocketRisu base (package.json "version") + server mode build
-// ("serverMode.build"), shown as 1.19.0.1. The newest one is the package.json
-// on the configured fork branch, so raising the build and pushing is a release.
-const SERVER_MODE_CHECK_TTL_MS = 60 * 60 * 1000;
-let serverModeLatestCache = null; // { key, at, latest }
-
-function readServerModeInfo(pkg) {
-    const base = typeof pkg?.version === 'string' ? pkg.version : '0.0.0';
-    const build = Number.isInteger(pkg?.serverMode?.build) && pkg.serverMode.build >= 0 ? pkg.serverMode.build : 0;
-    const repo = typeof pkg?.serverMode?.repo === 'string' ? pkg.serverMode.repo.trim() : '';
-    const branch = typeof pkg?.serverMode?.branch === 'string' && pkg.serverMode.branch.trim() ? pkg.serverMode.branch.trim() : 'server-mode';
-    return { base, build, version: `${base}.${build}`, repo, branch };
-}
-
-function compareServerModeVersions(a, b) {
-    const pa = a.base.split('.').map(n => parseInt(n, 10) || 0);
-    const pb = b.base.split('.').map(n => parseInt(n, 10) || 0);
-    for (let i = 0; i < 3; i++) {
-        if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) - (pb[i] || 0);
-    }
-    return a.build - b.build;
-}
-
-app.get('/api/server-mode/version', async (req, res) => {
-    let pkg = null;
-    try { pkg = JSON.parse(readFileSync(path.join(process.cwd(), 'package.json'), 'utf-8')); } catch {}
-    const current = readServerModeInfo(pkg);
-    const out = { base: current.base, version: current.version, hasUpdate: false };
-    if (UPDATE_CHECK_DISABLED || !/^[\w.-]+\/[\w.-]+$/.test(current.repo)) {
-        res.json(out);
-        return;
-    }
-    out.url = `https://github.com/${current.repo}/tree/${encodeURIComponent(current.branch)}`;
-    const key = `${current.repo}#${current.branch}`;
-    let latest = serverModeLatestCache?.key === key && Date.now() - serverModeLatestCache.at < SERVER_MODE_CHECK_TTL_MS
-        ? serverModeLatestCache.latest
-        : undefined;
-    if (latest === undefined) {
-        latest = null;
-        try {
-            const r = await fetch(`https://raw.githubusercontent.com/${current.repo}/${encodeURIComponent(current.branch)}/package.json`, {
-                signal: AbortSignal.timeout(10_000),
-            });
-            if (r.ok) latest = readServerModeInfo(await r.json());
-        } catch (e) {
-            logger.error('[ServerMode] Failed to check for updates:', e.message);
-        }
-        // A failed check is cached too, so a home visit never waits on GitHub again within the hour.
-        serverModeLatestCache = { key, at: Date.now(), latest };
-    }
-    if (latest) {
-        out.latestVersion = latest.version;
-        out.hasUpdate = compareServerModeVersions(latest, current) > 0;
-    }
-    res.json(out);
-});
-
 // ── Update check endpoint ────────────────────────────────────────────────────
 app.get('/api/update-check', async (req, res) => {
-    const currentVersion = getCurrentVersion();
-    if (UPDATE_CHECK_DISABLED) {
-        res.json({ currentVersion, hasUpdate: false, severity: 'none', disabled: true, deploymentType, canSelfUpdate: false });
-        return;
-    }
-    const result = await fetchLatestRelease(req.query.lang);
-    const response = result || { currentVersion, hasUpdate: false, severity: 'none' };
-    response.deploymentType = deploymentType;
-    response.canSelfUpdate = deploymentType === 'portable'
-        && !!response.hasUpdate
-        && !response.manualOnly
-        && !!getSelfUpdateAssetInfo(response.latestVersion);
-    res.json(response);
+    res.json(await serverModeUpdate.check());
 });
 
 // ── Self-update endpoint (portable only) ─────────────────────────────────────
@@ -9382,8 +9265,8 @@ app.post('/api/self-update', async (req, res) => {
     try {
         // 1. Check update
         send('checking', 0, 'Checking for updates...');
-        const updateInfo = await fetchLatestRelease();
-        if (!updateInfo?.hasUpdate) {
+        const updateInfo = await serverModeUpdate.check({ fresh: true });
+        if (!updateInfo.hasUpdate) {
             send('done', 100, 'Already up to date.');
             res.end();
             selfUpdateInProgress = false;
@@ -9391,7 +9274,7 @@ app.post('/api/self-update', async (req, res) => {
         }
 
         const targetVersion = updateInfo.latestVersion;
-        const assetInfo = getSelfUpdateAssetInfo(targetVersion);
+        const assetInfo = serverModeUpdate.getAsset();
         if (!assetInfo) {
             throw new Error(`No release asset for ${process.platform}-${process.arch}`);
         }

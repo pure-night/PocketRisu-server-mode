@@ -1,6 +1,7 @@
 import { writable, get } from "svelte/store"
 import { forageStorage } from "./globalApi.svelte"
 import { DBState } from "./stores.svelte"
+import { holdReloadQuestion } from "./gui/chunkReload"
 
 export interface UpdateInfo {
     currentVersion: string
@@ -68,6 +69,7 @@ export function dismissUpdatePopup() {
 export async function executeSelfUpdate(): Promise<void> {
     const set = (p: SelfUpdateProgress) => selfUpdateProgressStore.set(p)
     set({ step: 'checking', progress: 0, message: 'Starting update...' })
+    holdReloadQuestion(true)
 
     try {
         const auth = await forageStorage.createAuth()
@@ -112,6 +114,7 @@ export async function executeSelfUpdate(): Promise<void> {
 
         set({ step: 'done', progress: 100, message: 'Update complete!' })
     } catch (e: any) {
+        holdReloadQuestion(false)
         set({ step: 'error', progress: null, message: e.message || 'Update failed' })
     }
 }
@@ -134,25 +137,4 @@ async function waitForServerRestart(expectedVersion: string, timeoutMs = 60000):
         await new Promise(r => setTimeout(r, 2000))
     }
     throw new Error('Server did not restart within timeout')
-}
-
-export interface ServerModeVersionInfo {
-    base: string
-    version: string
-    hasUpdate: boolean
-    latestVersion?: string
-    url?: string
-}
-
-/** Server mode version and whether the fork has a newer one — home screen only. */
-export const serverModeVersionStore = writable<ServerModeVersionInfo | null>(null)
-
-export async function checkServerModeUpdate(): Promise<void> {
-    try {
-        const res = await fetch('/api/server-mode/version')
-        if (!res.ok) return
-        serverModeVersionStore.set(await res.json())
-    } catch {
-        // The home screen falls back to the build's own version.
-    }
 }

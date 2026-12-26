@@ -67,7 +67,7 @@ Open `http://localhost:6001` in your browser.
 
 ### Update
 
-Run the update script in the installation folder. It downloads the latest release of this repository.
+Click "Update Now" in the update popup on the home screen, or run the script below in the installation folder. Both download the latest release of this repository.
 
 - **Windows**: Double-click `update.bat`
 - **macOS / Linux**: `./update.sh`
