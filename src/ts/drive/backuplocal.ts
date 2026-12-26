@@ -2,6 +2,7 @@ import { alertError, alertStore, alertWait, alertMd, alertConfirm, alertConfirmM
 import { fetchArchivedCharactersInline } from "../characterArchive"
 import { LocalWriter, forageStorage, loadAssetManifestItems } from "../globalApi.svelte";
 import { encodeRisuSaveLegacy } from "../storage/risuSave";
+import { withPluginCode } from "../plugins/pluginCode";
 import { getDatabase, type Chat } from "../storage/database.svelte";
 import { fetchChatFromServer } from "../storage/chatStorage";
 import * as pluginStorageStore from "../plugins/pluginStorageStore";
@@ -228,6 +229,7 @@ export async function SavePartialLocalBackup(){
     // Reassemble full chats from server for placeholders (runtime lazy load)
     alertWait(`Saving partial local backup... (Assembling chat data)`)
     const dbCopy = structuredClone({ ...db, account: undefined })
+    dbCopy.plugins = await Promise.all((dbCopy.plugins ?? []).map(withPluginCode))
     for (const module of dbCopy.modules ?? []) {
         if (!module?.assetManifest) continue
         module.assets = await loadAssetManifestItems(module.assetManifest) as [string, string, string][]

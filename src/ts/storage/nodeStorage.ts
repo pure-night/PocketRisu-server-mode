@@ -1325,6 +1325,25 @@ export class NodeStorage{
         anchor.remove()
     }
 
+    /** The code of a plugin the server keeps (see plugins/pluginCode.ts). */
+    async getPluginCode(sha256: string): Promise<string> {
+        const da = await this.authFetch(`/api/plugin-code/${sha256}`, { method: 'GET' })
+        if (da.status < 200 || da.status >= 300) throw await this.storageRequestError('getPluginCode', da)
+        return await da.text()
+    }
+
+    async putPluginCode(code: string): Promise<{ sha256: string, length: number }> {
+        this.assertWritable('putPluginCode')
+        const bytes = new TextEncoder().encode(code)
+        const headers: Record<string, string> = { 'content-type': 'application/octet-stream' }
+        const gzipped = await gzipForUpload(bytes)
+        if (gzipped) headers['content-encoding'] = 'gzip'
+        const body = gzipped ?? bytes
+        const da = await this.authFetchForSave('/api/plugin-code', { method: 'POST', headers, body: body as BodyInit }, body.byteLength)
+        if (da.status < 200 || da.status >= 300) throw await this.storageRequestError('putPluginCode', da)
+        return await da.json()
+    }
+
     // Key names + sizes only; values stay on the server until read per key.
     async getPluginStorageIndex(): Promise<PluginStorageIndex> {
         const da = await this.authFetch('/api/plugin-storage/index', { method: 'GET' })

@@ -47,6 +47,7 @@ import { runTrigger } from '../process/triggers'
 import { runLuaInteractionTrigger } from '../process/scriptings'
 import { processScript } from '../process/scripts'
 import { loadPlugins, pluginV2 } from '../plugins/plugins.svelte'
+import { loadPluginCodes, pluginCodeAtHand } from '../plugins/pluginCode'
 import { v3ScriptHandlers } from '../plugins/apiV3/v3.svelte'
 import { noteCoreJobState } from './coreJobWaiters'
 import { isPluginWorking, sincePluginWork } from "../plugins/apiV3/pluginWork"
@@ -212,7 +213,9 @@ function computePluginFingerprint(): { fingerprint: string; count: number } {
     const parts: string[] = []
     for (const plugin of plugins) {
         if (!plugin || !plugin.enabled) continue
-        const script = typeof plugin.script === 'string' ? plugin.script : ''
+        // reloadPluginsIfChanged() has loaded it, so installed code gives the
+        // same fingerprint before and after the server takes it.
+        const script = pluginCodeAtHand(plugin) ?? ''
         parts.push(`${JSON.stringify(plugin.name ?? '')}:${String(plugin.version ?? '')}:${script.length}:${hashStringFnv1a(script)}`)
     }
     return {
@@ -265,6 +268,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
 
     // Resolves true when plugins were reloaded.
     async function reloadPluginsIfChanged(): Promise<boolean> {
+        await loadPluginCodes(getDatabase()?.plugins ?? [])
         const { fingerprint, count } = computePluginFingerprint()
         const permissionsChanged = await needsPluginPermissionReload()
         await storageInvalidation

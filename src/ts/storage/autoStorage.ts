@@ -108,6 +108,8 @@ export class AutoStorage{
     async setItems(entries: {key: string, value: Uint8Array}[]) { return this.realStorage.setItems(entries) }
 
     // ── Plugin storage (server kv, per key) ───────────────────────────────────
+    async getPluginCode(sha256: string) { await this.Init(); return this.realStorage.getPluginCode(sha256) }
+    async putPluginCode(code: string) { await this.Init(); return this.realStorage.putPluginCode(code) }
     async getPluginStorageIndex() { await this.Init(); return this.realStorage.getPluginStorageIndex() }
     async getPluginStorageAll(onEntry: (key: string, text: string) => void) { await this.Init(); return this.realStorage.getPluginStorageAll(onEntry) }
 

@@ -1,6 +1,7 @@
 import { loadAssetManifestItems } from '../globalApi.svelte'
 import { getCachedFullAssetManifest } from '../storage/assetManifestCache'
 import type { character } from '../storage/database.svelte'
+import { realPluginEntry } from './pluginCode'
 import type { AssetManifestDescriptor } from '../storage/nodeStorage'
 
 type AssetFields = Pick<character, 'additionalAssets' | 'additionalAssetManifest'>
@@ -285,6 +286,7 @@ type PluginDbValue = unknown
 // falling back to position. Any other key is returned untouched.
 export function restorePluginDbKey(key: string, value: PluginDbValue, currentDb: { characters?: any[]; modules?: any[]; personas?: any[] } | undefined): PluginDbValue {
     if (!Array.isArray(value) || !currentDb) return value
+    if (key === 'plugins') return value.map(realPluginEntry)
     if (key === 'characters') {
         const byId = new Map((currentDb.characters ?? []).map((character) => [character?.chaId, character]))
         for (const character of value) {

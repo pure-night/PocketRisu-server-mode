@@ -14,6 +14,7 @@ import { pluginCodeTranspiler } from "./apiV3/transpiler";
 import { isCoreRuntime } from "../core/coreFlag";
 import { displayViaCore, isServerPluginUiEnabled, startPluginUiClient } from "../core/pluginUiClient";
 import * as pluginStorageStore from "./pluginStorageStore";
+import { getPluginCode, loadPluginCodes, pluginListView, withPluginCode, type PluginCodeRef } from "./pluginCode";
 import { PLUGIN_CUSTOM_STORAGE_KEY, applyPluginDbKey, installApprovedPlugins, pluginCustomStorageProxy, retainRuntimeArguments } from "./pluginDbProxy";
 import { hydratePluginCharacterSnapshotSync, restorePluginCharacterManifest, restorePluginDbKey } from './pluginCharacterSnapshot';
 
@@ -30,7 +31,10 @@ interface ProviderPlugin {
     folderId?: string
     name: string
     displayName?: string
+    /** Missing while `scriptRef` is set; read it with getPluginCode(). */
     script: string
+    /** V3 only: the server keeps the code (see pluginCode.ts). */
+    scriptRef?: PluginCodeRef
     arguments: { [key: string]: 'int' | 'string' | string[] }
     realArg: { [key: string]: number | string }
     version?: 1 | 2 | '2.1' | '3.0'
@@ -495,6 +499,7 @@ export async function loadPlugins() {
     const pluginV2 = enabledPlugins.filter((a: RisuPlugin) => a.version === 2 || a.version === '2.1')
     const pluginV3 = enabledPlugins.filter((a: RisuPlugin) => a.version === '3.0')
     if (isCoreRuntime()) pluginStorageStore.beginCoreStorageTracking(pluginV2.length > 0)
+    await loadPluginCodes(db.plugins)
 
     // Plugin values live on the server, never in db.pluginCustomStorage. V3
     // reads on demand; the V2 API is synchronous, so any enabled V2 plugin
@@ -534,7 +539,7 @@ export async function loadPlugins() {
             return
         }
     }
-    await loadV3Plugins(pluginV3)
+    await loadV3Plugins(await Promise.all(pluginV3.map(withPluginCode)))
 }
 
 // Outside loadPlugins(): there `pluginV2` is the list of V2 plugins.
@@ -794,6 +799,9 @@ export const getV2PluginAPIs = () => {
                     // Live store view; the real DB field is always {} (see pluginDbProxy).
                     if (prop === PLUGIN_CUSTOM_STORAGE_KEY) {
                         return pluginCustomStorageProxy();
+                    }
+                    if (prop === 'plugins') {
+                        return pluginListView(target.plugins);
                     }
                     if (typeof prop === 'string' && allowedDbKeys.includes(prop)) {
                         return (target as any)[prop];
@@ -1057,7 +1065,8 @@ export async function handlePluginInstallViaPlugin(plugins: RisuPlugin[]){
 
     const trimmedPlugins: RisuPlugin[] = []
     for(const plugin of plugins){
-        if(!DBState.db.plugins.find((p: RisuPlugin) => p.name === plugin.name && p.script === plugin.script)){
+        const installed = DBState.db.plugins.find((p: RisuPlugin) => p.name === plugin.name)
+        if(!installed || await getPluginCode(installed) !== plugin.script){
 
             if(plugin.version !== '3.0'){
                 console.warn(`Plugin "${plugin.name}" has version "${plugin.version}", which is not supported for installation via plugin. Only API version 3.0 plugins can be installed via plugin. Skipping installation of this plugin.`)

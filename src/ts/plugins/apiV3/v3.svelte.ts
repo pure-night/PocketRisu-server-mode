@@ -37,6 +37,7 @@ import type { OpenAIChat } from "src/ts/process/index.svelte";
 import { getModuleLorebooks } from "src/ts/process/modules";
 import { hydratePluginCharacterSnapshot, hydratePluginDatabaseSnapshot, restorePluginCharacterManifest } from "../pluginCharacterSnapshot";
 import { PLUGIN_CUSTOM_STORAGE_KEY, wantsFullPluginStorage } from "../pluginDbProxy";
+import { getPluginCode, withPluginCode } from "../pluginCode";
 import { createInlayFromData } from "src/ts/process/files/inlays";
 import {
     registerTTSPreprocessor,
@@ -179,7 +180,7 @@ function beginInputUi(plugin: RisuPlugin, iframe: HTMLIFrameElement) {
         if (!owner || getV3PluginInstance(plugin.name) !== owner) return
         fullscreenPluginFrames.delete(iframe)
         const current = getDatabase().plugins.find(p => p.name === plugin.name)
-        if (!current?.enabled || current.script !== plugin.script) return
+        if (!current?.enabled || await getPluginCode(current) !== plugin.script) return
         await reloadV3Plugin(current)
         if (!getV3PluginInstance(current.name)) return
 
@@ -868,7 +869,9 @@ export async function resetAllPluginPermissions() {
 export async function resetPluginPermission(pluginName: string) {
     // Decisions are keyed by code: this clears those of the installed script.
     const plugin = DBState.db.plugins?.find(p => p.name === pluginName)
-    if (plugin?.script) {
+    if (plugin?.scriptRef) {
+        await pluginPermissionGate.resetScript(plugin.scriptRef.sha256)
+    } else if (plugin?.script) {
         await pluginPermissionGate.resetScript(await hasher(new TextEncoder().encode(plugin.script)))
     }
 }
@@ -1153,6 +1156,9 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             // modules (#80 follow-up) and characters — a plugin reading the
             // database instead of getCharacter* must see the same shape.
             await hydratePluginDatabaseSnapshot(liteDB);
+            if (Array.isArray((liteDB as any).plugins)) {
+                (liteDB as any).plugins = await Promise.all((liteDB as any).plugins.map(withPluginCode));
+            }
             // Plugin values live on the server, so the DB field is always {}.
             // Fill it with every stored value only when the user allowed it
             // for this plugin (see wantsFullPluginStorage); otherwise say once
@@ -1959,6 +1965,7 @@ export async function reloadV3Plugin(plugin:RisuPlugin){
 
 export async function executePluginV3(plugin:RisuPlugin){
     // Awaited before the running check, so that check and the push below stay together.
+    plugin = await withPluginCode(plugin);
     const relayFrames = isCoreRuntime() && await isServerPluginUiEnabled();
     const phoneDevice = relayFrames ? await getPhoneDevice() : null;
 

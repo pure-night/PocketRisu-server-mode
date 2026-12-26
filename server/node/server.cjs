@@ -37,6 +37,7 @@ const { applyPatch } = require('fast-json-patch');
 const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks, hasSplitChatBlocks } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
 const { createDatabaseEtag } = require('./db-etag.cjs');
+const { createPluginCodeStore } = require('./plugin-code.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
 const pluginStorage = require('./plugin-storage-store.cjs');
 const upstreamPluginStorage = require('./upstream-plugin-storage.cjs');
@@ -132,6 +133,8 @@ const assetManifestStore = createAssetManifestStore(sqliteDb, {
         ? Number(process.env.POCKETRISU_ASSET_MANIFEST_CACHE_BYTES)
         : undefined,
 });
+
+const pluginCode = createPluginCodeStore({ kvGet, kvSet, kvSize, kvList, kvDel, kvGetUpdatedAt });
 
 // ─── Persist failure tracking (Stage 1 visibility) ───────────────────────────
 // Debounced persist runs in setTimeout, so failures cannot be returned in the
@@ -490,6 +493,7 @@ async function loadDbCacheIfMissing({ createBackup = false } = {}) {
     // its entry is carried across the rebuild (carryUnlistedChatPosts).
     const dbObj = await initChatStoreFromDisk(await decodeDatabaseWithPersistentChatIds(raw, { createBackup }));
     dbCache[DB_HEX_KEY] = normalizeJSON(stripDatabaseForClient(dbObj, { reconcileManifests: true }));
+    pluginCode.prune(dbCache[DB_HEX_KEY]);
     return true;
 }
 
@@ -870,12 +874,12 @@ function stripChatsFromDb(dbObj) {
 }
 
 /**
- * Browser runtime view: chat bodies and large asset-reference arrays are kept
- * server-side. The on-disk database remains legacy-compatible until the
+ * Browser runtime view: chat bodies, large asset-reference arrays and the code
+ * of v3 plugins are kept server-side. The on-disk database remains legacy-compatible until the
  * explicit slim-database cutover is implemented and verified.
  */
 function stripDatabaseForClient(dbObj, { reconcileManifests = false } = {}) {
-    const chatStripped = stripChatsFromDb(dbObj);
+    const chatStripped = pluginCode.strip(stripChatsFromDb(dbObj));
     return stripAssetManifests(chatStripped, assetManifestStore, {
         activate: reconcileManifests ? 'reconcile' : true,
     }).db;
@@ -883,7 +887,7 @@ function stripDatabaseForClient(dbObj, { reconcileManifests = false } = {}) {
 
 /** Rebuild the exact legacy shape before any database.bin disk write. */
 function hydrateDatabaseForDisk(clientDb) {
-    const chatsHydrated = reassembleFullDb(clientDb);
+    const chatsHydrated = pluginCode.hydrate(reassembleFullDb(clientDb));
     return hydrateAssetManifests(chatsHydrated, assetManifestStore);
 }
 
@@ -4531,6 +4535,31 @@ app.post('/api/db/sync', async (req, res, next) => {
     }
 });
 
+// The code of one plugin (plugin-code.cjs). The cookie is for the synchronous
+// read of a v2 plugin, which cannot make a risu-auth header.
+app.get('/api/plugin-code/:sha256', async (req, res, next) => {
+    if (!await checkBackupDownloadAuth(req, res)) return;
+    try {
+        const code = pluginCode.get(req.params.sha256);
+        res.setHeader('Cache-Control', 'no-store');
+        if (!code) return res.status(404).json({ error: 'Plugin code not found' });
+        res.type('text/plain; charset=utf-8').send(code);
+    } catch (error) {
+        next(error);
+    }
+});
+
+app.post('/api/plugin-code', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    if (!checkActiveSession(req, res)) return;
+    try {
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) return res.status(400).json({ error: 'Plugin code required' });
+        res.json(pluginCode.put(req.body.toString('utf-8')));
+    } catch (error) {
+        next(error);
+    }
+});
+
 // One plugin value again, for a page that has an older version of it: the body
 // is the hashes of that version's pieces (see textPatch.cjs).
 app.post('/api/plugin-storage/patch', async (req, res, next) => {
@@ -4899,6 +4928,16 @@ app.post('/api/write', async (req, res, next) => {
                         res.status(409).send({
                             error: `Write rejected: ${archiveConflict}`,
                             code: 'ARCHIVE_GUARD_REJECTED',
+                            currentEtag: dbEtag ?? undefined,
+                        });
+                        return;
+                    }
+                    const codeLosses = pluginCode.losses((await loadDbCacheIfMissing()) ? dbCache[DB_HEX_KEY] : null, incomingDb);
+                    if (codeLosses.length > 0) {
+                        logger.warn(`[Write] Rejected: plugin(s) would lose their code: ${codeLosses.join(', ')}`);
+                        res.status(409).send({
+                            error: `Write rejected: plugin(s) would lose their code: ${codeLosses.join(', ')}`,
+                            code: 'PLUGIN_CODE_MISSING',
                             currentEtag: dbEtag ?? undefined,
                         });
                         return;
@@ -5322,6 +5361,20 @@ app.post('/api/patch', async (req, res, next) => {
                         code: 'ASSET_MANIFEST_GUARD_REJECTED',
                         assetManifestGuardRejected: true,
                         currentEtag,
+                    });
+                    return;
+                }
+            }
+            // Same for a plugin whose code the server keeps (plugin-code.cjs).
+            if (decodedKey === 'database/database.bin') {
+                const codeLosses = pluginCode.losses(dbCache[filePath], next);
+                if (codeLosses.length > 0) {
+                    logger.warn(`[Patch] Rejected: plugin(s) would lose their code: ${codeLosses.join(', ')}`);
+                    dbEtag = computeDatabaseEtag(dbCache[filePath]);
+                    res.status(409).send({
+                        error: `Patch rejected: plugin(s) would lose their code: ${codeLosses.join(', ')}`,
+                        code: 'PLUGIN_CODE_MISSING',
+                        currentEtag: dbEtag,
                     });
                     return;
                 }

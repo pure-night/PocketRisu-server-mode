@@ -11,6 +11,7 @@ import { isNodeServer } from "./platform";
 import { recordDbTransferSize } from "./transferSize";
 import { newSaveTiming, recordSaveSample, type SaveOutcome, type SaveTiming } from "./storage/saveMetrics";
 import { loadPlugins } from "./plugins/plugins.svelte";
+import { storePluginCode } from "./plugins/pluginCode";
 import { alertClear, alertConfirm, alertConfirmMulti, alertError, alertMd, alertNormalWait, alertSelect, alertTOS, alertWait, waitAlert, notifySuccess, notifyError, notifyInfo } from "./alert";
 import { hasher } from "./parser/parser.svelte";
 import { characterURLImport, hubURL } from "./characterCards";
@@ -1699,6 +1700,8 @@ export async function saveDb() {
             return 'noop'
         }
 
+        await storePluginCode(db.plugins)
+
         // ── Save changed chat content to server ─────────────────────────
         let stageAt = performance.now()
         const lap = () => {
@@ -2049,10 +2052,11 @@ export async function saveDb() {
                 unconfirmedAttempt = null
             } catch (conflictErr) {
                 if (conflictErr instanceof ConflictError) {
-                    if (conflictErr.code === 'ARCHIVE_GUARD_REJECTED' && currentEtag && conflictErr.currentEtag === currentEtag) {
+                    if ((conflictErr.code === 'ARCHIVE_GUARD_REJECTED' || conflictErr.code === 'PLUGIN_CODE_MISSING') && currentEtag && conflictErr.currentEtag === currentEtag) {
                         // Our own revision, refused for an inconsistent
-                        // deactivation state: a rebase would download the DB
-                        // and replay the same state into the same rejection.
+                        // deactivation state or a plugin without code: a rebase
+                        // would download the DB and replay the same state into
+                        // the same rejection.
                         throw new SaveRejectedError(conflictErr.message)
                     }
                     console.warn('[Save] Full-write conflict detected, rebasing tracked local changes on latest server DB...')
