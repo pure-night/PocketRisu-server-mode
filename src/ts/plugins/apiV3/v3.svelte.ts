@@ -788,7 +788,8 @@ const pluginPermissionGate = createPluginPermissionGate({
         if (isCoreRuntime()) {
             return Promise.reject(new Error(`Plugin permission "${permission}" for ${pluginName} must be granted on a device first`))
         }
-        return alertConfirm(pluginPermissionConsent(permission).replace("{}", pluginName))
+        // The answer is remembered, so a stray click beside the window must not deny.
+        return alertConfirm(pluginPermissionConsent(permission).replace("{}", pluginName), { persistent: true })
     },
     // Denials are remembered, so tell the user how to undo a misclick.
     // Awaited by the gate so the next queued permission dialog doesn't overwrite it.

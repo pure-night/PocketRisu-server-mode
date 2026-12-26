@@ -755,7 +755,7 @@
 
 <ShAlertDialog
     open={$alertStore.type === 'ask'}
-    closeOnOutsideClick={true}
+    closeOnOutsideClick={!$alertStore.persistent}
     onOpenChange={(v) => {
         if (!v && $alertStore.type === 'ask') {
             alertStore.set({ type: 'none', msg: 'no' })

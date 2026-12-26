@@ -32,6 +32,8 @@ export interface alertData{
     hideText?: boolean
     card?: { name: string, hasAssets: boolean }
     actions?: AlertAction[]
+    /** A click outside does not close it: only the buttons answer. */
+    persistent?: boolean
 }
 
 export interface NotifyOptions {
@@ -304,11 +306,12 @@ export async function alertSelectChar(){
     return get(alertStoreImported).msg
 }
 
-export async function alertConfirm(msg:string){
+export async function alertConfirm(msg:string, options:{ persistent?: boolean } = {}){
 
     alertStoreImported.set({
         'type': 'ask',
-        'msg': msg
+        'msg': msg,
+        'persistent': options.persistent,
     })
 
     await waitAlert()
