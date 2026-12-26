@@ -125,6 +125,23 @@ describe('NodeStorage.loadDatabase', () => {
         expect(paths(fetchMock)).not.toContain('/api/read')
     })
 
+    test('a save waiting for it takes only the changes, and gives up once when no answer comes', async () => {
+        await storageFor(server({ db: 'first', etag: 'e1' })).loadDatabase()
+        await vi.runAllTimersAsync()
+        const fetchMock = server({ db: 'second', etag: 'e2' })
+        expect(text(await storageFor(fetchMock).loadDatabase({ saveDeadline: true }))).toBe('second')
+        expect(paths(fetchMock)).toEqual(['/api/db/sync'])
+
+        const silent = vi.fn(() => new Promise<Response>(() => {}))
+        const storage = storageFor(silent)
+        storage._lastDbEtag = 'held'
+        const failed = expect(storage.loadDatabase({ saveDeadline: true })).rejects.toMatchObject({ name: 'TimeoutError' })
+        await vi.runAllTimersAsync()
+        await failed
+        expect(paths(silent)).toEqual(['/api/db/sync'])
+        expect(storage._lastDbEtag).toBe('held')
+    })
+
     test('deletes the copy when the server rejects the login', async () => {
         stored.info = { etag: 'e1' }
         stored.data = new Uint8Array([1])

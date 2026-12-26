@@ -1241,7 +1241,7 @@ export async function saveDb() {
             return
         }
         try {
-            const serverBytes = await forageStorage.getItem('database/database.bin', { saveDeadline: true }) as unknown as Uint8Array
+            const serverBytes = await forageStorage.loadDatabase({ saveDeadline: true }) as unknown as Uint8Array
             const readEtag = forageStorage.getDbEtag()
             if (!serverBytes || serverBytes.length === 0 || readEtag !== writtenEtag) {
                 // Someone else wrote meanwhile (or the read did not match the
@@ -1327,7 +1327,7 @@ export async function saveDb() {
         // and the full-write fallback would pass x-if-match over the other
         // device's data (#114). triggerSave restores the patcher.
         try {
-            const latestData = await forageStorage.getItem('database/database.bin', { saveDeadline: true }) as unknown as Uint8Array
+            const latestData = await forageStorage.loadDatabase({ saveDeadline: true }) as unknown as Uint8Array
             // Nothing to merge onto: going on would leave the conflict etag
             // adopted without the server's data, as above.
             if (!latestData || latestData.length === 0) {

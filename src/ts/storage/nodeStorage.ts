@@ -794,39 +794,44 @@ export class NodeStorage{
     }
 
     /**
-     * database.bin for a page load: only the pieces that changed since the copy
+     * database.bin for a page load or a rebase: only the pieces that changed since the copy
      * this browser keeps (see dbCopy.ts), or the whole of it when that does not
      * work out.
      */
-    async loadDatabase(): Promise<Buffer> {
+    async loadDatabase(options?: { saveDeadline?: boolean }): Promise<Buffer> {
         if (!NodeStorage.coreMode && isDbCopySupported()) {
             // First, so a login the server rejects has deleted the copy by now.
             await this.checkAuth()
             try {
                 const copy = await indexedDbCopy.info().catch(() => null)
-                let data = copy ? await this.syncDatabase(copy).catch(() => null) : null
+                let data = copy ? await this.syncDatabase(copy, options).catch((error) => {
+                    if (isRequestTimeout(error)) throw error
+                    return null
+                }) : null
                 if (copy && !data) {
                     // The copy is of no use: drop it, and start a new one below.
                     await indexedDbCopy.clear().catch(() => {})
                 }
-                data ??= await this.syncDatabase(null)
+                data ??= await this.syncDatabase(null, options)
                 if (data) return data
             } catch (error) {
+                // A save waits for this (see SAVE_RESPONSE_BASE_MS): no second wait.
+                if (isRequestTimeout(error)) throw error
                 console.warn('[storage] database sync failed, downloading all of it:', error)
             }
         }
-        return await this.getItem('database/database.bin')
+        return await this.getItem('database/database.bin', options)
     }
 
-    private async syncDatabase(copy: DbCopyInfo | null): Promise<Buffer | null> {
+    private async syncDatabase(copy: DbCopyInfo | null, options?: { saveDeadline?: boolean }): Promise<Buffer | null> {
         const copyData = copy ? indexedDbCopy.data(copy).catch(() => null) : null
         const headers: Record<string, string> = { 'content-type': 'application/octet-stream' }
         if (copy) headers['if-none-match'] = copy.etag
-        const da = await this.authFetch('/api/db/sync', {
-            method: 'POST',
-            headers,
-            body: (copy?.hashes ?? new Uint8Array()) as BodyInit,
-        })
+        const hashes = copy?.hashes ?? new Uint8Array()
+        const init: RequestInit = { method: 'POST', headers, body: hashes as BodyInit }
+        const da = options?.saveDeadline
+            ? await this.authFetchForSave('/api/db/sync', init, hashes.byteLength)
+            : await this.authFetch('/api/db/sync', init)
         const etag = da.headers.get('x-db-etag')
         if (da.status === 304 && copy) {
             const data = await copyData
@@ -836,8 +841,8 @@ export class NodeStorage{
         }
         if (da.status !== 200 || !etag) return null
         const body = new Uint8Array(await da.arrayBuffer())
-        const { hashes, lengths, data } = assembleDatabase(body, copy, await copyData)
-        const info: DbCopyInfo = { etag, hashes, lengths, size: data.byteLength }
+        const { data, ...pieces } = assembleDatabase(body, copy, await copyData)
+        const info: DbCopyInfo = { etag, ...pieces, size: data.byteLength }
         setTimeout(() => {
             // The login may have been rejected since.
             if (!this.authChecked) return

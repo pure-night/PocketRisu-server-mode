@@ -18,9 +18,9 @@ export class AutoStorage{
     async getItem(key:string, options?: { saveDeadline?: boolean }):Promise<Buffer> {
         return await this.realStorage.getItem(key, options)
     }
-    /** database.bin for a page load (see NodeStorage). */
-    async loadDatabase():Promise<Buffer> {
-        return await this.realStorage.loadDatabase()
+    /** database.bin for a page load or a rebase (see NodeStorage). */
+    async loadDatabase(options?: { saveDeadline?: boolean }):Promise<Buffer> {
+        return await this.realStorage.loadDatabase(options)
     }
     async keys(prefix: string = ''):Promise<string[]>{
         await this.Init()
