@@ -104,6 +104,7 @@ export class AutoStorage{
 
     // ── Bulk asset operations ──────────────────────────────────────────────────
     async getItems(keys: string[]) { return this.realStorage.getItems(keys) }
+    async getChangedText(key: string, held: string) { return this.realStorage.getChangedText(key, held) }
     async setItems(entries: {key: string, value: Uint8Array}[]) { return this.realStorage.setItems(entries) }
 
     // ── Plugin storage (server kv, per key) ───────────────────────────────────

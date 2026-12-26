@@ -1,13 +1,12 @@
 import type { Chat } from './database.svelte'
-import { messageFingerprints, prefixFingerprint } from './chatFingerprint'
+import { messageFingerprint, messageFingerprints, prefixFingerprint } from './chatFingerprint'
 
 // Chat delta sync — transfer only what changed.
 //
 // Loading: the browser keeps a copy of recently opened chats in IndexedDB.
-// Opening one sends fingerprints of the copy's first messages, for all of
-// them and for ever shorter beginnings; the server returns only the messages
-// after the longest one its own chat begins with, otherwise the whole chat.
-// So an edited, deleted or rerolled message costs what follows it.
+// Opening one sends the fingerprint of each message and field of the copy; the
+// server returns the chat with those left out, wherever they are, so an edit
+// by the user or a plugin costs that message only.
 //
 // Saving: the messages the server held after the last sync are remembered as
 // fingerprints (memory only). A save sends only the messages after the
@@ -23,8 +22,28 @@ import { messageFingerprints, prefixFingerprint } from './chatFingerprint'
 /** The first `count` messages of a chat, by fingerprint. */
 export interface ChatBase { count: number, fp: string }
 
+/** The browser's copy of a chat, with the fingerprints that name its parts. */
+export interface HeldChat { chat: Chat, fingerprints: string[], fields: Record<string, string> }
+
+function heldChat(chat: Chat): HeldChat {
+    const { message, ...rest } = chat
+    return {
+        chat,
+        fingerprints: messageFingerprints(message),
+        fields: Object.fromEntries(Object.entries(rest).map(([key, value]) => [key, messageFingerprint(value)])),
+    }
+}
+
+/** Puts a sync answer (server/node/chat-sync.cjs) together; throws when it is not the server's chat. */
+export function assembleChat(copy: HeldChat, answer: { fields: Record<string, unknown>, same: string[], messages: unknown[], fp: string }): Chat {
+    const message = answer.messages.flatMap((entry) => Array.isArray(entry) ? copy.chat.message.slice(entry[0], entry[0] + entry[1]) : [entry])
+    if (prefixFingerprint(messageFingerprints(message), message.length) !== answer.fp) throw new Error('chat sync answer does not fit')
+    const same = Object.fromEntries(answer.same.map((key) => [key, (copy.chat as any)[key]]))
+    return { ...same, ...answer.fields, message } as Chat
+}
+
 export interface ChatDeltaTransport {
-    fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, bases: ChatBase[]): Promise<{ chat: any, deltaBase: number | null } | null>
+    fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, copy: HeldChat | null): Promise<{ chat: any } | null>
     saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: ChatBase | null): Promise<'ok' | 'base-mismatch'>
 }
 
@@ -34,19 +53,6 @@ export interface ChatCopyStore {
 }
 
 export const CACHE_MAX_ENTRIES = 60
-
-/**
- * Beginnings of a copy to offer, longest first: every one near the end, where
- * most changes are, then further apart (about 50 for 1000 messages).
- */
-export function chatBases(fingerprints: string[]): ChatBase[] {
-    const bases: ChatBase[] = []
-    const total = fingerprints.length
-    for (let count = total; count > 0; count -= Math.max(1, Math.floor((total - count) / 8))) {
-        bases.push({ count, fp: prefixFingerprint(fingerprints, count) })
-    }
-    return bases
-}
 
 function chatCopyKey(chaId: string, chatId: string) {
     return `${chaId}|${chatId}`
@@ -68,19 +74,11 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
         } catch {
             copy = null
         }
-        const copyFingerprints = copy ? messageFingerprints(copy.message) : []
-
-        const result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, chatBases(copyFingerprints))
+        const result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, copy && heldChat(copy))
         if (!result) return null
 
-        let full: Chat = result.chat
-        let fingerprints: string[]
-        if (result.deltaBase !== null && copy) {
-            full = { ...result.chat, message: copy.message.slice(0, result.deltaBase).concat(result.chat.message) }
-            fingerprints = copyFingerprints.slice(0, result.deltaBase).concat(messageFingerprints(result.chat.message))
-        } else {
-            fingerprints = messageFingerprints(full.message ?? [])
-        }
+        const full: Chat = result.chat
+        const fingerprints = messageFingerprints(full.message ?? [])
         serverFingerprints.set(key, fingerprints)
 
         if ((full.message?.length ?? 0) > 0) {

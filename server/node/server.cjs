@@ -2256,6 +2256,8 @@ async function whenSessionWritesIdle(onIdle) {
 const { createCoreHost } = require('./core-host.cjs');
 const { createCoreLauncher } = require('./core-launcher.cjs');
 const { createImageView, isForViewing } = require('./image-view.cjs');
+const { encodeTextPatch } = require('./textPatch.cjs');
+const { encodeChatSync } = require('./chat-sync.cjs');
 let coreHost = null;
 let coreLauncher = null;
 
@@ -4562,6 +4564,23 @@ app.post('/api/db/sync', async (req, res, next) => {
     }
 });
 
+// One plugin value again, for a page that has an older version of it: the body
+// is the hashes of that version's pieces (see textPatch.cjs).
+app.post('/api/plugin-storage/patch', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        const { key, held } = req.body ?? {};
+        if (typeof key !== 'string' || !key.startsWith('plugin-storage/') || !Array.isArray(held)) {
+            return res.status(400).json({ error: 'key and held are required' });
+        }
+        const value = kvGet(key);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(value?.length ? encodeTextPatch(value.toString('utf-8'), held) : null);
+    } catch (error) {
+        next(error);
+    }
+});
+
 app.get('/api/read', async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
@@ -4612,6 +4631,9 @@ app.get('/api/read', async (req, res, next) => {
                 res.setHeader('x-db-etag', dbEtag);
             }
             res.setHeader('Content-Type', 'application/octet-stream');
+            // The client gives each of these its own address, so the browser
+            // can keep it and only ask whether it is still current.
+            if (key.startsWith('cache/')) res.setHeader('Cache-Control', 'private, no-cache');
             res.send(value);
         }
     } catch (error) {
@@ -6750,9 +6772,6 @@ function restoreColdStorageChat(chat) {
 // spliced onto the stored prefix. Anything that does not verify falls back
 // to a full transfer (GET) or a 409 the client answers with a full save
 // (POST) — the delta path never guesses. See chatFingerprint.cjs.
-// A GET may also name shorter prefixes of the same copy (x-chat-base-earlier:
-// "count:fp,..."), so one edited or rerolled message costs only the messages
-// from there on: the longest prefix that verifies is used.
 function readChatDeltaBase(req) {
     const countHeader = req.headers['x-chat-base-count'];
     const fp = req.headers['x-chat-base-fp'];
@@ -6763,41 +6782,31 @@ function readChatDeltaBase(req) {
 }
 
 function chatPrefixMatches(chat, base) {
-    return longestMatchingBase(chat, [base]) !== null;
-}
-
-function longestMatchingBase(chat, bases) {
-    const messages = Array.isArray(chat?.message) ? chat.message : [];
-    const usable = bases.filter((base) => base.count <= messages.length).sort((a, b) => b.count - a.count);
-    if (usable.length === 0) return null;
-    const fingerprints = messageFingerprints(messages.slice(0, usable[0].count));
-    return usable.find((base) => prefixFingerprint(fingerprints, base.count) === base.fp) ?? null;
-}
-
-function readChatDeltaBases(req) {
-    const base = readChatDeltaBase(req);
-    if (!base) return [];
-    const earlier = String(req.headers['x-chat-base-earlier'] ?? '').split(',').slice(0, 200).map((entry) => {
-        const [count, fp] = entry.split(':');
-        return { count: Number(count), fp };
-    });
-    return [base, ...earlier.filter(({ count, fp }) => Number.isInteger(count) && count >= 1 && fp)];
+    const messages = Array.isArray(chat?.message) ? chat.message : null;
+    if (!messages || base.count > messages.length) return false;
+    return prefixFingerprint(messageFingerprints(messages.slice(0, base.count)), base.count) === base.fp;
 }
 
 function sendChatContent(req, res, chat) {
     // The body depends on the base headers, so a cached response must never
     // be reused for a request with different ones.
-    res.setHeader('Vary', 'x-chat-base-count, x-chat-base-fp, x-chat-base-earlier');
+    res.setHeader('Vary', 'x-chat-base-count, x-chat-base-fp');
     res.setHeader('Content-Type', 'application/octet-stream');
-    const base = longestMatchingBase(chat, readChatDeltaBases(req));
-    if (base) {
+    if (req.method === 'POST') {
+        return res.send(Buffer.from(encodeRisuSaveLegacy(encodeChatSync(chat, req.body))));
+    }
+    const base = readChatDeltaBase(req);
+    if (base && chatPrefixMatches(chat, base)) {
         res.setHeader('x-chat-delta-base', String(base.count));
         return res.send(Buffer.from(encodeRisuSaveLegacy({ ...chat, message: chat.message.slice(base.count) })));
     }
     return res.send(Buffer.from(encodeRisuSaveLegacy(chat)));
 }
 
-app.get('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
+app.get('/api/chat-content/:chaId/:chatIndex', readChatContent);
+app.post('/api/chat-content/:chaId/:chatIndex/sync', readChatContent);
+
+async function readChatContent(req, res, next) {
     if (!await checkAuth(req, res)) { return; }
     try {
         const chaId = req.params.chaId;
@@ -6839,7 +6848,7 @@ app.get('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {
     } catch (error) {
         next(error);
     }
-});
+}
 
 // POST /api/chat-content/:chaId/:chatIndex — save chat content to server
 app.post('/api/chat-content/:chaId/:chatIndex', async (req, res, next) => {

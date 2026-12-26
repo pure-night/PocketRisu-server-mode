@@ -158,25 +158,26 @@ export async function invalidateKeys(keys: string[]): Promise<void> {
             knownHashes.delete(key);
             continue;
         }
-        let data: Uint8Array | null = null;
+        let text: string | null = null;
         try {
-            data = await forageStorage.getItem(kvKeyFor(key));
+            const held = cache.get(key);
+            text = await forageStorage.getChangedText(kvKeyFor(key), held ? JSON.stringify(held.value) ?? "" : "");
         } catch (e) {
             console.warn(`[pluginStorage] re-read of "${key}" failed`, e);
             continue;
         }
         if (pendingOp(key)) continue;
-        if (!data || data.length === 0) {
+        if (!text) {
             cacheDelete(key);
             knownHashes.delete(key);
             index.delete(key);
             continue;
         }
-        const text = decoder.decode(data);
         try {
             const value = JSON.parse(text);
-            index.set(key, data.length);
-            cacheSet(key, value, data.length, contentHash(text));
+            const bytes = encoder.encode(text).length;
+            index.set(key, bytes);
+            cacheSet(key, value, bytes, contentHash(text));
         } catch (e) {
             console.warn(`[pluginStorage] unparseable value for "${key}" — treating as missing`, e);
             cacheDelete(key);

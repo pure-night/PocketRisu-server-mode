@@ -5,6 +5,7 @@ import { describe, test, expect, vi, beforeEach } from 'vitest'
 const kv = new Map<string, Uint8Array>()
 const calls: string[] = []
 const setValues: string[] = []
+const heldTexts: string[] = []
 const mockState = { setItemFails: 0, holdNextSet: null as Promise<void> | null, bulkFails: false }
 
 vi.mock('../globalApi.svelte', () => ({
@@ -23,6 +24,12 @@ vi.mock('../globalApi.svelte', () => ({
         async getItem(key: string) {
             calls.push('get:' + key)
             return kv.get(key) ?? null
+        },
+        async getChangedText(key: string, held: string) {
+            calls.push('changed:' + key)
+            heldTexts.push(held)
+            const value = kv.get(key)
+            return value?.length ? new TextDecoder().decode(value) : null
         },
         async getPluginStorageAll(onEntry: (key: string, text: string) => void) {
             calls.push('all')

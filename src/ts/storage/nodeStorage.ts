@@ -11,6 +11,9 @@ import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
 import type { PatchServerTimings } from "./saveMetrics"
 import { assembleDatabase, indexedDbCopy, isDbCopySupported, type DbCopyInfo, type PluginValues } from "./dbCopy"
+import { hash64 } from "./chatFingerprint"
+import { assembleChat, type HeldChat } from "./chatDeltaSync"
+import { applyTextPatch, splitText, type TextPatch } from "./textPatch"
 
 const AUTH_FETCH_TRANSIENT_MAX_RETRIES = 3
 const AUTH_FETCH_TRANSIENT_BASE_DELAY_MS = 500
@@ -28,6 +31,8 @@ const AUTH_REQUEST_TIMEOUT_MS = 30_000
 // Compressing and storing the browser's database copy waits until the page has
 // finished loading.
 const DB_COPY_SAVE_DELAY_MS = 10_000
+// Shorter plugin values are read whole: the list of pieces would cost as much.
+const TEXT_PATCH_MIN_CHARS = 8 * 1024
 // Long-term memory plugins can hold hundreds of MB; those are downloaded each time.
 const PLUGIN_COPY_MAX_CHARS = 64 * 1024 * 1024
 // The autosave requests (chat bodies, patch, full write, and the reads of a
@@ -774,7 +779,8 @@ export class NodeStorage{
         const init: RequestInit = { method: "GET", headers }
         const da = options?.saveDeadline
             ? await this.authFetchForSave('/api/read', init, 0)
-            : await this.authFetch('/api/read', init)
+            // An address of its own lets the browser keep the file (see the server).
+            : await this.authFetch(key.startsWith('cache/') ? `/api/read?of=${hash64(key)}` : '/api/read', init)
         if(da.status < 200 || da.status >= 300){
             throw await this.storageRequestError('getItem', da)
         }
@@ -793,6 +799,27 @@ export class NodeStorage{
         }
 
         return data
+    }
+
+    /** A plugin storage value this page has an older text of; null when it is gone. */
+    async getChangedText(key: string, held: string): Promise<string | null> {
+        if (!NodeStorage.coreMode && held.length >= TEXT_PATCH_MIN_CHARS) {
+            try {
+                const pieces = splitText(held)
+                const da = await this.authFetch('/api/plugin-storage/patch', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify({ key, held: pieces.map(hash64) }),
+                })
+                if (!da.ok) throw new Error(`plugin storage patch error: ${da.status}`)
+                const patch: TextPatch | null = await da.json()
+                return patch && applyTextPatch(pieces, patch)
+            } catch (error) {
+                console.warn(`[storage] reading only the change of "${key}" failed, reading all of it:`, error)
+            }
+        }
+        const data = await this.getItem(key)
+        return data?.length ? new TextDecoder().decode(data) : null
     }
 
     /**
@@ -1651,22 +1678,27 @@ export class NodeStorage{
      * answers with only the messages after it when the prefix verifies —
      * `deltaBase` is then set and `chat.message` holds just the rest.
      */
-    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, bases: { count: number, fp: string }[]): Promise<{ chat: any, deltaBase: number | null } | null> {
-        const headers: Record<string, string> = { 'x-chat-id': chatId }
-        if (bases.length > 0) {
-            const [longest, ...earlier] = bases
-            headers['x-chat-base-count'] = String(longest.count)
-            headers['x-chat-base-fp'] = longest.fp
-            if (earlier.length > 0) headers['x-chat-base-earlier'] = earlier.map(({ count, fp }) => `${count}:${fp}`).join(',')
+    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, copy: HeldChat | null): Promise<{ chat: any } | null> {
+        const url = `/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`
+        if (copy) {
+            try {
+                const da = await this.authFetchGetWithFirstByteTimeout(`${url}/sync`, {
+                    method: 'POST',
+                    headers: { 'x-chat-id': chatId, 'content-type': 'application/json' },
+                    body: JSON.stringify({ messages: copy.fingerprints.map((fp) => fp.slice(0, 8)).join(''), fields: copy.fields }),
+                })
+                if (da.status === 404) return null
+                if (da.status < 200 || da.status >= 300) throw new Error(`chat sync error: ${da.status}`)
+                const answer = await decodeRisuSave(new Uint8Array(await da.arrayBuffer()))
+                return { chat: normalizeChat(assembleChat(copy, answer)) }
+            } catch (error) {
+                console.warn('[storage] loading only the change of a chat failed, loading all of it:', error)
+            }
         }
-        const da = await this.authFetchGetWithFirstByteTimeout(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, { headers })
+        const da = await this.authFetchGetWithFirstByteTimeout(url, { headers: { 'x-chat-id': chatId } })
         if (da.status === 404) return null
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
-        const deltaHeader = da.headers.get('x-chat-delta-base')
-        const deltaBase = deltaHeader === null ? null : Number(deltaHeader)
-        if (deltaBase !== null && !bases.some(({ count }) => count === deltaBase)) throw new Error(`fetchChatContent error: unknown base ${deltaHeader}`)
-        const buffer = new Uint8Array(await da.arrayBuffer())
-        return { chat: normalizeChat(await decodeRisuSave(buffer)), deltaBase }
+        return { chat: normalizeChat(await decodeRisuSave(new Uint8Array(await da.arrayBuffer()))) }
     }
 
     /**

@@ -1,6 +1,9 @@
 import { describe, expect, test, vi } from 'vitest'
-import { chatBases, createChatDeltaSync, type ChatCopyStore, type ChatDeltaTransport } from './chatDeltaSync'
+import { assembleChat, createChatDeltaSync, type ChatCopyStore, type ChatDeltaTransport } from './chatDeltaSync'
 import { messageFingerprints, prefixFingerprint } from './chatFingerprint'
+import { createRequire } from 'node:module'
+
+const { encodeChatSync } = createRequire(import.meta.url)('../../../server/node/chat-sync.cjs')
 
 const msg = (i: number, data = `message ${i}`) => ({ role: (i % 2 ? 'char' : 'user') as 'char' | 'user', data, chatId: `m${i}`, time: i })
 const chatOf = (n: number, extra: Record<string, unknown> = {}) => ({ id: 'chat', name: 'Chat', note: '', localLore: [], fmIndex: -1, message: Array.from({ length: n }, (_, i) => msg(i)), ...extra }) as any
@@ -8,13 +11,15 @@ const chatOf = (n: number, extra: Record<string, unknown> = {}) => ({ id: 'chat'
 // A fake server holding one chat that verifies prefixes exactly like server.cjs.
 function fakeServer(initial: any) {
     let stored = structuredClone(initial)
+    const answers: any[] = []
     const matches = (base: { count: number, fp: string }) =>
         base.count <= stored.message.length && prefixFingerprint(messageFingerprints(stored.message.slice(0, base.count)), base.count) === base.fp
     const transport: ChatDeltaTransport = {
-        fetchChatContentDelta: vi.fn(async (_a, _i, _c, bases) => {
-            const base = bases.find(matches)
-            if (base) return { chat: structuredClone({ ...stored, message: stored.message.slice(base.count) }), deltaBase: base.count }
-            return { chat: structuredClone(stored), deltaBase: null }
+        fetchChatContentDelta: vi.fn(async (_a, _i, _c, copy) => {
+            if (!copy) return { chat: structuredClone(stored) }
+            const answer = structuredClone(encodeChatSync(stored, { messages: copy.fingerprints.map((fp) => fp.slice(0, 8)).join(''), fields: copy.fields }))
+            answers.push(answer)
+            return { chat: assembleChat(copy, answer) }
         }),
         saveChatContentDelta: vi.fn(async (_a, _i, _c, chat, base) => {
             const body = structuredClone(chat)
@@ -26,7 +31,7 @@ function fakeServer(initial: any) {
             return 'ok' as const
         }),
     }
-    return { transport, get stored() { return stored }, set stored(v) { stored = v } }
+    return { transport, answers, get stored() { return stored }, set stored(v) { stored = v } }
 }
 
 function memoryCopies(): ChatCopyStore & { map: Map<string, any> } {
@@ -43,7 +48,7 @@ describe('chat delta sync — loading', () => {
         const sync = createChatDeltaSync(server.transport, copies)
         const chat = await sync.fetchChat('char', 0, 'chat')
         expect(chat).toEqual(server.stored)
-        expect((server.transport.fetchChatContentDelta as any).mock.calls[0][3]).toEqual([])
+        expect((server.transport.fetchChatContentDelta as any).mock.calls[0][3]).toBeNull()
         await settle()
         expect(copies.map.get('char|chat')).toEqual(server.stored)
     })
@@ -55,44 +60,55 @@ describe('chat delta sync — loading', () => {
         await sync.fetchChat('char', 0, 'chat'); await settle()
         server.stored = { ...server.stored, note: 'changed note', message: [...server.stored.message, msg(60), msg(61)] }
         const fetched = await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat')
-        const lastCall = (server.transport.fetchChatContentDelta as any).mock.results.at(-1).value
-        expect((await lastCall).deltaBase).toBe(60)
-        expect((await lastCall).chat.message).toHaveLength(2)
+        const answer = server.answers.at(-1)
+        expect(answer.messages).toEqual([[0, 60], msg(60), msg(61)])
+        expect(answer.fields).toEqual({ note: 'changed note' })
         expect(fetched).toEqual(server.stored)
     })
 
     test.each<[string, (messages: any[]) => void, number]>([
         ['last message rerolled', (m) => { m[59] = msg(59, 'rerolled') }, 1],
-        ['last two removed, one added', (m) => { m.splice(58, 2, msg(70)) }, 1],
         ['last message removed', (m) => { m.pop() }, 0],
-        ['older message edited', (m) => { m[40] = msg(40, 'edited') }, 22],
-        ['message inserted', (m) => { m.splice(57, 0, msg(80)) }, 4],
-        ['first message edited', (m) => { m[0] = msg(0, 'edited') }, 60],
-    ])('%s: only what follows is received', async (_name, change, atMost) => {
-        const server = fakeServer(chatOf(60))
+        ['older messages edited', (m) => { m[0] = msg(0, 'edited'); m[40] = msg(40, 'edited') }, 2],
+        ['message inserted', (m) => { m.splice(20, 0, msg(80)) }, 1],
+        ['order changed', (m) => { m.reverse() }, 0],
+        ['message repeated', (m) => { m.push({ ...m[3] }) }, 1],
+        ['everything removed', (m) => { m.length = 0 }, 0],
+    ])('%s: only that is received', async (_name, change, received) => {
+        const server = fakeServer(chatOf(60, { scriptstate: { $hp: 1 }, localLore: [{ key: 'a' }] }))
         const copies = memoryCopies()
         await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat'); await settle()
         change(server.stored.message)
         const sync = createChatDeltaSync(server.transport, copies)
         const fetched = await sync.fetchChat('char', 0, 'chat')
         expect(fetched).toEqual(server.stored)
-        const received = (await (server.transport.fetchChatContentDelta as any).mock.results.at(-1).value).chat.message.length
-        expect(received).toBeLessThanOrEqual(atMost)
-        // The new copy and what a save compares with are the assembled chat.
+        expect(new Set(fetched!.message).size).toBe(fetched!.message.length)
+        const answer = server.answers.at(-1)
+        expect(answer.messages.filter((entry: unknown) => !Array.isArray(entry))).toHaveLength(received)
+        expect(answer.fields).toEqual({})
         await settle()
+        if (fetched!.message.length === 0) return
+        // The new copy and what a save compares with are the assembled chat.
         expect(copies.map.get('char|chat')).toEqual(server.stored)
         await sync.saveChat('char', 0, 'chat', { ...structuredClone(fetched)!, message: [...fetched!.message, msg(99)] })
         expect((server.transport.saveChatContentDelta as any).mock.calls.at(-1)[4].count).toBe(fetched!.message.length)
     })
 
-    test('the offered beginnings stay few and close to any change', () => {
-        for (const total of [1, 2, 9, 60, 1000, 5000]) {
-            const counts = chatBases(messageFingerprints(chatOf(total).message)).map((base) => base.count)
-            expect(counts[0]).toBe(total)
-            expect(counts.length).toBeLessThan(80)
-            counts.slice(1).forEach((count, i) => expect(counts[i] - count).toBeLessThanOrEqual(Math.max(1, (total - count) / 8)))
-        }
-        expect(chatBases([])).toEqual([])
+    test('a field changed, added or removed on the server', async () => {
+        const server = fakeServer(chatOf(3, { scriptstate: { $hp: 1 }, hypaV3Data: { summaries: [1] } }))
+        const copies = memoryCopies()
+        await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat'); await settle()
+        const { hypaV3Data: _gone, ...rest } = server.stored
+        server.stored = { ...rest, scriptstate: { $hp: 2 }, folderId: null }
+        expect(await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat')).toEqual(server.stored)
+    })
+
+    test('an answer that does not add up to the chat on the server is refused', () => {
+        const chat = chatOf(3)
+        const copy = { chat, fingerprints: messageFingerprints(chat.message), fields: {} }
+        const answer = encodeChatSync(chat, { messages: copy.fingerprints.map((fp) => fp.slice(0, 8)).join('') })
+        expect(assembleChat(copy, answer).message).toEqual(chat.message)
+        expect(() => assembleChat({ ...copy, chat: chatOf(2) }, answer)).toThrow('does not fit')
     })
 
     test('a broken local store never blocks loading', async () => {

@@ -69,16 +69,29 @@ describe('chat delta sync', () => {
     expect(chat.note).toEqual(full.note)
   })
 
-  test('a GET that names shorter prefixes gets the messages after the longest one that verifies', async () => {
+  test('sync sends only the messages and fields the copy does not have', async () => {
     const { chat: full } = await get()
-    const edited = full.message.map((m: any, i: number) => (i === 38 ? { ...m, data: 'rerolled since' } : m))
-    const earlier = [39, 38, 36, 20].map((count) => `${count}:${base(edited, count)['x-chat-base-fp']}`).join(',')
-    const { chat, delta } = await get({ ...base(edited, 40), 'x-chat-base-earlier': earlier })
-    expect(delta).toBe('38')
-    expect(chat.message).toEqual(full.message.slice(38))
-    const none = await get({ ...base(edited, 40), 'x-chat-base-earlier': `39:bad,,x:y,-1:z,${'9'.repeat(30)}:q` })
-    expect(none.delta).toBeNull()
-    expect(none.chat.message).toHaveLength(50)
+    const { message, ...rest } = full
+    const sync = async (messages: any[], fields: Record<string, unknown>) => {
+      const res = await client.fetch(`${URL_}/sync`, {
+        method: 'POST',
+        headers: { 'x-chat-id': CHAT, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          messages: fp.messageFingerprints(messages).map((f: string) => f.slice(0, 8)).join(''),
+          fields: Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, fp.messageFingerprint(v)])),
+        }),
+      })
+      expect(res.status).toBe(200)
+      return await utils.decodeRisuSave(Buffer.from(await res.arrayBuffer())) as any
+    }
+    const same = await sync(message, rest)
+    expect(same.messages).toEqual([[0, 50]])
+    expect(same.fields).toEqual({})
+    const edited = message.map((m: any, i: number) => (i === 5 ? { ...m, data: 'older' } : m))
+    const one = await sync(edited, { ...rest, note: 'older' })
+    expect(one.messages).toEqual([[0, 5], message[5], [6, 44]])
+    expect(one.fields).toEqual({ note: rest.note })
+    expect(one.fp).toBe(fp.prefixFingerprint(fp.messageFingerprints(message), 50))
   })
 
   test('a GET with a wrong or too long base falls back to the full chat', async () => {
