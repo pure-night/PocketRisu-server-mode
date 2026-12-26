@@ -114,6 +114,10 @@ const USE_REPORT_INTERVAL_MS = 5 * 60_000
 const USE_EVENTS = ['pointerdown', 'keydown', 'wheel'] as const
 const SSE_RECONNECT_DELAY_MS = 3_000
 const SSE_STALE_AFTER_MS = 20_000
+// The server writes a heartbeat every 20 s, so this long means two were missed.
+const SSE_DEAD_AFTER_MS = 45_000
+// A send or stop is broadcast at once, so silence after it means a dead connection.
+const SSE_REPLY_WITHIN_MS = 3_000
 const TEMP_STREAM_PREFIX = '__core_stream__'
 // jobId -> streaming text received so far (server sends deltas on top of it)
 const streamTexts = new Map<string, string>()
@@ -1242,6 +1246,19 @@ function closeEventStream(): void {
     sseActive = false
 }
 
+// A mobile connection can die without closing. Reconnecting also reads the
+// server's status, which reloads chats whose changes were missed.
+function reconnectIfSilentSince(time: number): void {
+    if (!started || !sseActive || lastSseActivityAt >= time) return
+    if (document.visibilityState !== 'visible') return
+    closeEventStream()
+    void connectEventStream()
+}
+
+function expectEventSince(time: number): void {
+    setTimeout(() => reconnectIfSilentSince(time), SSE_REPLY_WITHIN_MS)
+}
+
 function scheduleSseReconnect(): void {
     if (!started || sseReconnectTimer !== null) return
     sseReconnectTimer = setTimeout(() => {
@@ -1681,6 +1698,7 @@ export async function send(
         if (wasPending) pendingSendChatIds.add(chatId)
     }
     ensureEditBaseline(chaId, chatId)
+    const sentAt = Date.now()
     let res: Response
     try {
         res = await fetch('/api/core/send', {
@@ -1703,6 +1721,7 @@ export async function send(
         throw new Error(body?.error || `Core send failed (${res.status})`)
     }
     const jobId = body.jobId
+    expectEventSince(sentAt)
     if (waitForTrigger && mode === 'trigger') {
         // A following pipe command may read variables set by this trigger.
         await syncChatFromServer(chaId, chatId)
@@ -1859,6 +1878,7 @@ export async function dismissBatch(jobId: string): Promise<void> {
 }
 
 export async function stop(chatId: string): Promise<void> {
+    const sentAt = Date.now()
     let res: Response
     try {
         res = await fetch('/api/core/stop', {
@@ -1887,6 +1907,7 @@ export async function stop(chatId: string): Promise<void> {
         const body = await res.json().catch(() => ({}))
         throw new Error(body?.error || `Core stop failed (${res.status})`)
     }
+    expectEventSince(sentAt)
 }
 
 // The server reloads its core page when no client has been used for hours.
@@ -1926,6 +1947,7 @@ export function startCoreClient(): void {
 
     void pollCoreStatus()
     statusTimer = setInterval(() => {
+        reconnectIfSilentSince(Date.now() - SSE_DEAD_AFTER_MS)
         void pollCoreStatus()
     }, STATUS_POLL_INTERVAL_MS)
 

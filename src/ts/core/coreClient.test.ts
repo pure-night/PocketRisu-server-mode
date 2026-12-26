@@ -15,6 +15,7 @@ import {
     sendTrigger,
     translateBody,
     startCoreClient,
+    stop,
     stopCoreClient,
     syncActiveChatEmotion,
     useServerTriggers,
@@ -1169,4 +1170,56 @@ test('a page that comes back to a sleeping core stays covered until the core is 
 
     await pollCoreStatus({ skipStreamStart: true })
     expect(mocks.overlay).toHaveBeenCalledTimes(1)
+})
+
+test('a silent event connection is replaced after a send or stop, and by the timer', async () => {
+    vi.useFakeTimers()
+    const streams: Array<{ controller: ReadableStreamDefaultController, signal: AbortSignal }> = []
+    let beat = false
+    const heartbeat = () => streams.at(-1)!.controller.enqueue(new TextEncoder().encode(': ping\n\n'))
+    mocks.flush.mockResolvedValue(true)
+    mocks.fetch.mockImplementation(async (url: string, init: RequestInit) => {
+        if (url.includes('/api/core/events')) {
+            let controller!: ReadableStreamDefaultController
+            const body = new ReadableStream({ start(c) { controller = c } })
+            streams.push({ controller, signal: init.signal! })
+            return new Response(body)
+        }
+        if (url.includes('/api/core/status')) return Response.json({ connected: true, jobs: [], chatChanges: [] })
+        if (beat) heartbeat()
+        return Response.json(url.includes('/api/core/send') ? { jobId: `silent-${mocks.fetch.mock.calls.length}` } : {})
+    })
+    try {
+        startCoreClient()
+        await vi.advanceTimersByTimeAsync(1_000)
+        expect(streams).toHaveLength(1)
+
+        // An event that arrives while sending proves that the connection works.
+        beat = true
+        await send('char', 'chat', 'hi')
+        await vi.advanceTimersByTimeAsync(4_000)
+        expect(streams).toHaveLength(1)
+
+        beat = false
+        await send('char', 'chat', 'hi')
+        await vi.advanceTimersByTimeAsync(4_000)
+        expect(streams).toHaveLength(2)
+        expect(streams[0].signal.aborted).toBe(true)
+
+        await stop('chat')
+        await vi.advanceTimersByTimeAsync(4_000)
+        expect(streams).toHaveLength(3)
+
+        // Regular heartbeats keep the connection; two missed ones replace it.
+        for (let i = 0; i < 6; i++) {
+            await vi.advanceTimersByTimeAsync(20_000)
+            heartbeat()
+        }
+        expect(streams).toHaveLength(3)
+        await vi.advanceTimersByTimeAsync(76_000)
+        expect(streams).toHaveLength(4)
+    } finally {
+        stopCoreClient()
+        vi.useRealTimers()
+    }
 })
