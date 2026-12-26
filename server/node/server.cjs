@@ -2255,6 +2255,7 @@ async function whenSessionWritesIdle(onIdle) {
 
 const { createCoreHost } = require('./core-host.cjs');
 const { createCoreLauncher } = require('./core-launcher.cjs');
+const { createImageView, isForViewing } = require('./image-view.cjs');
 let coreHost = null;
 let coreLauncher = null;
 
@@ -4186,6 +4187,7 @@ app.post('/api/session', async (req, res) => {
     const token = nodeCrypto.randomBytes(32).toString('hex')
     const expiresAt = Date.now() + 7 * 24 * 60 * 60 * 1000
     sessions.set(token, expiresAt)
+    if (coreHost.hasCoreKeyHeader(req)) coreSessionToken = token
     // Prune stale sessions (bounded by single-user usage, safe to do inline)
     for (const [t, exp] of sessions) {
         if (exp < Date.now()) sessions.delete(t)
@@ -4317,6 +4319,32 @@ async function generateThumbnail(buffer) {
     }
 }
 
+const imageView = createImageView({ logger })
+// Plugins run in the core and may draw an image to work on it.
+let coreSessionToken = null
+
+/**
+ * Sends a stored file. An image a page only shows goes out as a WebP when that
+ * is smaller; `version` names this content of `key`.
+ */
+async function sendAssetFile(req, res, key, version, binary, contentType) {
+    const forViewing = isForViewing(req) && parseSessionCookie(req) !== coreSessionToken
+    const webp = forViewing ? await imageView.get(`${key}\0${version}`, binary) : null
+    res.set({
+        'Content-Type': webp ? 'image/webp' : contentType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'ETag': webp ? `"view-${version}"` : `"${version}"`,
+    })
+    // One address, two answers: a download must not get the page's copy.
+    res.vary('Sec-Fetch-Dest')
+    return res.send(webp ?? binary)
+}
+
+function hasCurrentAsset(req, version) {
+    const held = req.headers['if-none-match']
+    return held === `"${version}"` || (held === `"view-${version}"` && isForViewing(req))
+}
+
 app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
     try {
         const key = Buffer.from(req.params.hexKey, 'hex').toString('utf-8')
@@ -4325,16 +4353,11 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
             const id = key.slice('inlay/'.length)
             const file = await readInlayFile(id)
             if (file) {
-                const etag = `"${Math.floor(file.mtimeMs)}"`
-                if (req.headers['if-none-match'] === etag) {
-                    return res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable').end()
+                const version = Math.floor(file.mtimeMs)
+                if (hasCurrentAsset(req, version)) {
+                    return res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable').vary('Sec-Fetch-Dest').end()
                 }
-                res.set({
-                    'Content-Type': file.mime,
-                    'Cache-Control': 'public, max-age=31536000, immutable',
-                    'ETag': etag,
-                })
-                return res.send(file.buffer)
+                return await sendAssetFile(req, res, key, version, file.buffer, file.mime)
             }
             return res.status(404).set('Cache-Control', 'no-store').end()
         }
@@ -4368,9 +4391,11 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
         // ?thumb=1: a small copy for icons (sidebar avatars). Full-size
         // originals at 56px cost a phone ~100MB of decoded images.
         const thumb = req.query.thumb === '1'
-        const etag = thumb ? `"thumb-${updatedAt}"` : `"${updatedAt}"`
-        if (req.headers['if-none-match'] === etag) {
-            return res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable').end()
+        const etag = `"thumb-${updatedAt}"`
+        if (thumb ? req.headers['if-none-match'] === etag : hasCurrentAsset(req, updatedAt)) {
+            res.status(304).set('Cache-Control', 'public, max-age=31536000, immutable')
+            if (!thumb) res.vary('Sec-Fetch-Dest')
+            return res.end()
         }
 
         const data = kvGet(key)
@@ -4388,12 +4413,7 @@ app.get('/api/asset/:hexKey', sessionAuthMiddleware, async (req, res) => {
                 return res.send(small)
             }
         }
-        res.set({
-            'Content-Type': contentType,
-            'Cache-Control': 'public, max-age=31536000, immutable',
-            'ETag': etag,
-        })
-        res.send(binary)
+        await sendAssetFile(req, res, key, updatedAt, binary, contentType)
     } catch (error) {
         logger.error('[Asset] Failed to serve asset:', error);
         res.status(500).end()
