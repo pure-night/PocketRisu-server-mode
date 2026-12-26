@@ -1533,10 +1533,12 @@ export async function runLuaEditTrigger<T extends string|OpenAIChat[]>(char:char
     try {
         let data = content
 
-        const triggers = char.triggerscript.map((v) => {
-            v.lowLevelAccess = false
-            return v
-        }).concat(getModuleTriggers())
+        // Copies: these are the stored character's triggers, and a value written
+        // onto them is saved and synced.
+        const triggers = char.triggerscript.map<triggerscript>((v) => ({
+            ...v,
+            lowLevelAccess: false,
+        })).concat(getModuleTriggers())
     
         for(let trigger of triggers){
             if(trigger?.effect?.[0]?.type === 'triggerlua'){
