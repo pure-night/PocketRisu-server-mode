@@ -10,6 +10,7 @@ import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
 import type { PatchServerTimings } from "./saveMetrics"
+import { assembleDatabase, indexedDbCopy, isDbCopySupported, type DbCopyInfo } from "./dbCopy"
 
 const AUTH_FETCH_TRANSIENT_MAX_RETRIES = 3
 const AUTH_FETCH_TRANSIENT_BASE_DELAY_MS = 500
@@ -24,6 +25,9 @@ const RISU_ACCOUNT_REQUEST_TIMEOUT_MS = 30_000
 // app, boot included. Each is cut off after this long, headers and body;
 // only the password prompt waits for the user without a limit.
 const AUTH_REQUEST_TIMEOUT_MS = 30_000
+// Compressing and storing the browser's database copy waits until the page has
+// finished loading.
+const DB_COPY_SAVE_DELAY_MS = 10_000
 // The autosave requests (chat bodies, patch, full write, and the reads of a
 // rebase). The save loop runs one save at a time, so one of them that never
 // answers (dropped phone link) would stop every later save (#114). Each is
@@ -788,6 +792,61 @@ export class NodeStorage{
 
         return data
     }
+
+    /**
+     * database.bin for a page load: only the pieces that changed since the copy
+     * this browser keeps (see dbCopy.ts), or the whole of it when that does not
+     * work out.
+     */
+    async loadDatabase(): Promise<Buffer> {
+        if (!NodeStorage.coreMode && isDbCopySupported()) {
+            // First, so a login the server rejects has deleted the copy by now.
+            await this.checkAuth()
+            try {
+                const copy = await indexedDbCopy.info().catch(() => null)
+                let data = copy ? await this.syncDatabase(copy).catch(() => null) : null
+                if (copy && !data) {
+                    // The copy is of no use: drop it, and start a new one below.
+                    await indexedDbCopy.clear().catch(() => {})
+                }
+                data ??= await this.syncDatabase(null)
+                if (data) return data
+            } catch (error) {
+                console.warn('[storage] database sync failed, downloading all of it:', error)
+            }
+        }
+        return await this.getItem('database/database.bin')
+    }
+
+    private async syncDatabase(copy: DbCopyInfo | null): Promise<Buffer | null> {
+        const copyData = copy ? indexedDbCopy.data(copy).catch(() => null) : null
+        const headers: Record<string, string> = { 'content-type': 'application/octet-stream' }
+        if (copy) headers['if-none-match'] = copy.etag
+        const da = await this.authFetch('/api/db/sync', {
+            method: 'POST',
+            headers,
+            body: (copy?.hashes ?? new Uint8Array()) as BodyInit,
+        })
+        const etag = da.headers.get('x-db-etag')
+        if (da.status === 304 && copy) {
+            const data = await copyData
+            if (!data) return null
+            this._lastDbEtag = copy.etag
+            return Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+        }
+        if (da.status !== 200 || !etag) return null
+        const body = new Uint8Array(await da.arrayBuffer())
+        const { hashes, lengths, data } = assembleDatabase(body, copy, await copyData)
+        const info: DbCopyInfo = { etag, hashes, lengths, size: data.byteLength }
+        setTimeout(() => {
+            // The login may have been rejected since.
+            if (!this.authChecked) return
+            indexedDbCopy.put(info, data).catch((error) => console.warn('[storage] database copy not stored:', error))
+        }, DB_COPY_SAVE_DELAY_MS)
+        this._lastDbEtag = etag
+        return Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+    }
+
     async keys(prefix: string = ''):Promise<string[]>{
         const headers: Record<string, string> = {
         }
@@ -851,6 +910,11 @@ export class NodeStorage{
 
             if (NodeStorage.coreMode && (data.status === 'unset' || data.status === 'incorrect')) {
                 throw new Error(`Core authentication failed: server returned '${data.status}'`)
+            }
+
+            if ((data.status === 'unset' || data.status === 'incorrect') && isDbCopySupported()) {
+                // Logged out: what this browser kept must not outlive the login.
+                await indexedDbCopy.clear().catch(() => {})
             }
 
             if(data.status === 'unset'){

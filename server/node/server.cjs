@@ -5,6 +5,7 @@ const https = require('https');
 const path = require('path');
 const net = require('net');
 const compression = require('compression');
+const { encodeDbSync } = require('./db-sync.cjs');
 const { messageFingerprints, prefixFingerprint } = require('./chatFingerprint.cjs');
 const htmlparser = require('node-html-parser');
 const { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync, unlinkSync, statSync } = require('fs');
@@ -4506,6 +4507,39 @@ app.post('/api/set_password', async (req, res) => {
     }
 })
 
+// The stripped database.bin a client loads, encoded.
+async function encodeClientDatabase() {
+    // Cold load runs under the storage queue so it cannot
+    // race a cold /api/patch (see loadDbCacheIfMissing). A
+    // warm cache is served directly without queueing, so a
+    // read can never re-activate a superseded manifest.
+    if (!dbCache[DB_HEX_KEY]) {
+        await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: true }));
+    }
+    return Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY]));
+}
+
+// The same database.bin /api/read serves, minus the pieces the client still
+// has from an earlier load. The body lists the hashes of those pieces; see
+// db-sync.cjs for the format.
+app.post('/api/db/sync', async (req, res, next) => {
+    if (!await checkAuth(req, res)) return;
+    try {
+        await flushPendingDb();
+        if (!kvSize('database/database.bin')) return res.status(404).json({ error: 'Database not found' });
+        const value = await encodeClientDatabase();
+        dbEtag = computeBufferEtag(value);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('x-db-etag', dbEtag);
+        if (req.headers['if-none-match'] === dbEtag) return res.status(304).end();
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.send(encodeDbSync(value, Buffer.isBuffer(req.body) ? req.body : null));
+    } catch (error) {
+        logger.error('[DbSync] Failed to read database.bin', error);
+        next(error);
+    }
+});
+
 app.get('/api/read', async (req, res, next) => {
     if(!await checkAuth(req, res)){
         return;
@@ -4542,14 +4576,7 @@ app.get('/api/read', async (req, res, next) => {
             // client gets stubs and descriptors only.
             if (key === 'database/database.bin') {
                 try {
-                    // Cold load runs under the storage queue so it cannot
-                    // race a cold /api/patch (see loadDbCacheIfMissing). A
-                    // warm cache is served directly without queueing, so a
-                    // read can never re-activate a superseded manifest.
-                    if (!dbCache[filePath]) {
-                        await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: true }));
-                    }
-                    value = Buffer.from(encodeRisuSaveLegacy(dbCache[filePath]));
+                    value = await encodeClientDatabase();
                 } catch (e) {
                     // Log the Error itself (not just e.message) so logger.*
                     // tags it and the Express middleware won't re-log after next().

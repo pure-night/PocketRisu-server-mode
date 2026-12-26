@@ -19,18 +19,19 @@ const MAX_SIZE = 65536;       // forced cut here — bounds worst-case chunk siz
 const MASK = 0x3fff;          // ~16KB average chunk (14 one-bits)
 
 // Split a buffer into ordered content-addressed chunks. Reassembling
-// chunks[].data in order reproduces the input exactly.
-function cdcSplit(buf) {
+// chunks[].data in order reproduces the input exactly. The kv store always uses
+// the default sizes; changing them there would undo its dedup.
+function cdcSplit(buf, { minSize = MIN_SIZE, maxSize = MAX_SIZE, mask = MASK } = {}) {
     const chunks = [];
     const len = buf.length;
     let start = 0;
     while (start < len) {
-        const end = Math.min(start + MAX_SIZE, len);
+        const end = Math.min(start + maxSize, len);
         let cut = end;
         let h = 0;
-        for (let i = Math.min(start + MIN_SIZE, len); i < end; i++) {
+        for (let i = Math.min(start + minSize, len); i < end; i++) {
             h = ((h << 1) + GEAR[buf[i]]) >>> 0;
-            if ((h & MASK) === 0) { cut = i + 1; break; }
+            if ((h & mask) === 0) { cut = i + 1; break; }
         }
         const data = buf.subarray(start, cut);
         const hash = crypto.createHash('sha256').update(data).digest('hex');
