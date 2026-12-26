@@ -2,9 +2,10 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import express from 'express'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { createServer, type Server } from 'node:http'
+import { createServer, get as httpGet, type IncomingMessage, type Server } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { createGunzip } from 'node:zlib'
 import { WebSocket } from 'ws'
 import pkg from './core-host.cjs'
 
@@ -1136,5 +1137,30 @@ it('stops the core once everything has ended for a while, and the next page star
         coreWs?.terminate()
         server.closeAllConnections()
         await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+})
+
+it('events are gzipped for a client that takes it, each arriving at once', async () => {
+    for (const encoding of ['gzip', 'identity']) {
+        const response = await new Promise<IncomingMessage>((resolve, reject) => {
+            httpGet(`${base}/events`, { headers: { 'accept-encoding': encoding } }, resolve).on('error', reject)
+        })
+        try {
+            expect(response.headers['content-encoding']).toBe(encoding === 'gzip' ? 'gzip' : undefined)
+            let wire = 0
+            let text = ''
+            const body = encoding === 'gzip' ? response.pipe(createGunzip()) : response
+            response.on('data', (chunk) => { wire += chunk.length })
+            body.on('data', (chunk) => { text += String(chunk) })
+            await vi.waitFor(() => expect(text).toContain(': connected'))
+            const patch = [{ op: 'replace', path: '/a', value: 'word '.repeat(5000) }]
+            host.broadcastDbEvent({ type: 'db-patch', etag: 'e', patch }, 'elsewhere')
+            await vi.waitFor(() => expect(text).toContain('"etag":"e"'))
+            await vi.waitFor(() => expect(text.endsWith('\n\n')).toBe(true))
+            expect(JSON.parse(text.split('data: ').at(-1)!).patch).toEqual(patch)
+            expect(wire < 2000).toBe(encoding === 'gzip')
+        } finally {
+            response.destroy()
+        }
     }
 })

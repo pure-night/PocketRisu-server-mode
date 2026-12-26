@@ -3,6 +3,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const express = require('express');
 const { WebSocketServer } = require('ws');
 const { streamUpdate } = require('./core-stream.cjs');
@@ -575,6 +576,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     loadPersistedEmotions();
     loadPersistedBatches();
     const sseClients = new Set();       // connected SSE response streams
+    const sseGzip = new WeakMap();      // response -> its compressor, when the client takes gzip
     let ssePingTimer = null;
     const pendingPreviews = new Map();  // requestId -> { resolve, reject, timer }
     const pendingPermissions = new Map(); // key -> { key, pluginName, permission, at }
@@ -706,8 +708,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         ssePingTimer = setInterval(() => {
             for (const res of Array.from(sseClients)) {
                 try {
-                    res.write(': ping\n\n');
-                    res.flush?.();
+                    writeSse(res, ': ping\n\n');
                 } catch {
                     removeSseClient(res);
                 }
@@ -715,11 +716,32 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         }, SSE_PING_INTERVAL_MS);
     }
 
+    // Events are compressed as one stream, each flushed so it arrives at once.
+    function compressSse(req, res) {
+        if (!/\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''))) return;
+        res.setHeader('Content-Encoding', 'gzip');
+        const gzip = zlib.createGzip();
+        gzip.on('data', (chunk) => { if (!res.writableEnded && !res.destroyed) res.write(chunk); });
+        gzip.on('error', () => removeSseClient(res));
+        res.once('close', () => gzip.close());
+        sseGzip.set(res, gzip);
+    }
+
+    function writeSse(res, frame) {
+        const gzip = sseGzip.get(res);
+        if (gzip) {
+            gzip.write(frame);
+            gzip.flush(zlib.constants.Z_SYNC_FLUSH);
+            return;
+        }
+        res.write(frame);
+        res.flush?.();
+    }
+
     function writeSseEvent(res, payload) {
         const frame = `data: ${JSON.stringify(payload)}\n\n`;
         try {
-            res.write(frame);
-            res.flush?.();
+            writeSse(res, frame);
         } catch {
             removeSseClient(res);
         }
@@ -730,8 +752,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         const frame = `data: ${JSON.stringify(payload)}\n\n`;
         for (const res of Array.from(sseClients)) {
             try {
-                res.write(frame);
-                res.flush?.();
+                writeSse(res, frame);
             } catch {
                 removeSseClient(res);
             }
@@ -1748,13 +1769,13 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             res.setHeader('Cache-Control', 'no-cache, no-transform');
             res.setHeader('Connection', 'keep-alive');
             res.setHeader('X-Accel-Buffering', 'no');
+            compressSse(req, res);
             res.flushHeaders?.();
 
             sseClients.add(res);
             ensureSsePingTimer();
             try {
-                res.write(': connected\n\n');
-                res.flush?.();
+                writeSse(res, ': connected\n\n');
             } catch {
                 removeSseClient(res);
                 return;
