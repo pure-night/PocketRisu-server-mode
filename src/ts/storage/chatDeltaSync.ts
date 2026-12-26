@@ -1,12 +1,13 @@
 import type { Chat } from './database.svelte'
 import { messageFingerprints, prefixFingerprint } from './chatFingerprint'
 
-// Chat delta sync — transfer only what changed for long chats.
+// Chat delta sync — transfer only what changed.
 //
-// Loading: the browser keeps a copy of recently opened long chats in
-// IndexedDB. Opening one sends the copy's message count and prefix
-// fingerprint; the server returns only the messages after it when its own
-// first messages fingerprint the same, otherwise the whole chat as before.
+// Loading: the browser keeps a copy of recently opened chats in IndexedDB.
+// Opening one sends fingerprints of the copy's first messages, for all of
+// them and for ever shorter beginnings; the server returns only the messages
+// after the longest one its own chat begins with, otherwise the whole chat.
+// So an edited, deleted or rerolled message costs what follows it.
 //
 // Saving: the messages the server held after the last sync are remembered as
 // fingerprints (memory only). A save sends only the messages after the
@@ -19,9 +20,12 @@ import { messageFingerprints, prefixFingerprint } from './chatFingerprint'
 // Nothing here puts a partial chat into memory: a chat is either assembled
 // complete (verified prefix + fetched rest) or fetched whole.
 
+/** The first `count` messages of a chat, by fingerprint. */
+export interface ChatBase { count: number, fp: string }
+
 export interface ChatDeltaTransport {
-    fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null): Promise<{ chat: any, deltaBase: number | null } | null>
-    saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: { count: number, fp: string } | null): Promise<'ok' | 'base-mismatch'>
+    fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, bases: ChatBase[]): Promise<{ chat: any, deltaBase: number | null } | null>
+    saveChatContentDelta(chaId: string, chatIndex: number, chatId: string, chat: any, base: ChatBase | null): Promise<'ok' | 'base-mismatch'>
 }
 
 export interface ChatCopyStore {
@@ -29,9 +33,20 @@ export interface ChatCopyStore {
     put(key: string, chat: Chat): Promise<void>
 }
 
-// Only long chats are worth a local copy; short ones load fast anyway.
-export const CACHE_MIN_MESSAGES = 40
-export const CACHE_MAX_ENTRIES = 24
+export const CACHE_MAX_ENTRIES = 60
+
+/**
+ * Beginnings of a copy to offer, longest first: every one near the end, where
+ * most changes are, then further apart (about 50 for 1000 messages).
+ */
+export function chatBases(fingerprints: string[]): ChatBase[] {
+    const bases: ChatBase[] = []
+    const total = fingerprints.length
+    for (let count = total; count > 0; count -= Math.max(1, Math.floor((total - count) / 8))) {
+        bases.push({ count, fp: prefixFingerprint(fingerprints, count) })
+    }
+    return bases
+}
 
 function chatCopyKey(chaId: string, chatId: string) {
     return `${chaId}|${chatId}`
@@ -53,25 +68,22 @@ export function createChatDeltaSync(transport: ChatDeltaTransport, copies: ChatC
         } catch {
             copy = null
         }
-        const copyFingerprints = copy ? messageFingerprints(copy.message) : null
-        const base = copy && copyFingerprints
-            ? { count: copy.message.length, fp: prefixFingerprint(copyFingerprints, copy.message.length) }
-            : null
+        const copyFingerprints = copy ? messageFingerprints(copy.message) : []
 
-        const result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, base)
+        const result = await transport.fetchChatContentDelta(chaId, chatIndex, chatId, chatBases(copyFingerprints))
         if (!result) return null
 
         let full: Chat = result.chat
         let fingerprints: string[]
-        if (result.deltaBase !== null && copy && copyFingerprints && result.deltaBase === copy.message.length) {
-            full = { ...result.chat, message: copy.message.concat(result.chat.message) }
-            fingerprints = copyFingerprints.concat(messageFingerprints(result.chat.message))
+        if (result.deltaBase !== null && copy) {
+            full = { ...result.chat, message: copy.message.slice(0, result.deltaBase).concat(result.chat.message) }
+            fingerprints = copyFingerprints.slice(0, result.deltaBase).concat(messageFingerprints(result.chat.message))
         } else {
             fingerprints = messageFingerprints(full.message ?? [])
         }
         serverFingerprints.set(key, fingerprints)
 
-        if ((full.message?.length ?? 0) >= CACHE_MIN_MESSAGES) {
+        if ((full.message?.length ?? 0) > 0) {
             // Clone now, while `full` is still a plain object (it becomes
             // reactive state once the caller applies it).
             let snapshot: Chat | null = null

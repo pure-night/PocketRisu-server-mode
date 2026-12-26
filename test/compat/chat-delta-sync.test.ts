@@ -69,6 +69,18 @@ describe('chat delta sync', () => {
     expect(chat.note).toEqual(full.note)
   })
 
+  test('a GET that names shorter prefixes gets the messages after the longest one that verifies', async () => {
+    const { chat: full } = await get()
+    const edited = full.message.map((m: any, i: number) => (i === 38 ? { ...m, data: 'rerolled since' } : m))
+    const earlier = [39, 38, 36, 20].map((count) => `${count}:${base(edited, count)['x-chat-base-fp']}`).join(',')
+    const { chat, delta } = await get({ ...base(edited, 40), 'x-chat-base-earlier': earlier })
+    expect(delta).toBe('38')
+    expect(chat.message).toEqual(full.message.slice(38))
+    const none = await get({ ...base(edited, 40), 'x-chat-base-earlier': `39:bad,,x:y,-1:z,${'9'.repeat(30)}:q` })
+    expect(none.delta).toBeNull()
+    expect(none.chat.message).toHaveLength(50)
+  })
+
   test('a GET with a wrong or too long base falls back to the full chat', async () => {
     const { chat: full } = await get()
     const edited = full.message.map((m: any, i: number) => (i === 5 ? { ...m, data: 'not what the server has' } : m))

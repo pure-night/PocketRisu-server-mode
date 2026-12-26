@@ -6750,6 +6750,9 @@ function restoreColdStorageChat(chat) {
 // spliced onto the stored prefix. Anything that does not verify falls back
 // to a full transfer (GET) or a 409 the client answers with a full save
 // (POST) — the delta path never guesses. See chatFingerprint.cjs.
+// A GET may also name shorter prefixes of the same copy (x-chat-base-earlier:
+// "count:fp,..."), so one edited or rerolled message costs only the messages
+// from there on: the longest prefix that verifies is used.
 function readChatDeltaBase(req) {
     const countHeader = req.headers['x-chat-base-count'];
     const fp = req.headers['x-chat-base-fp'];
@@ -6760,18 +6763,34 @@ function readChatDeltaBase(req) {
 }
 
 function chatPrefixMatches(chat, base) {
-    const messages = Array.isArray(chat?.message) ? chat.message : null;
-    if (!messages || base.count > messages.length) return false;
-    return prefixFingerprint(messageFingerprints(messages.slice(0, base.count)), base.count) === base.fp;
+    return longestMatchingBase(chat, [base]) !== null;
+}
+
+function longestMatchingBase(chat, bases) {
+    const messages = Array.isArray(chat?.message) ? chat.message : [];
+    const usable = bases.filter((base) => base.count <= messages.length).sort((a, b) => b.count - a.count);
+    if (usable.length === 0) return null;
+    const fingerprints = messageFingerprints(messages.slice(0, usable[0].count));
+    return usable.find((base) => prefixFingerprint(fingerprints, base.count) === base.fp) ?? null;
+}
+
+function readChatDeltaBases(req) {
+    const base = readChatDeltaBase(req);
+    if (!base) return [];
+    const earlier = String(req.headers['x-chat-base-earlier'] ?? '').split(',').slice(0, 200).map((entry) => {
+        const [count, fp] = entry.split(':');
+        return { count: Number(count), fp };
+    });
+    return [base, ...earlier.filter(({ count, fp }) => Number.isInteger(count) && count >= 1 && fp)];
 }
 
 function sendChatContent(req, res, chat) {
     // The body depends on the base headers, so a cached response must never
     // be reused for a request with different ones.
-    res.setHeader('Vary', 'x-chat-base-count, x-chat-base-fp');
+    res.setHeader('Vary', 'x-chat-base-count, x-chat-base-fp, x-chat-base-earlier');
     res.setHeader('Content-Type', 'application/octet-stream');
-    const base = readChatDeltaBase(req);
-    if (base && chatPrefixMatches(chat, base)) {
+    const base = longestMatchingBase(chat, readChatDeltaBases(req));
+    if (base) {
         res.setHeader('x-chat-delta-base', String(base.count));
         return res.send(Buffer.from(encodeRisuSaveLegacy({ ...chat, message: chat.message.slice(base.count) })));
     }

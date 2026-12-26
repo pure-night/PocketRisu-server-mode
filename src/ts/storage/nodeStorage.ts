@@ -1651,17 +1651,20 @@ export class NodeStorage{
      * answers with only the messages after it when the prefix verifies —
      * `deltaBase` is then set and `chat.message` holds just the rest.
      */
-    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, base: { count: number, fp: string } | null): Promise<{ chat: any, deltaBase: number | null } | null> {
+    async fetchChatContentDelta(chaId: string, chatIndex: number, chatId: string, bases: { count: number, fp: string }[]): Promise<{ chat: any, deltaBase: number | null } | null> {
         const headers: Record<string, string> = { 'x-chat-id': chatId }
-        if (base) {
-            headers['x-chat-base-count'] = String(base.count)
-            headers['x-chat-base-fp'] = base.fp
+        if (bases.length > 0) {
+            const [longest, ...earlier] = bases
+            headers['x-chat-base-count'] = String(longest.count)
+            headers['x-chat-base-fp'] = longest.fp
+            if (earlier.length > 0) headers['x-chat-base-earlier'] = earlier.map(({ count, fp }) => `${count}:${fp}`).join(',')
         }
         const da = await this.authFetchGetWithFirstByteTimeout(`/api/chat-content/${encodeURIComponent(chaId)}/${chatIndex}`, { headers })
         if (da.status === 404) return null
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
         const deltaHeader = da.headers.get('x-chat-delta-base')
-        const deltaBase = deltaHeader !== null && base && Number(deltaHeader) === base.count ? base.count : null
+        const deltaBase = deltaHeader === null ? null : Number(deltaHeader)
+        if (deltaBase !== null && !bases.some(({ count }) => count === deltaBase)) throw new Error(`fetchChatContent error: unknown base ${deltaHeader}`)
         const buffer = new Uint8Array(await da.arrayBuffer())
         return { chat: normalizeChat(await decodeRisuSave(buffer)), deltaBase }
     }

@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest'
-import { CACHE_MIN_MESSAGES, createChatDeltaSync, type ChatCopyStore, type ChatDeltaTransport } from './chatDeltaSync'
+import { chatBases, createChatDeltaSync, type ChatCopyStore, type ChatDeltaTransport } from './chatDeltaSync'
 import { messageFingerprints, prefixFingerprint } from './chatFingerprint'
 
 const msg = (i: number, data = `message ${i}`) => ({ role: (i % 2 ? 'char' : 'user') as 'char' | 'user', data, chatId: `m${i}`, time: i })
@@ -11,8 +11,9 @@ function fakeServer(initial: any) {
     const matches = (base: { count: number, fp: string }) =>
         base.count <= stored.message.length && prefixFingerprint(messageFingerprints(stored.message.slice(0, base.count)), base.count) === base.fp
     const transport: ChatDeltaTransport = {
-        fetchChatContentDelta: vi.fn(async (_a, _i, _c, base) => {
-            if (base && matches(base)) return { chat: structuredClone({ ...stored, message: stored.message.slice(base.count) }), deltaBase: base.count }
+        fetchChatContentDelta: vi.fn(async (_a, _i, _c, bases) => {
+            const base = bases.find(matches)
+            if (base) return { chat: structuredClone({ ...stored, message: stored.message.slice(base.count) }), deltaBase: base.count }
             return { chat: structuredClone(stored), deltaBase: null }
         }),
         saveChatContentDelta: vi.fn(async (_a, _i, _c, chat, base) => {
@@ -36,13 +37,13 @@ function memoryCopies(): ChatCopyStore & { map: Map<string, any> } {
 const settle = () => new Promise((r) => setTimeout(r, 0))
 
 describe('chat delta sync — loading', () => {
-    test('first open fetches the whole chat and keeps a copy of long chats', async () => {
-        const server = fakeServer(chatOf(CACHE_MIN_MESSAGES + 10))
+    test('first open fetches the whole chat and keeps a copy, of short chats too', async () => {
+        const server = fakeServer(chatOf(2))
         const copies = memoryCopies()
         const sync = createChatDeltaSync(server.transport, copies)
         const chat = await sync.fetchChat('char', 0, 'chat')
         expect(chat).toEqual(server.stored)
-        expect((server.transport.fetchChatContentDelta as any).mock.calls[0][3]).toBeNull()
+        expect((server.transport.fetchChatContentDelta as any).mock.calls[0][3]).toEqual([])
         await settle()
         expect(copies.map.get('char|chat')).toEqual(server.stored)
     })
@@ -60,14 +61,38 @@ describe('chat delta sync — loading', () => {
         expect(fetched).toEqual(server.stored)
     })
 
-    test('a copy that no longer matches (older message edited elsewhere) falls back to the whole chat', async () => {
+    test.each<[string, (messages: any[]) => void, number]>([
+        ['last message rerolled', (m) => { m[59] = msg(59, 'rerolled') }, 1],
+        ['last two removed, one added', (m) => { m.splice(58, 2, msg(70)) }, 1],
+        ['last message removed', (m) => { m.pop() }, 0],
+        ['older message edited', (m) => { m[40] = msg(40, 'edited') }, 22],
+        ['message inserted', (m) => { m.splice(57, 0, msg(80)) }, 4],
+        ['first message edited', (m) => { m[0] = msg(0, 'edited') }, 60],
+    ])('%s: only what follows is received', async (_name, change, atMost) => {
         const server = fakeServer(chatOf(60))
         const copies = memoryCopies()
         await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat'); await settle()
-        server.stored.message[3] = msg(3, 'edited on another device')
-        const fetched = await createChatDeltaSync(server.transport, copies).fetchChat('char', 0, 'chat')
+        change(server.stored.message)
+        const sync = createChatDeltaSync(server.transport, copies)
+        const fetched = await sync.fetchChat('char', 0, 'chat')
         expect(fetched).toEqual(server.stored)
-        expect(fetched!.message[3].data).toBe('edited on another device')
+        const received = (await (server.transport.fetchChatContentDelta as any).mock.results.at(-1).value).chat.message.length
+        expect(received).toBeLessThanOrEqual(atMost)
+        // The new copy and what a save compares with are the assembled chat.
+        await settle()
+        expect(copies.map.get('char|chat')).toEqual(server.stored)
+        await sync.saveChat('char', 0, 'chat', { ...structuredClone(fetched)!, message: [...fetched!.message, msg(99)] })
+        expect((server.transport.saveChatContentDelta as any).mock.calls.at(-1)[4].count).toBe(fetched!.message.length)
+    })
+
+    test('the offered beginnings stay few and close to any change', () => {
+        for (const total of [1, 2, 9, 60, 1000, 5000]) {
+            const counts = chatBases(messageFingerprints(chatOf(total).message)).map((base) => base.count)
+            expect(counts[0]).toBe(total)
+            expect(counts.length).toBeLessThan(80)
+            counts.slice(1).forEach((count, i) => expect(counts[i] - count).toBeLessThanOrEqual(Math.max(1, (total - count) / 8)))
+        }
+        expect(chatBases([])).toEqual([])
     })
 
     test('a broken local store never blocks loading', async () => {
