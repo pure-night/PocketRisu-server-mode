@@ -830,6 +830,7 @@ export const languageEnglish = {
     pluginPostOrderDesc: "If a plugin is missing, get one reply and look again.",
     pluginPostOrderEmpty: "No plugin has been called yet.",
     pluginPostOrderOff: "Off",
+    pluginPostOrderOn: "Use post-processing order",
     pluginPostOrderLlm: "Calls LLM",
     pluginPostOrderTogether: "At the same time as above",
     presetDelete: "Delete",

@@ -914,6 +914,7 @@ export const languageKorean = {
   pluginPostOrderDesc: "목록에 없으면 답변을 한 번 받은 뒤 다시 확인해 주세요.",
   pluginPostOrderEmpty: "아직 불린 플러그인이 없습니다.",
   pluginPostOrderOff: "꺼짐",
+  pluginPostOrderOn: "후처리 순서 사용",
   pluginPostOrderLlm: "LLM 호출",
   pluginPostOrderTogether: "위와 동시에",
   presetDelete: "삭제하기",

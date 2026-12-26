@@ -15,7 +15,7 @@ const names = (steps: (() => string)[][][]) => steps.map(step => step.map(funcs 
 
 beforeEach(() => {
     endPostProcess()
-    state.db = {}
+    state.db = { pluginPostOrderOn: true }
 })
 
 test('every plugin called joins at the end, and the chosen order is used', () => {
@@ -31,7 +31,7 @@ test('a plugin that calls a model for a reply is marked without moving', () => {
     for (const func of inPostProcessOrder([a, b]).flat(2)) beginPostProcess(func)
     notePluginModelCall('a')
     notePluginModelCall('a')
-    expect(state.db).toEqual({ pluginPostOrder: ['a', 'b'], pluginPostLlm: ['a'] })
+    expect(state.db).toMatchObject({ pluginPostOrder: ['a', 'b'], pluginPostLlm: ['a'] })
 })
 
 test('a model call without a listener, or while the next request is prepared, does not count', () => {
@@ -63,6 +63,15 @@ test('a plugin set to run together joins the step of the one above it', () => {
     expect(names(inPostProcessOrder([a, b, c, d]))).toEqual(['c', 'a', 'b+d'])
     setPostProcessTogether('d', false)
     expect(names(inPostProcessOrder([a, b, c, d]))).toEqual(['c', 'a', 'b', 'd'])
+})
+
+test('while the order is off, listeners run one by one as registered', () => {
+    const [a, b, c] = ['a', 'b', 'c'].map(of)
+    Object.assign(state.db, { pluginPostOrderOn: false, pluginPostOrder: ['b', 'a'], pluginPostTogether: ['a'] })
+    expect(names(inPostProcessOrder([c, a, b]))).toEqual(['c', 'a', 'b'])
+    // The order itself is kept, and new plugins still join it.
+    state.db.pluginPostOrderOn = true
+    expect(names(inPostProcessOrder([c, a, b]))).toEqual(['b+a', 'c'])
 })
 
 test('a plugin that is off keeps its step, a removed one does not', () => {

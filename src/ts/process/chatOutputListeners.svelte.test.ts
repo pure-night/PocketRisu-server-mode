@@ -87,6 +87,7 @@ test('plugins set to run together start at once, the next step waits for all of 
         setPostProcessOwner(listener, name)
         state.chatOutput.add(listener)
     }
+    state.db.pluginPostOrderOn = true
     state.db.pluginPostOrder = ['slow', 'quick', 'broken', 'next']
     state.db.pluginPostTogether = ['quick', 'broken']
     add('slow', async () => { await gate })

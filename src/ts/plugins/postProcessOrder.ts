@@ -1,5 +1,5 @@
-// The order in which plugins' output listeners work on a saved reply. Without it
-// that was the order they happened to register in, which changes with every
+// The order in which plugins' output listeners work on a saved reply. While it is
+// off that is the order they happened to register in, which changes with every
 // start. Plugins that ask a model about the reply are marked in the list: those
 // take long and may rewrite the reply.
 
@@ -28,13 +28,15 @@ export function postProcessSteps(names: string[]): string[][] {
 
 /** The listeners about to be called, as steps in the user's order. The entries
  *  of a step run at the same time; each holds one plugin's listeners. A plugin
- *  called for the first time joins at the end. Unknown plugins' go last. */
+ *  called for the first time joins at the end. Unknown plugins' go last. While
+ *  the order is off, listeners run one by one as registered. */
 export function inPostProcessOrder<T extends Function>(funcs: Iterable<T>): T[][][] {
     const list = [...funcs]
     const db = getDatabase()
     let order = db.pluginPostOrder ?? []
     const added = new Set(list.map(func => owners.get(func)).filter((name): name is string => !!name && !order.includes(name)))
     if (added.size > 0) db.pluginPostOrder = order = [...order, ...added]
+    if (!db.pluginPostOrderOn) return list.map(func => [[func]])
     // Steps are formed as on screen: a plugin that is switched off keeps its
     // place there, one that is no longer installed does not.
     const shown = order.filter(name => list.some(func => owners.get(func) === name) || db.plugins?.some(plugin => plugin.name === name))

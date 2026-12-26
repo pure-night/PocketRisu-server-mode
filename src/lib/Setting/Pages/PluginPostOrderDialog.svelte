@@ -27,6 +27,11 @@
         reorder(names)
     }
 
+    function setOn(on: boolean) {
+        DBState.db.pluginPostOrderOn = on
+        void requestImmediateSave()
+    }
+
     function setTogether(name: string, together: boolean) {
         setPostProcessTogether(name, together)
         void requestImmediateSave()
@@ -36,9 +41,14 @@
 <ShDialog bind:open closeOnEscape>
     {#snippet title()}{language.pluginPostOrder}{/snippet}
     {#snippet description()}{language.pluginPostOrderDesc}{/snippet}
+    <label class="flex w-fit items-center gap-2 pb-2 text-sm">
+        <ShSwitch checked={DBState.db.pluginPostOrderOn ?? false} onCheckedChange={setOn} />
+        {language.pluginPostOrderOn}
+    </label>
     {#if plugins.length === 0}
         <p class="text-sm text-textcolor2 py-1">{language.pluginPostOrderEmpty}</p>
     {:else}
+        <div class:opacity-50={!DBState.db.pluginPostOrderOn} inert={!DBState.db.pluginPostOrderOn}>
         <ShSortableList className="flex flex-col gap-1" handle=".post-order-handle" onReorder={reorder}>
             {#each plugins as plugin, index (plugin.name)}
                 {@const label = plugin.displayName ?? plugin.name}
@@ -62,5 +72,6 @@
                 </div>
             {/each}
         </ShSortableList>
+        </div>
     {/if}
 </ShDialog>
