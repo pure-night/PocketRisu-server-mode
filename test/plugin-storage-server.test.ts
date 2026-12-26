@@ -612,9 +612,34 @@ describe('GET /api/plugin-storage/all', () => {
         expect(byKey['한글 키']).toBe('값')
     })
 
+    test('POST sends only the values the browser does not have', async () => {
+        const { client } = await boot()
+        await writePluginKey(client, 'plain', 'hello')
+        await writePluginKey(client, 'other', [1])
+        const load = async (held: unknown) => {
+            const res = await client.fetch('/api/plugin-storage/all', {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ held }),
+            })
+            expect(res.status).toBe(200)
+            const rows = (await res.text()).split('\n').filter(Boolean).map(line => JSON.parse(line) as string[])
+            return new Map(rows.map(([key, ...rest]) => [key, rest]))
+        }
+        const first = await load([])
+        expect(first.get('plain')![0]).toBe('"hello"')
+        const held = [...first].map(([key, [, hash]]) => [key, hash])
+        expect(await load(held)).toEqual(new Map([['plain', []], ['other', []]]))
+
+        await writePluginKey(client, 'other', [2])
+        const next = await load([...held, ['gone', 'x']])
+        expect(next.get('plain')).toEqual([])
+        expect(next.get('other')![0]).toBe('[2]')
+        expect(next.has('gone')).toBe(false)
+    })
+
     test('rejects unauthenticated requests', async () => {
         const { srv } = await boot()
         const res = await fetch(`http://127.0.0.1:${srv.port}/api/plugin-storage/all`)
         expect(res.status).not.toBe(200)
+        expect((await fetch(`http://127.0.0.1:${srv.port}/api/plugin-storage/all`, { method: 'POST' })).status).not.toBe(200)
     })
 })

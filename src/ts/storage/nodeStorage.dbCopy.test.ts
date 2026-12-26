@@ -4,7 +4,7 @@ import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 const { encodeDbSync } = require('../../../server/node/db-sync.cjs')
 
-const stored: { info: any, data: Uint8Array | null } = { info: null, data: null }
+const stored: { info: any, data: Uint8Array | null, plugins: any } = { info: null, data: null, plugins: null }
 
 vi.mock('../alert', () => ({
     alertInput: vi.fn(async () => { throw new Error('asked for the password') }),
@@ -20,7 +20,9 @@ vi.mock('./dbCopy', async (original) => ({
         info: async () => stored.info,
         data: async () => stored.data,
         put: async (info: any, data: Uint8Array) => { stored.info = info; stored.data = data },
-        clear: async () => { stored.info = null; stored.data = null },
+        plugins: async () => stored.plugins,
+        putPlugins: async (values: any) => { stored.plugins = values },
+        clear: async () => { stored.info = null; stored.data = null; stored.plugins = null },
     },
 }))
 
@@ -57,6 +59,7 @@ describe('NodeStorage.loadDatabase', () => {
         vi.useFakeTimers()
         stored.info = null
         stored.data = null
+        stored.plugins = null
     })
     afterEach(() => {
         vi.useRealTimers()
@@ -151,6 +154,75 @@ describe('NodeStorage.loadDatabase', () => {
         await expect(storage.loadDatabase()).rejects.toThrow()
         expect(stored.info).toBeNull()
         expect(stored.data).toBeNull()
+    })
+
+    describe('plugin storage values', () => {
+        const values: Record<string, string> = {}
+        const sent: string[] = []
+        const pluginServer = () => vi.fn(async (_input: any, init: RequestInit) => {
+            const held = init.method === 'POST' ? new Map<string, string>(JSON.parse(String(init.body)).held) : null
+            const lines = Object.entries(values).map(([key, text]) => {
+                if (held?.get(key) === `h:${text}`) return JSON.stringify([key])
+                sent.push(key)
+                return JSON.stringify(held ? [key, text, `h:${text}`] : [key, text])
+            })
+            return new Response(lines.join('\n') + '\n')
+        })
+        const load = async (fetchMock = pluginServer()) => {
+            sent.length = 0
+            const got: Record<string, string> = {}
+            await storageFor(fetchMock).getPluginStorageAll((key, text) => { got[key] = text })
+            await vi.runAllTimersAsync()
+            return got
+        }
+        beforeEach(() => {
+            for (const key of Object.keys(values)) delete values[key]
+            Object.assign(values, { a: '"1"', b: '{"x":2}', c: '[3]' })
+        })
+
+        test('only the changed ones are downloaded, and all of them are delivered', async () => {
+            expect(await load()).toEqual(values)
+            expect(sent).toEqual(['a', 'b', 'c'])
+            expect(await load()).toEqual(values)
+            expect(sent).toEqual([])
+
+            values.b = '{"x":5}'
+            delete values.c
+            values.d = '"new"'
+            expect(await load()).toEqual({ a: '"1"', b: '{"x":5}', d: '"new"' })
+            expect(sent).toEqual(['b', 'd'])
+            expect(await load()).toEqual(values)
+            expect(sent).toEqual([])
+            expect([...stored.plugins.keys()]).toEqual(['a', 'b', 'd'])
+        })
+
+        test('a removed value alone also leaves the copy', async () => {
+            await load()
+            delete values.a
+            expect(await load()).toEqual(values)
+            expect([...stored.plugins.keys()]).toEqual(['b', 'c'])
+        })
+
+        test('an answer that breaks off is not kept, and is an error as before', async () => {
+            const broken = vi.fn(async () => new Response(new ReadableStream({
+                start(controller) {
+                    controller.enqueue(new TextEncoder().encode('["a","1","h"]\n'))
+                    controller.error(new Error('cut'))
+                },
+            })))
+            await expect(load(broken as any)).rejects.toThrow('cut')
+            await vi.runAllTimersAsync()
+            expect(stored.plugins).toBeNull()
+            await expect(load(vi.fn(async () => new Response('["a"]\n')) as any)).rejects.toThrow('does not have')
+        })
+
+        test('the server core reads them as before', async () => {
+            ;(NodeStorage as any).coreMode = true
+            const fetchMock = pluginServer()
+            expect(await load(fetchMock)).toEqual(values)
+            expect(fetchMock.mock.calls[0][1].method).toBe('GET')
+            expect(stored.plugins).toBeNull()
+        })
     })
 
     test('the server core never keeps a copy', async () => {

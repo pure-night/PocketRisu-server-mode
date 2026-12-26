@@ -25,12 +25,18 @@ export interface DbCopyInfo extends DbPieceList {
     size: number
 }
 
+/** Stored text and the server's hash of it, by key. */
+export type PluginValues = Map<string, { text: string, hash: string }>
+
 export interface DbCopyStore {
     /** The stored copy's description. The data is read separately, so a request can go out meanwhile. */
     info(): Promise<DbCopyInfo | null>
     /** The stored database, or null when it is not the one `info` describes. */
     data(info: DbCopyInfo): Promise<Uint8Array | null>
     put(info: DbCopyInfo, data: Uint8Array): Promise<void>
+    /** Every plugin storage value of the last load, for the same purpose; null when there is none. */
+    plugins(): Promise<PluginValues | null>
+    putPlugins(values: PluginValues): Promise<void>
     clear(): Promise<void>
 }
 
@@ -151,6 +157,22 @@ export const indexedDbCopy: DbCopyStore = {
             store.put(info, 'info')
             store.put({ etag: info.etag, gzip }, 'data')
         })
+    },
+    async plugins() {
+        const gzip = await within(run<Uint8Array>('readonly', (store) => store.get('plugins')))
+        if (!gzip) return null
+        const lines = new TextDecoder().decode(await pipe(gzip, new DecompressionStream('gzip'))).split('\n')
+        return new Map(lines.filter(Boolean).map((line) => {
+            const [key, text, hash] = JSON.parse(line)
+            return [key, { text, hash }]
+        }))
+    },
+    async putPlugins(values) {
+        const parts: string[] = []
+        for (const [key, { text, hash }] of values) parts.push(JSON.stringify([key, text, hash]) + '\n')
+        const stream = new Blob(parts).stream().pipeThrough(new CompressionStream('gzip') as TransformStream<Uint8Array, Uint8Array>)
+        const gzip = new Uint8Array(await new Response(stream).arrayBuffer())
+        await run('readwrite', (store) => { store.put(gzip, 'plugins') })
     },
     async clear() {
         await within(run('readwrite', (store) => { store.clear() }))

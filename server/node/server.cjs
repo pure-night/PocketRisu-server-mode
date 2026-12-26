@@ -4639,17 +4639,28 @@ app.get('/api/plugin-storage/index', async (req, res, next) => {
 // preload: the V2 API is synchronous, so every key has to be in the client
 // cache before a V2 plugin runs, and fetching N keys one GET at a time made
 // plugin loading take minutes over a remote link (v1.11.0 report).
-app.get('/api/plugin-storage/all', async (req, res, next) => {
+//
+// POST is the same for a browser that kept the values of its last load: it
+// sends `[key, hash]` pairs, a value it already has comes back as `[key]`, any
+// other as `[key, json, hash]`.
+app.all('/api/plugin-storage/all', async (req, res, next) => {
+    if (req.method !== 'GET' && req.method !== 'POST') return next();
     if(!await checkAuth(req, res)){
         return;
     }
     try {
+        const held = req.method === 'POST' ? new Map(Array.isArray(req.body?.held) ? req.body.held : []) : null;
         res.setHeader('content-type', 'application/x-ndjson; charset=utf-8');
         let closed = false;
         res.once('close', () => { closed = true; });
         for (const entry of pluginStorage.entriesRaw()) {
             if (closed) return;
-            const ok = res.write(JSON.stringify([entry.key, entry.text]) + '\n');
+            let line = [entry.key, entry.text];
+            if (held) {
+                const hash = nodeCrypto.createHash('sha256').update(entry.text).digest('base64url').slice(0, 22);
+                line = held.get(entry.key) === hash ? [entry.key] : [entry.key, entry.text, hash];
+            }
+            const ok = res.write(JSON.stringify(line) + '\n');
             // Wait for backpressure to clear, but stop if the client went away.
             // When compressed, the compression middleware forwards 'drain'
             // listeners to its zlib stream, so remove the listener from the

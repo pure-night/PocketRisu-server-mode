@@ -10,7 +10,7 @@ import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
 import type { PatchServerTimings } from "./saveMetrics"
-import { assembleDatabase, indexedDbCopy, isDbCopySupported, type DbCopyInfo } from "./dbCopy"
+import { assembleDatabase, indexedDbCopy, isDbCopySupported, type DbCopyInfo, type PluginValues } from "./dbCopy"
 
 const AUTH_FETCH_TRANSIENT_MAX_RETRIES = 3
 const AUTH_FETCH_TRANSIENT_BASE_DELAY_MS = 500
@@ -28,6 +28,8 @@ const AUTH_REQUEST_TIMEOUT_MS = 30_000
 // Compressing and storing the browser's database copy waits until the page has
 // finished loading.
 const DB_COPY_SAVE_DELAY_MS = 10_000
+// Long-term memory plugins can hold hundreds of MB; those are downloaded each time.
+const PLUGIN_COPY_MAX_CHARS = 64 * 1024 * 1024
 // The autosave requests (chat bodies, patch, full write, and the reads of a
 // rebase). The save loop runs one save at a time, so one of them that never
 // answers (dropped phone link) would stop every later save (#114). Each is
@@ -1303,9 +1305,31 @@ export class NodeStorage{
         return await da.json()
     }
 
-    // Streams every plugin-storage value (NDJSON `[key, json]` per line).
+    // Streams every plugin-storage value (NDJSON `[key, json]` per line). A
+    // browser keeps them (see dbCopy.ts) and downloads only the ones that changed.
     async getPluginStorageAll(onEntry: (key: string, text: string) => void): Promise<void> {
-        const da = await this.authFetch('/api/plugin-storage/all', { method: 'GET' })
+        const keepsCopy = !NodeStorage.coreMode && isDbCopySupported()
+        // First, so a login the server rejects has deleted the copy by now.
+        if (keepsCopy) await this.checkAuth()
+        const copy: PluginValues = (keepsCopy && await indexedDbCopy.plugins().catch(() => null)) || new Map()
+        const next: PluginValues = new Map()
+        let nextChars = 0
+        let changed = false
+        const take = (line: string) => {
+            const [key, sent, hash] = JSON.parse(line)
+            if (!keepsCopy) return onEntry(key, sent)
+            const value = sent === undefined ? copy.get(key) : { text: sent, hash }
+            if (!value) throw new Error(`plugin storage answer names a value this browser does not have: ${key}`)
+            if (sent !== undefined) changed = true
+            nextChars += value.text.length
+            if (nextChars <= PLUGIN_COPY_MAX_CHARS) next.set(key, value)
+            onEntry(key, value.text)
+        }
+        const da = await this.authFetch('/api/plugin-storage/all', keepsCopy ? {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ held: Array.from(copy, ([key, { hash }]) => [key, hash]) }),
+        } : { method: 'GET' })
         if (da.status < 200 || da.status >= 300) throw await this.storageRequestError('pluginStorageAll', da)
         const reader = da.body!.getReader()
         const decoder = new TextDecoder()
@@ -1317,16 +1341,18 @@ export class NodeStorage{
             const lines = buffer.split('\n')
             buffer = lines.pop()!
             for (const line of lines) {
-                if (!line) continue
-                const [key, text] = JSON.parse(line)
-                onEntry(key, text)
+                if (line) take(line)
             }
         }
         buffer += decoder.decode()
-        if (buffer.trim()) {
-            const [key, text] = JSON.parse(buffer)
-            onEntry(key, text)
-        }
+        if (buffer.trim()) take(buffer)
+        if (!keepsCopy || (!changed && next.size === copy.size)) return
+        setTimeout(() => {
+            // The login may have been rejected since.
+            if (!this.authChecked) return
+            indexedDbCopy.putPlugins(nextChars <= PLUGIN_COPY_MAX_CHARS ? next : new Map())
+                .catch((error) => console.warn('[storage] plugin storage copy not stored:', error))
+        }, DB_COPY_SAVE_DELAY_MS)
     }
 
     async settingsBackupEstimate(): Promise<SettingsBackupEstimate> {
