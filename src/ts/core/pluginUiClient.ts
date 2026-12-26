@@ -38,7 +38,9 @@ const pendingDisplay = new Map<number, { resolve: (v: string | null) => void; ti
 const sentTexts = new SentTexts()
 const receivedTexts = new ReceivedTexts()
 let displayMissed = false
-let openWaiters: (() => void)[] = []
+let openWaiters: ((open: boolean) => void)[] = []
+// Another tab or device has the connection until this one is looked at again.
+let replaced = false
 
 function recoverMissedDisplay() {
     if (!displayMissed) return
@@ -439,6 +441,7 @@ let connecting = false
 async function connect() {
     if (isOpen() || connecting) return
     connecting = true
+    replaced = false
     try {
         await openSocket()
     } finally {
@@ -469,9 +472,7 @@ async function openSocket() {
         // windows bring theirs again. (Same socket resyncs keep them.)
         clearFrameAssets()
         recoverMissedDisplay()
-        const waiters = openWaiters
-        openWaiters = []
-        for (const w of waiters) w()
+        settleWaiters(true)
     })
     socket.addEventListener('message', (ev) => {
         if (ws === socket && typeof ev.data === 'string') handleMessage(ev.data)
@@ -495,22 +496,33 @@ async function openSocket() {
         // 4010: another tab or device took over. Reconnecting right away
         // would take it back and the two would keep swapping; this one
         // comes back when it is looked at again.
-        if (ev.code === 4010) return
+        if (ev.code === 4010) {
+            replaced = true
+            settleWaiters(false)
+            return
+        }
         scheduleReconnect()
     })
     socket.addEventListener('error', () => {})
 }
 
+function settleWaiters(open: boolean) {
+    const waiters = openWaiters
+    openWaiters = []
+    for (const w of waiters) w(open)
+}
+
 function waitOpen(): Promise<boolean> {
     if (isOpen()) return Promise.resolve(true)
+    if (replaced) return Promise.resolve(false)
     return new Promise((resolve) => {
         const timer = setTimeout(() => {
             openWaiters = openWaiters.filter((w) => w !== done)
             resolve(false)
         }, CONNECT_WAIT_MS)
-        const done = () => {
+        const done = (open: boolean) => {
             clearTimeout(timer)
-            resolve(true)
+            resolve(open)
         }
         openWaiters.push(done)
     })

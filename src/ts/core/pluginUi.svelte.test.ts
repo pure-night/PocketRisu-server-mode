@@ -729,3 +729,20 @@ test('editDisplay timeout falls back to raw text and triggers a display-only red
     socket.receive({ op: 'resync' })
     expect(get(reloadGui)).toBe(before + 1)
 })
+
+test('a page whose connection another one took draws raw text at once, and again when it is back', async () => {
+    const before = get(reloadGui)
+    const old = socket
+    old.readyState = 3
+    const waiting = displayViaCore('already waiting')
+    old.dispatchEvent(Object.assign(new Event('close'), { code: 4010 }))
+    expect(await waiting).toBe('already waiting')
+    expect(await displayViaCore('raw text')).toBe('raw text')
+    expect(get(reloadGui)).toBe(before)
+
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(0)
+    expect(socket).not.toBe(old)
+    socket.dispatchEvent(new Event('open'))
+    expect(get(reloadGui)).toBe(before + 1)
+})
