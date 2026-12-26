@@ -910,6 +910,12 @@ export const languageKorean = {
   moduleManage: "모듈 관리",
   pluginImport: "플러그인 임포트",
   pluginDevTools: "개발자 도구",
+  pluginPostOrder: "후처리 순서",
+  pluginPostOrderDesc: "목록에 없으면 답변을 한 번 받은 뒤 다시 확인해 주세요.",
+  pluginPostOrderEmpty: "아직 불린 플러그인이 없습니다.",
+  pluginPostOrderOff: "꺼짐",
+  pluginPostOrderLlm: "LLM 호출",
+  pluginPostOrderTogether: "위와 동시에",
   presetDelete: "삭제하기",
   presetDuplicated: "프리셋을 복제했습니다",
   presetExported: "프리셋을 내보냈습니다",
@@ -1946,7 +1952,7 @@ export const languageKorean = {
   pluginFullStorageAccessGuide: "자세히 보기",
   resetPluginPermission: "권한 응답 초기화",
   resetPluginPermissionConfirm:
-    '플러그인 "{}"의 저장된 권한 응답(허용/거부 이력)을 모두 삭제하시겠습니까?\n\n다음에 플러그인이 권한을 요청할 때 다시 묻게 됩니다.',
+    '플러그인 "{}"의 저장된 권한 응답(허용/거부 이력)을 모두 삭제하시겠습니까?\n\n전에 답한 권한을 바로 다시 묻습니다.',
   resetPluginPermissionDone: '"{}"의 권한 응답을 초기화했습니다',
   pluginV2Warning:
     "플러그인 V2 및 V2.1은 안전하지 않다고 간주되며, 향후 버전에서는 동작이 중단됩니다. **이 버전의 플러그인을 사용하지 마세요.** 이 플러그인의 개발자라면 가능한 한 빨리 V3로 업데이트해주세요.",

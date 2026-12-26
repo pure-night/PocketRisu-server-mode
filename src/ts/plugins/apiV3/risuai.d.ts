@@ -1929,8 +1929,8 @@ interface RisuaiPluginAPI {
      * The listener runs once per output event after streaming completes, after the
      * existing Lua `output` trigger has finished, and after host-side output
      * transformations such as inlay screen processing have been written to the chat.
-     * Listeners are awaited sequentially and receive the same event snapshot. A slow
-     * listener delays the remaining chat flow. To run background work without
+     * Listeners are awaited sequentially, each with a snapshot of the chat as the
+     * listeners before it left it. A slow listener delays the remaining chat flow. To run background work without
      * blocking, fire off an async function without awaiting it inside the listener.
      *
      * The listener receives plain snapshots of `char` and the committed chat,

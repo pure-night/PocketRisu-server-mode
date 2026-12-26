@@ -373,6 +373,48 @@ function observeClassicStream<T>(
     })
 }
 
+/** Runs the plugins' after-request replacers on a streamed reply once it is
+ *  complete, and ends the stream with their text. The reply is already on
+ *  screen by then, so one that fails leaves the text as it was. */
+function replaceAfterStream(
+    stream: ReadableStream<StreamResponseChunk>,
+    model: ModelModeExtended,
+    abortSignal?: AbortSignal | null,
+): ReadableStream<StreamResponseChunk> {
+    const reader = stream.getReader()
+    let last: StreamResponseChunk | undefined
+    let cancelled = false
+    const stopped = () => cancelled || !!abortSignal?.aborted
+    return new ReadableStream<StreamResponseChunk>({
+        async pull(controller) {
+            const { value, done } = await reader.read()
+            if(!done){
+                last = value
+                controller.enqueue(value)
+                return
+            }
+            // The first key holds the whole text so far, see collectStreamingText.
+            const key = Object.keys(last ?? {})[0]
+            if(last?.[key]){
+                let text = last[key]
+                for(const replacer of pluginV2.replacerafterRequest){
+                    if(stopped()) break
+                    try {
+                        text = await replacer(text, model) ?? text
+                    }
+                    catch(e){ console.error('[Request] after-replacer failed on a streamed reply', e) }
+                }
+                if(!stopped() && text !== last[key]) controller.enqueue({ ...last, [key]: text })
+            }
+            if(!cancelled) controller.close()
+        },
+        cancel(reason) {
+            cancelled = true
+            return reader.cancel(reason)
+        },
+    })
+}
+
 export async function requestChatData(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
     const db = getDatabase()
     const fallBackModels:string[] = safeStructuredClone(db?.fallbackModels?.[model] ?? [])
@@ -501,6 +543,10 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
                     for(const replacer of pluginV2.replacerafterRequest){
                         da.result = await replacer(da.result, model)
                     }
+                }
+
+                if(da.type === 'streaming' && isCoreRuntime() && pluginV2.replacerafterRequest.size > 0){
+                    da.result = replaceAfterStream(da.result, model, abortSignal)
                 }
 
                 if(da.type === 'success' && db.banCharacterset?.length > 0){

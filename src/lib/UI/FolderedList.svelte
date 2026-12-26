@@ -57,6 +57,8 @@
         itemMenu?: Snippet<[number]>;
         /** Toolbar content shown top-left, opposite the "new folder" button. */
         actions?: Snippet;
+        /** Toolbar buttons after "New folder". */
+        trailingActions?: Snippet;
     }
 
     let {
@@ -77,6 +79,7 @@
         isExpanded = () => false,
         itemMenu,
         actions,
+        trailingActions,
     }: Props = $props();
 
     let rootEl: HTMLDivElement = $state();
@@ -198,6 +201,7 @@
         {@render actions?.()}
         <div class="grow"></div>
         <ShButton size="sm" variant="outline" onclick={createFolder}><FolderPlusIcon />{language.folderNew}</ShButton>
+        {@render trailingActions?.()}
     </div>
     <ShSearchInput bind:value={searchQuery} placeholder={searchPlaceholder} />
     {#if !visible.length}

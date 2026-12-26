@@ -127,6 +127,9 @@ export function setDatabase(data:Database){
         data.plugins = []
     }
     data.pluginFolders ??= []
+    data.pluginPostOrder ??= []
+    data.pluginPostLlm ??= []
+    data.pluginPostTogether ??= []
     if(checkNullish(data.zoomsize)){
         data.zoomsize = 100
     }
@@ -1135,6 +1138,12 @@ export interface Database{
     plugins: RisuPlugin[]
     /** User-defined groups for organizing plugins. */
     pluginFolders?: PromptPresetFolder[]
+    /** Order of the plugins working on a saved reply, by name (see plugins/postProcessOrder.ts). */
+    pluginPostOrder?: string[]
+    /** The ones of them that were seen calling a model for it. */
+    pluginPostLlm?: string[]
+    /** The ones of them that run at the same time as the one before them. */
+    pluginPostTogether?: string[]
     currentPluginProvider: string
     zoomsize:number
     customBackground:string

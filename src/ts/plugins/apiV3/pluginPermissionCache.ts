@@ -280,13 +280,20 @@ export function createPluginPermissionGate(deps: PluginPermissionGateDeps) {
         return task
     }
 
-    // Clears every decision for one version of a plugin's code.
-    async function resetScript(scriptHash: string) {
+    // Clears every decision for one version of a plugin's code. Returns the
+    // permissions that had one.
+    async function resetScript(scriptHash: string): Promise<PluginPermission[]> {
+        // Read again first: writing back an older copy would drop what another
+        // device decided since.
+        await writing.catch(() => {})
+        invalidate()
         await load()
+        const decided = pluginPermissions.filter(permission => decisions.has(getPluginPermissionKey(scriptHash, permission)))
         for (const permission of pluginPermissions) {
             decisions.delete(getPluginPermissionKey(scriptHash, permission))
         }
         await persist()
+        return decided
     }
 
     async function resetAll() {

@@ -1,3 +1,4 @@
+import { isModelRequest, notePluginModelCall, setPostProcessOwner } from '../postProcessOrder';
 import { allowedDbKeys, getV2PluginAPIs, handlePluginInstallViaPlugin, pluginV2, type EditFunction, type PluginV2ProviderArgument, type PluginV2ProviderOptions, type RisuPlugin } from "../plugins.svelte";
 import { customV3ProviderMetaStore, localProviderNames } from '../pluginProviders.svelte';
 import { SandboxHost, inputCallScopes } from "./factory";
@@ -25,7 +26,7 @@ import { getLLMCache, searchLLMCache } from "src/ts/translator/translator";
 import { hasher, risuChatParser, type CbsConditions } from "src/ts/parser/parser.svelte";
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from "src/ts/model/types";
 import { readPersistentJson, removePersistentKey, writePersistentJson } from "src/ts/storage/persistentKv";
-import { createPluginPermissionGate, createPluginScriptHashGetter, type PluginPermission, type PluginPermissionState } from "./pluginPermissionCache";
+import { createPluginPermissionGate, createPluginScriptHashGetter, getPluginPermissionKey, type PluginPermission, type PluginPermissionState } from "./pluginPermissionCache";
 import { isCoreRuntime } from "src/ts/core/coreFlag";
 import { endAllGenerations } from "src/ts/process/generationState";
 import { sendChat as processSendChat, doingChat } from "src/ts/process/index.svelte";
@@ -866,13 +867,17 @@ export async function resetAllPluginPermissions() {
     await pluginPermissionGate.resetAll()
 }
 
+/** Forgets the plugin's decisions, then asks for all of them again without waiting for the plugin to need them. */
 export async function resetPluginPermission(pluginName: string) {
     // Decisions are keyed by code: this clears those of the installed script.
     const plugin = DBState.db.plugins?.find(p => p.name === pluginName)
-    if (plugin?.scriptRef) {
-        await pluginPermissionGate.resetScript(plugin.scriptRef.sha256)
-    } else if (plugin?.script) {
-        await pluginPermissionGate.resetScript(await hasher(new TextEncoder().encode(plugin.script)))
+    const scriptHash = plugin?.scriptRef?.sha256 ?? (plugin?.script ? await hasher(new TextEncoder().encode(plugin.script)) : '')
+    if (!scriptHash) return
+    for (const permission of await pluginPermissionGate.resetScript(scriptHash)) {
+        // The same path as a request from the server core, so one that comes
+        // from the restarting plugin shares the dialog.
+        pluginPermissionGate.answerExternal(pluginName, getPluginPermissionKey(scriptHash, permission), permission)
+            .catch(err => console.error('[V3] permission request failed:', err))
     }
 }
 
@@ -986,6 +991,11 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
         ...(options?.logCategory ? {} : { logCategory: 'other', logSource: 'plugin' }),
         logPlugin: plugin.name,
     })
+    // A provider's own requests answer someone else's model call.
+    let isProvider = false
+    const noteModelRequest = (url: unknown, options: any) => {
+        if(!isProvider && isModelRequest(url, options)) notePluginModelCall(plugin.name)
+    }
     return {
 
         //Old APIs from v2.1
@@ -1000,6 +1010,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                     console.warn(`Request contains potentially sensitive header '${headerName}'. handling of such headers may be changed to only work with nativeFetch.`);
                 }
             }
+            noteModelRequest(url, options);
             return oldApis.risuFetch(url, withPluginName(options));
         },
         nativeFetch: (url, options) => {
@@ -1012,6 +1023,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
                     console.warn(`Request contains potentially sensitive header '${headerName}'. handling of such headers may be changed to use server-side approch with write-only api access in the future for better security.`);
                 }
             }
+            noteModelRequest(url, options);
             return oldApis.nativeFetch(url, withPluginName(options));
         },
         getChar: getCharacterForPlugin,
@@ -1020,6 +1032,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             console.warn(`[WARN] addProvider is a powerful API that can potentially be unsafe if used incorrectly. addProvider's functionality might be limited or changed in future updates to ensure security. please use other APIs if possible.`);
             let provs = get(localProviderNames)
             provs.push(name)
+            isProvider = true
             const provider = async (arg: PluginV2ProviderArgument, abortSignal?: AbortSignal) => {
                const conf = await getPermission('provider', 'periodically');
                if(!conf){
@@ -1110,6 +1123,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             if(!conf){
                 return;
             }
+            setPostProcessOwner(func, plugin.name);
             oldApis.addRisuChatListener(mode, func as any);
             addPluginUnloadCallback(plugin.name, () => oldApis.removeRisuChatListener(mode, func as any));
         },
@@ -1816,6 +1830,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             const pinned = pinnedPhoneIndices()
             const chat = pinned ? DBState.db.characters[pinned.charIdx]?.chats[pinned.chatIdx] ?? null : getCurrentChat()
             if (pinned && chat?._placeholder) throw new Error('Plugin UI chat is not loaded')
+            notePluginModelCall(plugin.name)
             return requestChatDataMain({
                 formated: options.messages,
                 bias: {},

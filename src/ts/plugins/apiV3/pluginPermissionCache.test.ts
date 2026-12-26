@@ -205,6 +205,20 @@ describe('plugin permission gate', () => {
         expect(h.asks()).toHaveLength(5)
     })
 
+    it('reset tells what was decided and keeps what another device decided since', async () => {
+        const h = makeHarness()
+        const gate = h.restart()
+        await gate.request('Plug', 'code-1', 'db')
+        const other = h.restart()
+        h.setAnswer(() => false)
+        await other.request('Plug', 'code-1', 'replacer')
+        await other.request('Other', 'code-2', 'db')
+
+        expect(await gate.resetScript('code-1')).toEqual(['db', 'replacer'])
+        expect(h.stored()).toEqual({ cache: [['code-2_db', false]] })
+        expect(await gate.resetScript('code-1')).toEqual([])
+    })
+
     it('reports whether a decision had to wait for a dialog (dbWrite)', async () => {
         const h = makeHarness()
         const gate = h.restart()

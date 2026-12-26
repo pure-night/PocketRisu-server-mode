@@ -31,10 +31,11 @@ import { getModuleAssets, getModuleLorebooks, getModules, getModuleToggles, getM
 import { hydrateAssetListsForCbs, serializeForCbsScan } from "../parser/assetListHydration";
 import { forageStorage, readImage, resolvePrioritizedAssetManifestNames } from "../globalApi.svelte";
 import { getSendTarget, saveSendTargetIfHidden } from "./sendTarget";
-import { pluginV2 } from "../plugins/plugins.svelte";
 import { abortGeneration, chatGenKey, chatProcessStage, endGeneration, isChatGenerating, onDatabaseRebased, registerAbort, setGenerationStage, startGeneration } from "./generationState";
 import { clearPendingSend, registerPendingSend } from "./request/pendingSends";
 import { writeContinuedMessage } from "./continueMessage";
+import { runChatOutputListeners } from "./chatOutputListeners.svelte";
+import { endPostProcess } from "../plugins/postProcessOrder";
 import { notifyGenerationComplete } from "../notificationSound";
 import { isCoreRuntime } from "../core/coreFlag";
 
@@ -56,29 +57,6 @@ function findMessageIndexByChatId(chat: Chat, chatId?: string){
     }
 
     return chat.message.findIndex((message) => message.chatId === chatId)
-}
-
-async function runChatOutputListeners(char: any, chat: any, characterIndex: number, chatIndex: number, messageIndex: number){
-    if(pluginV2.chatOutput.size === 0){
-        return
-    }
-
-    const charSnapshot = $state.snapshot(char)
-    const chatSnapshot = $state.snapshot(chat)
-    for(const listener of pluginV2.chatOutput){
-        try {
-            await listener({
-                char: charSnapshot,
-                chat: chatSnapshot,
-                characterIndex,
-                chatIndex,
-                messageIndex,
-            })
-        }
-        catch(e) {
-            console.error(e)
-        }
-    }
 }
 
 export interface MultiModal{
@@ -140,6 +118,7 @@ async function runSendChat(chatProcessIndex = -1,arg:{
 } = {}):Promise<boolean> {
 
     chatProcessStage.set(0)
+    if(!arg.preview && !arg.previewPrompt) endPostProcess()
     // Callers without a signal (multisend, commands, dev tools) get an
     // internal controller that is registered with the generation entry below,
     // so abortGeneration() reaches every send, not only UI-initiated ones.

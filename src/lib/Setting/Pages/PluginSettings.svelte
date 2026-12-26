@@ -1,5 +1,5 @@
 <script lang="ts">
-    import { PlusIcon, LinkIcon, CodeXmlIcon, PowerIcon, PowerOffIcon, ShieldIcon, HardDriveUploadIcon, CloudDownloadIcon } from "@lucide/svelte";
+    import { PlusIcon, LinkIcon, CodeXmlIcon, PowerIcon, PowerOffIcon, ShieldIcon, HardDriveUploadIcon, CloudDownloadIcon, ListOrderedIcon } from "@lucide/svelte";
     import { protonImportDialogOpen } from "src/ts/proton/protonImport";
     import { language } from "src/lang";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
@@ -22,6 +22,9 @@
     import TextAreaInput from "src/lib/UI/GUI/TextAreaInput.svelte";
     import { hotReloadPluginFiles } from "src/ts/plugins/apiV3/developMode";
     import * as pluginStorageStore from "src/ts/plugins/pluginStorageStore";
+    import PluginPostOrderDialog from "./PluginPostOrderDialog.svelte";
+
+    let postOrderOpen = $state(false)
 
     // Plugins are keyed by name (no id); track expanded parameter panels by name.
     let showParams = $state<string[]>([])
@@ -52,10 +55,14 @@
         return `https://github.com/PocketRisu/PocketRisu/blob/main/docs/${lang}/plugin-storage.md`
     }
 
-    function togglePlugin(index: number) {
-        const plugin = DBState.db.plugins[index]
-        plugin.enabled = !plugin.enabled
-        DBState.db.plugins[index] = plugin
+    async function togglePlugin(index: number) {
+        const { name, enabled } = DBState.db.plugins[index]
+        // Turning a plugin back on asks for its permissions again. Reset before
+        // it starts, so it cannot use the earlier answers.
+        if (!enabled) await resetPluginPermission(name)
+        const plugin = DBState.db.plugins.find(plugin => plugin.name === name)
+        if (!plugin) return
+        plugin.enabled = !enabled
         loadPlugins()
         void requestImmediateSave()
     }
@@ -130,6 +137,9 @@
         <ShButton size="sm" onclick={() => importPlugin()}><HardDriveUploadIcon />{language.pluginImport}</ShButton>
         <ShButton size="sm" variant="outline" onclick={() => protonImportDialogOpen.set(true)} title={language.protonImport} aria-label={language.protonImport}><CloudDownloadIcon /></ShButton>
         <ShButton size="sm" variant="outline" onclick={openDevTools} title={language.pluginDevTools}><CodeXmlIcon /></ShButton>
+    {/snippet}
+    {#snippet trailingActions()}
+        <ShButton size="sm" variant="outline" onclick={() => { postOrderOpen = true }}><ListOrderedIcon />{language.pluginPostOrder}</ShButton>
     {/snippet}
     {#snippet itemContent(index)}
         {@const plugin = DBState.db.plugins[index]}
@@ -307,6 +317,7 @@
         <ShDropdownMenuItem onSelect={() => resetPermission(index)}><ShieldIcon /><span>{language.resetPluginPermission}</span></ShDropdownMenuItem>
     {/snippet}
 </FolderedList>
+<PluginPostOrderDialog bind:open={postOrderOpen} />
 {#if !DBState.db.plugins || DBState.db.plugins.length === 0}
     <span class="text-textcolor2 p-3">{language.noPlugins}</span>
 {/if}
