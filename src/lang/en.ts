@@ -570,6 +570,7 @@ export const languageEnglish = {
     coreJobInterrupted: "The server lost track of this request. Check the chat before sending again.",
     coreInputCancelled: "Send cancelled. Your draft was kept.",
     coreUnavailable: "The server core is not connected.",
+    coreWaking: "Waking up the server...",
     coreReloadBusy: "A reply is still being generated, so the server cannot be refreshed yet. Try again when it finishes.",
     coreAutoSuggestFailed: "Auto suggestions could not be generated; the reply was kept.",
     poInvalidFormat: "Unsupported or invalid .po file format: ",

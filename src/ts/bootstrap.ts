@@ -205,6 +205,10 @@ export async function loadData() {
             } catch (error) {
                 console.warn('[bootstrap] could not reopen last chat:', error)
             }
+            if (isNodeServer) {
+                LoadingStatusState.text = language.coreWaking
+                await (await import('./core/coreClient')).wakeCore()
+            }
             loadedStore.set(true)
 
             startObserveDom()

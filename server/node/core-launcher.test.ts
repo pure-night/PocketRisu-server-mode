@@ -68,3 +68,37 @@ it.skipIf(process.platform === 'win32')('runs the core page and plugin frames in
     launcher.refreshTimezone()
     await vi.waitFor(() => expect(zones().slice(2)).toEqual([['page', 'Asia/Tokyo'], ['frame', 'Asia/Tokyo']]), 10_000)
 })
+
+it.skipIf(process.platform === 'win32')('starting again right after a stop waits for the old browser and starts one', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'core-launcher-test-'))
+    const browser = join(dir, 'browser.cjs')
+    writeFileSync(browser, FAKE_BROWSER)
+    chmodSync(browser, 0o755)
+    vi.stubEnv('RISU_CORE_CHROMIUM', browser)
+    vi.stubEnv('RISU_CORE_LAUNCH', '')
+    const l = launcher = pkg.createCoreLauncher({
+        getCoreUrl: () => 'http://localhost/core.html', mintToken: () => 'token', coreKey: 'key',
+        isCoreConnected: () => true, logger: {} as any,
+    })
+    l.start()
+    await vi.waitFor(() => expect(l.getStatus().state).toBe('running'), 10_000)
+    const first = l.getStatus().pid
+    l.stop()
+    l.start()
+    l.start()
+    await vi.waitFor(() => {
+        expect(l.getStatus().state).toBe('running')
+        expect(l.getStatus().pid).not.toBe(first)
+    }, 10_000)
+    expect(() => process.kill(first!, 0)).toThrow()
+    const launches = () => readFileSync(join(dir, 'log'), 'utf-8').split('\n').filter((line) => line.startsWith('{"tz"')).length
+    expect(launches()).toBe(2)
+
+    // Stopped for good: a start asked for before that is dropped.
+    l.stop()
+    l.start()
+    l.stop()
+    await vi.waitFor(() => expect(l.getStatus().pid).toBeNull(), 10_000)
+    expect(l.getStatus().state).toBe('stopped')
+    expect(launches()).toBe(2)
+})

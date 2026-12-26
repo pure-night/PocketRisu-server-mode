@@ -1053,3 +1053,88 @@ it('reloads the core page once after a long time without use, and only while not
         await new Promise<void>(resolve => idleServer.close(() => resolve()))
     }
 })
+
+it('stops the core once everything has ended for a while, and the next page starts it and waits', async () => {
+    let coreWs: WebSocket | null = null
+    let sinceWorkMs: number | undefined
+    let url = ''
+    let checks = 0
+    const connectCore = async () => {
+        const ws = new WebSocket(`ws://${url}/api/core/ws`)
+        coreWs = ws
+        ws.on('message', (raw) => {
+            const msg = JSON.parse(raw.toString())
+            if (msg.type === 'idle-check') {
+                checks++
+                ws.send(JSON.stringify({ type: 'idle', sinceWorkMs }))
+            }
+            if (msg.type === 'send') setTimeout(() => ws.send(JSON.stringify({ type: 'job', jobId: msg.jobId, state: 'done' })), 20)
+        })
+        await once(ws, 'open')
+        ws.send(JSON.stringify({ type: 'hello', key: host.getCoreKey(), jobs: [] }))
+        await once(ws, 'message')
+    }
+    const stopCore = vi.fn(() => { coreWs?.close(); return true })
+    const startCore = vi.fn(() => { setTimeout(connectCore, 100) })
+    const host = pkg.createCoreHost({
+        savePath, checkAuth: async () => true, logger: {}, stopCore, startCore,
+        sleepAfterMs: 200, idleCheckIntervalMs: 20, wakeTimeoutMs: 1000,
+    })
+    const app = express()
+    host.attachRoutes(app)
+    const server = createServer(app)
+    host.attachWebSocket(server)
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    url = `127.0.0.1:${(server.address() as { port: number }).port}`
+    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+    const post = async (path: string, body = {}) => (await fetch(`http://${url}${path}`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+    })).json()
+    const status = async () => (await fetch(`http://${url}/api/core/status`)).json()
+    try {
+        await connectCore()
+
+        // An open page keeps it running, used or not; the time counts from its end.
+        const page = new AbortController()
+        await fetch(`http://${url}/api/core/events`, { signal: page.signal })
+        await wait(300)
+        expect(checks).toBe(0)
+        page.abort()
+        await wait(120)
+        expect(stopCore).not.toHaveBeenCalled()
+
+        // So does what a plugin did after that.
+        sinceWorkMs = 0
+        await vi.waitFor(() => expect(checks).toBeGreaterThan(0))
+        expect(stopCore).not.toHaveBeenCalled()
+        sinceWorkMs = undefined
+        await vi.waitFor(() => expect(stopCore).toHaveBeenCalledTimes(1))
+        await wait(50)
+        expect(startCore).not.toHaveBeenCalled()
+
+        // Asleep is not an error: the page may go on, and what it sends waits.
+        expect(await status()).toMatchObject({ connected: true, waking: true })
+        const [sent, woken, ticket] = await Promise.all([
+            post('/api/core/send', { chaId: 'char', chatId: 'chat', text: 'hi' }),
+            post('/api/core/wake'),
+            post('/api/plugin-ui/ticket'),
+        ])
+        expect(sent.jobId).toEqual(expect.any(String))
+        expect(woken).toEqual({ ok: true })
+        expect(ticket.ticket).toEqual(expect.any(String))
+        expect(startCore).toHaveBeenCalledTimes(1)
+        expect(await status()).toMatchObject({ connected: true, waking: false })
+
+        // A core that does not come back is reported as before.
+        await vi.waitFor(() => expect(stopCore).toHaveBeenCalledTimes(2), 2000)
+        await wait(50)
+        startCore.mockImplementation(() => {})
+        expect(await post('/api/core/wake')).toEqual({ ok: false })
+        expect(await status()).toMatchObject({ connected: false, waking: false })
+    } finally {
+        coreWs?.terminate()
+        server.closeAllConnections()
+        await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+})

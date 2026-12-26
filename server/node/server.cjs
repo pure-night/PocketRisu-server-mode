@@ -4179,6 +4179,8 @@ app.post('/api/session', async (req, res) => {
         // land first; if they take too long, the boot counts as stale.
         const register = () => sessionLock.register(clientSessionId)
         if (!await whenSessionWritesIdle(register)) sessionLock.register(clientSessionId, true)
+        // A page is opening: have the core ready by the time it is drawn.
+        coreHost.wakeCore()
         console.log('[Session] Session boot registered')
     }
     const token = nodeCrypto.randomBytes(32).toString('hex')
@@ -6919,6 +6921,13 @@ coreHost = createCoreHost({
     getLauncherStatus: () => coreLauncher?.getStatus() ?? null,
     refreshCoreToken: async () => coreLauncher ? coreLauncher.refreshToken() : true,
     onTimezoneChange: () => coreLauncher?.refreshTimezone(),
+    stopCore: () => {
+        // A core this server did not start (or could not) is not its to stop.
+        if (coreLauncher?.getStatus().state !== 'running') return false;
+        coreLauncher.stop();
+        return true;
+    },
+    startCore: () => coreLauncher?.start(),
 });
 coreHost.attachRoutes(app);
 

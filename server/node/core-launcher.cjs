@@ -222,6 +222,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
 
     let started = false
     let stopped = false
+    let startWhenStopped = false
     let currentRun = null
     let restartTimer = null
     let healthTimer = null
@@ -405,6 +406,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
         if (stopped) {
             state = 'stopped'
             detachProcessHooks()
+            if (startWhenStopped) start()
             return
         }
 
@@ -711,6 +713,9 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
     function start() {
         if (disabled) return
         if (started && !stopped) return
+        // One Chromium at a time: the last one is still closing.
+        startWhenStopped = stopped && !!currentRun && !currentRun.terminated
+        if (startWhenStopped) return
 
         stopped = false
         executable = findChromiumExecutable()
@@ -727,6 +732,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
 
     function stop() {
         stopped = true
+        startWhenStopped = false
         if (restartTimer) {
             clearTimeout(restartTimer)
             restartTimer = null

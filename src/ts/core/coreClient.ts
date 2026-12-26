@@ -13,7 +13,7 @@ import {
 import { createChatEditBaseline, diffChatEdits, type ChatEditBaseline } from './chatEdits'
 import { applyPendingRemoteDbEvents, downloadFile, enqueueRemoteDbEvent, flushSaves, forageStorage, isSessionDeactivated } from '../globalApi.svelte'
 import { notifyError, waitAlert } from '../alert'
-import { alertStore, CharEmotion, chatDeselected, ReloadGUIPointer, selectedCharID } from '../stores.svelte'
+import { alertStore, CharEmotion, chatDeselected, claimLoadingOverlay, loadedStore, ReloadGUIPointer, selectedCharID } from '../stores.svelte'
 import { isCoreRuntime } from './coreFlag'
 import { isNodeServer } from '../platform'
 import { applyStreamEvent } from './streamText'
@@ -1410,6 +1410,36 @@ function reconcileJobsFromStatus(serverJobs: any[], changes: any[]): void {
     }
 }
 
+/** Starts the core if the server let it sleep; answers once it is ready (or will not be). */
+export async function wakeCore(): Promise<void> {
+    try {
+        await fetch('/api/core/wake', {
+            method: 'POST',
+            headers: await buildAuthHeaders(timezoneHeader()),
+            credentials: 'same-origin',
+            // The server answers sooner; this is for a connection that died.
+            signal: AbortSignal.timeout(60_000),
+        })
+    } catch (err) {
+        console.warn('[coreClient] could not wake the core:', err)
+    }
+}
+
+// Coming back to a page that stayed open: like a page load, it is covered
+// until the plugins are there again.
+let coreWaking = false
+async function showCoreWaking(): Promise<void> {
+    if (coreWaking || !get(loadedStore) || document.visibilityState === 'hidden') return
+    coreWaking = true
+    const release = claimLoadingOverlay(language.coreWaking)
+    try {
+        await wakeCore()
+    } finally {
+        coreWaking = false
+        release()
+    }
+}
+
 export async function pollCoreStatus(opts?: { skipStreamStart?: boolean }): Promise<boolean> {
     const version = ++statusVersion
     const pollStartStatusSeq = requestStatusSeq
@@ -1432,6 +1462,7 @@ export async function pollCoreStatus(opts?: { skipStreamStart?: boolean }): Prom
             const connected = !!data?.connected
             coreConnected.set(connected)
             coreEnabled.set(connected)
+            if (data?.waking === true) void showCoreWaking()
 
             // A slower status response must not undo a newer SSE update or send.
             if (Array.isArray(data?.jobs)) {

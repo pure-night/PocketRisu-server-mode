@@ -19,6 +19,11 @@ export function beginPluginWork(method: string | undefined): (() => void) | unde
     }
 }
 
+/** How long ago the last request ended; undefined when there was none. */
+export function sincePluginWork(): number | undefined {
+    return lastEndedAt === -Infinity ? undefined : Date.now() - lastEndedAt
+}
+
 export function isPluginWorking(): boolean {
     const now = Date.now()
     for (const work of started) if (now - work.at >= MAX_AGE_MS) started.delete(work)

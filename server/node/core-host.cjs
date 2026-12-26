@@ -28,6 +28,10 @@ const CHAT_EDIT_TIMEOUT_MS = 60_000;
 // once nobody has used a client for this long.
 const IDLE_RELOAD_AFTER_MS = 3 * 60 * 60_000;
 const IDLE_CHECK_INTERVAL_MS = 60_000;
+// The core is stopped this long after the last connection, reply or plugin
+// request ended, and started again by the next page.
+const SLEEP_AFTER_MS = 60 * 60_000;
+const WAKE_TIMEOUT_MS = 45_000;
 // Plugin window messages for a user's own input (a scroll can also come from the plugin).
 const PLUGIN_UI_INPUT_OPS = new Set(['ev', 'fev', 'menu', 'frame-edit']);
 const MAX_RECENT_FINISHED_JOBS = 20;
@@ -345,7 +349,7 @@ function writeCoreKeyFile(savePath, coreKey) {
     return keyPath;
 }
 
-function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, onTimezoneChange = null, draftStore = null, getActiveChat = null, idleReloadAfterMs = IDLE_RELOAD_AFTER_MS, idleCheckIntervalMs = IDLE_CHECK_INTERVAL_MS }) {
+function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, onTimezoneChange = null, draftStore = null, getActiveChat = null, stopCore = null, startCore = null, sleepAfterMs = SLEEP_AFTER_MS, wakeTimeoutMs = WAKE_TIMEOUT_MS, idleReloadAfterMs = IDLE_RELOAD_AFTER_MS, idleCheckIntervalMs = IDLE_CHECK_INTERVAL_MS }) {
     if (!savePath) throw new Error('createCoreHost requires savePath');
     if (typeof checkAuth !== 'function') throw new Error('createCoreHost requires checkAuth');
 
@@ -578,6 +582,10 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     const pluginUiTickets = new Map(); // ticket -> expiresAt
     let lastUsedAt = Date.now();
     let usedSinceIdleReload = false;
+    let lastActiveAt = Date.now();     // when the last connection, reply or plugin request ended
+    let asleep = false;                // stopped on purpose, until someone comes back
+    let waking = null;                 // resolves once the started core is connected, or in time
+    let wakeDone = null;
     let activePhoneWs = null;          // newest phone connection wins
 
     function isPhoneConnected() {
@@ -585,14 +593,57 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     }
 
     function noteUse() {
-        lastUsedAt = Date.now();
+        lastUsedAt = lastActiveAt = Date.now();
         usedSinceIdleReload = true;
     }
 
-    function isIdleReloadDue() {
-        return usedSinceIdleReload && Date.now() - lastUsedAt >= idleReloadAfterMs &&
-            isCoreConnected() && jobsById.size === 0 && activeRequestStatuses.size === 0 &&
+    function hasNoWork() {
+        return isCoreConnected() && jobsById.size === 0 && activeRequestStatuses.size === 0 &&
             pendingPreviews.size === 0 && pendingCoreAlerts.size === 0;
+    }
+
+    function isIdleReloadDue() {
+        return usedSinceIdleReload && Date.now() - lastUsedAt >= idleReloadAfterMs && hasNoWork();
+    }
+
+    function isSleepDue() {
+        return !!stopCore && sseClients.size === 0 && !isPhoneConnected() &&
+            Date.now() - lastActiveAt >= sleepAfterMs && hasNoWork();
+    }
+
+    // The core answered that nothing works there either and its edits are saved.
+    function handleCoreIdle(sinceWorkMs) {
+        if (Number.isFinite(sinceWorkMs)) lastActiveAt = Math.max(lastActiveAt, Date.now() - sinceWorkMs);
+        if (isSleepDue() && stopCore()) {
+            asleep = true;
+            logger.info?.('[CoreHost] Core stopped: nobody was connected for a while');
+            return;
+        }
+        void reloadIdleCore();
+    }
+
+    function wakeCore() {
+        if (!asleep) return;
+        asleep = false;
+        lastActiveAt = Date.now();
+        logger.info?.('[CoreHost] Starting the core again');
+        waking = new Promise((resolve) => {
+            const timer = setTimeout(() => wakeDone?.(), wakeTimeoutMs);
+            timer.unref();
+            wakeDone = () => {
+                clearTimeout(timer);
+                waking = wakeDone = null;
+                resolve();
+            };
+        });
+        startCore?.();
+    }
+
+    // Requests that need the core start it when it sleeps, and wait for it.
+    async function coreReady() {
+        wakeCore();
+        if (waking) await waking;
+        return isCoreConnected();
     }
 
     async function reloadCorePage() {
@@ -640,6 +691,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     function removeSseClient(res) {
         const removed = sseClients.delete(res);
         if (removed) {
+            lastActiveAt = Date.now();
             notifySseClients();
         }
         if (sseClients.size === 0) dropPendingCoreAlerts();
@@ -938,7 +990,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             return;
         }
         if (msg.type === 'idle') {
-            void reloadIdleCore();
+            handleCoreIdle(msg.sinceWorkMs);
             return;
         }
         if (msg.type === 'job') {
@@ -1280,7 +1332,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 return res.status(400).json({ error: 'chaId, chatId (non-empty strings) and text (string, when mode is send) are required' });
             }
 
-            if (!isCoreConnected()) {
+            if (!await coreReady()) {
                 return res.status(503).json({ error: 'Core is not connected' });
             }
 
@@ -1393,7 +1445,8 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             const active = Array.from(jobsById.values()).map(serializeJob);
             const finished = recentFinishedJobs.map(serializeJob);
             return res.json({
-                connected: isCoreConnected(),
+                connected: isCoreConnected() || asleep || !!waking,
+                waking: asleep || !!waking,
                 jobs: [...active, ...finished],
                 batches: Array.from(batchRecords.values(), serializeBatch),
                 chatChanges: Array.from(recentChatChanges.values()),
@@ -1442,7 +1495,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 dispatchPayload = { kind: 'po', fileName: sanitizedFileName, content };
             }
 
-            if (!isCoreConnected()) {
+            if (!await coreReady()) {
                 return res.status(503).json({ error: 'Core is not connected' });
             }
 
@@ -1688,6 +1741,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         app.get('/api/core/events', async (req, res) => {
             if (!await checkAuth(req, res)) return;
             noteClientTimezone(req);
+            wakeCore();
 
             req.socket?.setTimeout?.(0);
             res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1773,7 +1827,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 return res.status(400).json({ error: 'chaId, chatId (non-empty strings) and optional text (string) are required' });
             }
 
-            if (!isCoreConnected()) {
+            if (!await coreReady()) {
                 return res.status(503).json({ error: 'Core is not connected' });
             }
 
@@ -1835,7 +1889,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 !Array.isArray(ops) || ops.length === 0 || ops.length > 10000) {
                 return res.status(400).json({ error: 'chaId, chatId and ops are required' });
             }
-            if (!isCoreConnected()) {
+            if (!await coreReady()) {
                 return res.status(503).json({ error: 'Core is not connected' });
             }
             const requestId = crypto.randomUUID();
@@ -1875,6 +1929,8 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         // gets a short-lived one-time ticket over an authenticated request.
         app.post('/api/plugin-ui/ticket', async (req, res) => {
             if (!await checkAuth(req, res)) return;
+            // Not before the core can answer what the page asks it to draw.
+            await coreReady();
             const now = Date.now();
             for (const [t, exp] of pluginUiTickets) {
                 if (exp < now) pluginUiTickets.delete(t);
@@ -1905,7 +1961,14 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             if (activeJobsByChat.size > 0) {
                 return res.status(409).json({ error: 'A chat is still being generated' });
             }
+            await coreReady();
             return res.json({ ok: await reloadCorePage() });
+        });
+
+        // A page shows its loading screen until this answers.
+        app.post('/api/core/wake', async (req, res) => {
+            if (!await checkAuth(req, res)) return;
+            return res.json({ ok: await coreReady() });
         });
 
         // A client reports now and then that someone is using it.
@@ -1933,7 +1996,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
 
     function attachWebSocket(server) {
         const idleTimer = setInterval(() => {
-            if (isIdleReloadDue()) sendToCore({ type: 'idle-check' });
+            if (isSleepDue() || isIdleReloadDue()) sendToCore({ type: 'idle-check' });
         }, idleCheckIntervalMs);
         idleTimer.unref();
         server.on('close', () => clearInterval(idleTimer));
@@ -2002,6 +2065,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 clearInterval(pingTimer);
                 if (activePhoneWs === ws) {
                     activePhoneWs = null;
+                    lastActiveAt = Date.now();
                     sendToCore({ type: 'pui', op: 'phone-gone' });
                 }
             });
@@ -2077,6 +2141,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                         ws.close(1011, 'Failed to send ack');
                         return;
                     }
+                    wakeDone?.();
                     // The phone socket may have stayed open while the core restarted.
                     sendToPhone({ type: 'pui', op: 'resync' });
                     // Tell the core the current root DB revision so it can catch up on
@@ -2142,6 +2207,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         getRequestOrigin,
         isRootDbWriteRequest,
         isCoreConnected,
+        wakeCore,
         getCoreKey: () => coreKey,
         getTimezone: () => timezone,
         broadcastDbEvent,

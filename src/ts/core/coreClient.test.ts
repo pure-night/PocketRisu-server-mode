@@ -8,6 +8,7 @@ import {
     endCorePendingSend,
     isCoreChatSaveBlocked,
     isServerTranslationFailed,
+    isServerCoreEnabled,
     pollCoreStatus,
     previewCurrentChat,
     send,
@@ -21,6 +22,7 @@ import {
 import { requestStatuses } from '../status/requestStatus'
 
 const mocks = vi.hoisted(() => ({
+    overlay: vi.fn(),
     flush: vi.fn(),
     reload: vi.fn(),
     notify: vi.fn(),
@@ -78,10 +80,13 @@ vi.mock('../../lang', () => ({ language: {
     coreUnavailable: 'not connected', coreInputCancelled: 'cancelled',
 } }))
 vi.mock('../plugins/pluginStorageStore', () => ({}))
+const loadedStore = writable(true)
 vi.mock('../stores.svelte', () => ({
     get CharEmotion() { return charEmotionStore },
     get selectedCharID() { return selectedCharStore },
     get chatDeselected() { return chatDeselectedStore },
+    get loadedStore() { return loadedStore },
+    claimLoadingOverlay: mocks.overlay,
     selIdState: { selId: 0 },
     DBState: { get db() { return mocks.db } },
 }))
@@ -1128,4 +1133,40 @@ test('reports use at the start and on input, at most every few minutes', async (
     } finally {
         vi.useRealTimers()
     }
+})
+
+test('a page that comes back to a sleeping core stays covered until the core is awake', async () => {
+    const release = vi.fn()
+    mocks.overlay.mockReset().mockReturnValue(release)
+    let waking = true
+    let answer!: () => void
+    const wakes = vi.fn()
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/core/wake') {
+            wakes()
+            await new Promise<void>(resolve => { answer = resolve })
+            waking = false
+            return Response.json({ ok: true })
+        }
+        if (url === '/api/core/status') return Response.json({ connected: true, waking, jobs: [] })
+        return new Promise<Response>((_, reject) => init?.signal?.addEventListener('abort', () => reject(new DOMException('', 'AbortError'))))
+    }))
+    // The loading screen of a page load covers it already.
+    loadedStore.set(false)
+    await pollCoreStatus({ skipStreamStart: true })
+    expect(mocks.overlay).not.toHaveBeenCalled()
+
+    loadedStore.set(true)
+    await pollCoreStatus({ skipStreamStart: true })
+    await pollCoreStatus({ skipStreamStart: true })
+    await vi.waitFor(() => expect(wakes).toHaveBeenCalledTimes(1))
+    expect(mocks.overlay).toHaveBeenCalledTimes(1)
+    expect(release).not.toHaveBeenCalled()
+    // The server is usable meanwhile: what is sent now waits there.
+    expect(isServerCoreEnabled()).toBe(true)
+    answer()
+    await vi.waitFor(() => expect(release).toHaveBeenCalledTimes(1))
+
+    await pollCoreStatus({ skipStreamStart: true })
+    expect(mocks.overlay).toHaveBeenCalledTimes(1)
 })

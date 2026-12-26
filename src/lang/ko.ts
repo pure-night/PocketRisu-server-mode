@@ -644,6 +644,7 @@ export const languageKorean = {
   coreJobInterrupted: "서버에서 요청의 완료 여부를 확인할 수 없습니다. 다시 보내기 전에 채팅을 확인해 주세요.",
   coreInputCancelled: "전송을 취소했습니다. 입력한 내용은 초안에 남아 있습니다.",
   coreUnavailable: "서버 코어에 연결되지 않았습니다.",
+  coreWaking: "서버를 깨우는 중...",
   coreReloadBusy: "생성 중이라 서버까지 새로고침할 수 없습니다. 끝난 뒤 다시 눌러 주세요.",
   coreAutoSuggestFailed: "자동 제안을 생성하지 못했습니다. 답변 본문은 그대로 보존되었습니다.",
   poInvalidFormat: "지원하지 않거나 잘못된 .po 파일 형식입니다: ",

@@ -1330,29 +1330,34 @@ test('P4 general auto-suggest skips deleted output or user-message replacement b
 })
 
 test('an unused core offers a reload only while neither a job nor a plugin request runs', async () => {
-    const asked = () => {
+    const asked = async () => {
         frames.length = 0
         socket.receive({ type: 'idle-check' })
+        for (let i = 0; i < 5; i++) await Promise.resolve()
         return frames.some(f => f.type === 'idle')
     }
-    expect(asked()).toBe(true)
+    expect(await asked()).toBe(true)
+    // Edits that could not be saved would be lost with the page.
+    mocks.flush.mockResolvedValueOnce(false)
+    expect(await asked()).toBe(false)
 
     let finish!: (ok: boolean) => void
     mocks.generate.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
     socket.receive(send)
     await vi.waitFor(() => expect(mocks.generate).toHaveBeenCalled())
-    expect(asked()).toBe(false)
+    expect(await asked()).toBe(false)
     finish(true)
-    await vi.waitFor(() => expect(asked()).toBe(true))
+    await vi.waitFor(async () => expect(await asked()).toBe(true))
 
     vi.useFakeTimers({ toFake: ['Date'] })
     try {
         const end = beginPluginWork('nativeFetch')!
-        expect(asked()).toBe(false)
+        expect(await asked()).toBe(false)
         end()
-        expect(asked()).toBe(false)
+        expect(await asked()).toBe(false)
         vi.setSystemTime(Date.now() + 61_000)
-        expect(asked()).toBe(true)
+        expect(await asked()).toBe(true)
+        expect(frames.find(f => f.type === 'idle').sinceWorkMs).toBe(61_000)
     } finally {
         vi.useRealTimers()
     }
