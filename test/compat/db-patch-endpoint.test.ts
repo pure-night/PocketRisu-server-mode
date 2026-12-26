@@ -209,4 +209,34 @@ describe('/api/patch endpoint', () => {
     const recovered = await sendPatch([{ op: 'replace', path: '/characters/0/name', value: 'recovered' }], after.hash)
     expect(recovered.status).toBe(200)
   })
+
+  test('saves, reads and page loads all name the same content alike', async () => {
+    const { createDatabaseEtag } = require('../../server/node/db-etag.cjs')
+    for (const value of ['one', 'two', 'three']) {
+      const now = await readDb()
+      const res = await sendPatch([{ op: 'replace', path: '/characters/1/name', value }], now.hash)
+      const { etag } = await res.json() as { etag: string }
+      const after = await readDb()
+      expect(after.etag).toBe(etag)
+      // Nothing kept from an earlier revision: the served content alone gives the same value.
+      expect(createDatabaseEtag(utils.encodeRisuSaveLegacy)(after.db)).toBe(etag)
+      const again = await client.fetch('/api/read', { headers: { 'file-path': DB_KEY_HEX, 'if-none-match': etag } })
+      expect(again.status).toBe(304)
+      const sync = await client.fetch('/api/db/sync', { method: 'POST', headers: { 'content-type': 'application/octet-stream' } })
+      expect(sync.headers.get('x-db-etag')).toBe(etag)
+      await sync.arrayBuffer()
+    }
+  })
+
+  test('sends a stored image as it is, and compresses text', async () => {
+    const image = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(20000, 7)])
+    const text = Buffer.alloc(20000, 'a')
+    for (const [name, body, encoded] of [['assets/e.png', image, null], ['assets/e.txt', text, 'gzip']] as const) {
+      const hex = Buffer.from(name).toString('hex')
+      await client.fetch('/api/write', { method: 'POST', headers: { 'content-type': 'application/octet-stream', 'file-path': hex }, body })
+      const res = await client.fetch('/api/read', { headers: { 'file-path': hex, 'accept-encoding': 'gzip' } })
+      expect(res.headers.get('content-encoding')).toBe(encoded)
+      expect(Buffer.from(await res.arrayBuffer()).equals(body)).toBe(true)
+    }
+  })
 })

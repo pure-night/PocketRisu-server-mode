@@ -36,6 +36,7 @@ const { createRequestLogs } = require('./request-logs.cjs');
 const { applyPatch } = require('fast-json-patch');
 const { decodeRisuSave, encodeRisuSaveLegacy, calculateHash, normalizeJSON, normalizeForwardHeaders, hasRemoteBlocks, hasSplitChatBlocks } = require('./utils.cjs');
 const { createPatchHashCache, decodePointerSegment } = require('./patch-hash-cache.cjs');
+const { createDatabaseEtag } = require('./db-etag.cjs');
 const { clonePatchSnapshot } = require('./patch-selective-clone.cjs');
 const pluginStorage = require('./plugin-storage-store.cjs');
 const upstreamPluginStorage = require('./upstream-plugin-storage.cjs');
@@ -91,9 +92,8 @@ function computeBufferEtag(buffer) {
     return nodeCrypto.createHash('md5').update(buffer).digest('hex');
 }
 
-function computeDatabaseEtagFromObject(databaseObject) {
-    return computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(databaseObject)));
-}
+// Every database.bin ETag of a client view comes from here, whichever route asks.
+const computeDatabaseEtag = createDatabaseEtag(encodeRisuSaveLegacy);
 
 // Per-root-key and per-character hashes of a client-view database, in the
 // hex form RisuSavePatcher.describeHashMismatch compares against its own
@@ -501,7 +501,7 @@ async function getCurrentDbEtag() {
             const loaded = await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: false }));
             if (!loaded || !dbCache[DB_HEX_KEY]) return null;
         }
-        dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY])));
+        dbEtag = computeDatabaseEtag(dbCache[DB_HEX_KEY]);
         return dbEtag;
     } catch {
         return null;
@@ -1304,7 +1304,16 @@ function replaceCachedAssetManifestDescriptor(database, kind, ownerId, descripto
     };
 }
 
+// The core's browser runs on this machine: compressing for it costs time on both
+// ends and saves no network. Its page and scripts carry no core key.
+function isLocalCoreBrowser(req) {
+    return /^(127\.|::1$|::ffff:127\.)/.test(req.socket?.remoteAddress ?? '')
+        && !req.headers['x-forwarded-for']
+        && /\bHeadlessChrome\//.test(req.headers['user-agent'] ?? '');
+}
+
 function shouldCompress(req, res) {
+    if (res.locals.precompressed || isLocalCoreBrowser(req)) return false;
     // Proxy/hub-proxy: pass through external responses without compression.
     // Original upstream server has no compression middleware at all,
     // so proxy responses were never compressed in the first place.
@@ -4487,8 +4496,9 @@ app.post('/api/set_password', async (req, res) => {
     }
 })
 
-// The stripped database.bin a client loads, encoded.
-async function encodeClientDatabase() {
+// The stripped database a client loads. Encode it and take its ETag without an
+// await in between, or the two can belong to different revisions.
+async function getClientDatabase() {
     // Cold load runs under the storage queue so it cannot
     // race a cold /api/patch (see loadDbCacheIfMissing). A
     // warm cache is served directly without queueing, so a
@@ -4496,7 +4506,7 @@ async function encodeClientDatabase() {
     if (!dbCache[DB_HEX_KEY]) {
         await queueStorageOperation(() => loadDbCacheIfMissing({ createBackup: true }));
     }
-    return Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY]));
+    return dbCache[DB_HEX_KEY];
 }
 
 // The same database.bin /api/read serves, minus the pieces the client still
@@ -4507,12 +4517,13 @@ app.post('/api/db/sync', async (req, res, next) => {
     try {
         await flushPendingDb();
         if (!kvSize('database/database.bin')) return res.status(404).json({ error: 'Database not found' });
-        const value = await encodeClientDatabase();
-        dbEtag = computeBufferEtag(value);
+        const clientDb = await getClientDatabase();
+        dbEtag = computeDatabaseEtag(clientDb);
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('x-db-etag', dbEtag);
         if (req.headers['if-none-match'] === dbEtag) return res.status(304).end();
         res.setHeader('Content-Type', 'application/octet-stream');
+        const value = Buffer.from(encodeRisuSaveLegacy(clientDb));
         res.send(encodeDbSync(value, Buffer.isBuffer(req.body) ? req.body : null));
     } catch (error) {
         logger.error('[DbSync] Failed to read database.bin', error);
@@ -4572,24 +4583,26 @@ app.get('/api/read', async (req, res, next) => {
             // Strip chat payloads and asset manifests from database.bin — the
             // client gets stubs and descriptors only.
             if (key === 'database/database.bin') {
+                let unchanged = false;
                 try {
-                    value = await encodeClientDatabase();
+                    const clientDb = await getClientDatabase();
+                    dbEtag = computeDatabaseEtag(clientDb);
+                    unchanged = req.headers['if-none-match'] === dbEtag;
+                    if (!unchanged) value = Buffer.from(encodeRisuSaveLegacy(clientDb));
                 } catch (e) {
                     // Log the Error itself (not just e.message) so logger.*
                     // tags it and the Express middleware won't re-log after next().
                     logger.error('[Read] Failed to strip chats from database.bin', e);
                     return next(e);
                 }
-                dbEtag = computeBufferEtag(value);
-                if (req.headers['if-none-match'] === dbEtag) {
-                    return res.status(304).end();
-                }
+                if (unchanged) return res.status(304).end();
                 res.setHeader('x-db-etag', dbEtag);
             }
             res.setHeader('Content-Type', 'application/octet-stream');
             // The client gives each of these its own address, so the browser
             // can keep it and only ask whether it is still current.
             if (key.startsWith('cache/')) res.setHeader('Cache-Control', 'private, no-cache');
+            if (detectMime(value) !== 'application/octet-stream') res.locals.precompressed = true;
             res.send(value);
         }
     } catch (error) {
@@ -4836,7 +4849,7 @@ app.post('/api/write', async (req, res, next) => {
                 // not slip through that window, so derive it from the current
                 // client view when the writer sent a precondition.
                 if (ifMatch && !dbEtag && (await loadDbCacheIfMissing())) {
-                    dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[DB_HEX_KEY])));
+                    dbEtag = computeDatabaseEtag(dbCache[DB_HEX_KEY]);
                 }
                 if (ifMatch && dbEtag && ifMatch !== dbEtag) {
                     res.status(409).send({
@@ -4977,7 +4990,7 @@ app.post('/api/write', async (req, res, next) => {
                     // split above may have emptied pluginCustomStorage, so
                     // the client's copy and the served copy differ.
                     persistedView = normalizeJSON(stripDatabaseForClient(fullDb, { reconcileManifests: true }));
-                    persistedEtag = computeDatabaseEtagFromObject(persistedView);
+                    persistedEtag = computeDatabaseEtag(persistedView);
                     // Hashes of that same view, so the client can tell at once
                     // whether the baseline it re-seeds from its own bytes matches
                     // what the server holds — a silent difference here is what
@@ -5129,7 +5142,7 @@ app.post('/api/patch', async (req, res, next) => {
                 );
                 let currentEtag;
                 try {
-                    currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                    currentEtag = computeDatabaseEtag(dbCache[filePath]);
                     dbEtag = currentEtag;
                 } catch {}
                 res.status(409).send({
@@ -5150,7 +5163,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected ${partition.rejected.length} plugin-storage op(s) (client must full-write): ${sample}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtag(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5184,7 +5197,7 @@ app.post('/api/patch', async (req, res, next) => {
                 if (decodedKey === 'database/database.bin') {
                     // Encode failure must not upgrade this 409 into a 500.
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtag(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     try {
@@ -5237,7 +5250,7 @@ app.post('/api/patch', async (req, res, next) => {
             if (Array.isArray(patch) && patch.length === 0) {
                 applyPluginKvOps();
                 if (pluginKvOps.length > 0 && decodedKey === 'database/database.bin') {
-                    dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                    dbEtag = computeDatabaseEtag(dbCache[filePath]);
                 }
                 const emptyPayload = {
                     success: true,
@@ -5260,7 +5273,7 @@ app.post('/api/patch', async (req, res, next) => {
             if (decodedKey === 'database/database.bin') {
                 if (!dbEtag) {
                     try {
-                        dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        dbEtag = computeDatabaseEtag(dbCache[filePath]);
                     } catch {}
                 }
                 etagBefore = dbEtag;
@@ -5301,7 +5314,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected: ${manifestLosses.length} owner(s) would lose their asset manifest: ${sample}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtag(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5324,7 +5337,7 @@ app.post('/api/patch', async (req, res, next) => {
                     logger.warn(`[Patch] Rejected: ${archiveConflict}`);
                     let currentEtag;
                     try {
-                        currentEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                        currentEtag = computeDatabaseEtag(dbCache[filePath]);
                         dbEtag = currentEtag;
                     } catch {}
                     res.status(409).send({
@@ -5388,7 +5401,7 @@ app.post('/api/patch', async (req, res, next) => {
             // Update ETag after successful patch (based on stripped version)
             patchStage = 'etag';
             if (decodedKey === 'database/database.bin') {
-                dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(dbCache[filePath])));
+                dbEtag = computeDatabaseEtag(dbCache[filePath]);
             }
             timings.etagMs = lap();
             timings.totalMs = Math.round(performance.now() - patchStartedAt);
@@ -5503,7 +5516,7 @@ app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) =>
             let etagBefore = dbEtag;
             if (!etagBefore) {
                 try {
-                    etagBefore = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(currentDb)));
+                    etagBefore = computeDatabaseEtag(currentDb);
                     dbEtag = etagBefore;
                 } catch {}
             }
@@ -5538,7 +5551,7 @@ app.patch('/api/asset-manifests/owner/:kind/:ownerId', async (req, res, next) =>
             // The client view changed, so a full write carrying the
             // pre-edit etag must conflict instead of reconciling its stale
             // inline asset list over this manifest revision.
-            dbEtag = computeBufferEtag(Buffer.from(encodeRisuSaveLegacy(nextDatabase)));
+            dbEtag = computeDatabaseEtag(nextDatabase);
             scheduleDatabasePersist('asset-manifest');
             const origin = coreHost?.getRequestOrigin(req) ?? 'unknown';
             coreHost?.broadcastDbEvent({
