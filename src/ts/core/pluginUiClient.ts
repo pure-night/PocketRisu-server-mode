@@ -11,6 +11,7 @@ import { applyProviderSnapshot } from 'src/ts/plugins/pluginProviders.svelte'
 import { isNodeServer } from 'src/ts/platform'
 import { isCoreRuntime } from './coreFlag'
 import { fixBatchUnits, watchFrameHeight } from './frameViewport'
+import { packBatch } from './sharedNodes'
 import { ReceivedTexts, SentTexts } from './sharedTexts'
 import type { DisplayTarget } from './chatDisplay.svelte'
 import { language } from 'src/lang'
@@ -320,7 +321,7 @@ function sendScreen() {
     lastCtx = ''
     sendCtx(true)
     sendDevice(true)
-    send({ op: 'batch', session, batch: mirror.snapshot() })
+    send({ op: 'batch', session, batch: packBatch(mirror.snapshot(), sentTexts) })
 }
 
 function handleMessage(raw: string) {
@@ -577,7 +578,7 @@ export function startPluginUiClient() {
         doc: document,
         prefix: `p${Math.random().toString(36).slice(2, 7)}_`,
         send: (batch) => {
-            send({ op: 'batch', batch })
+            if (isOpen()) send({ op: 'batch', batch: packBatch(batch, sentTexts) })
         },
         skipElement: (el) => {
             const n = el.localName

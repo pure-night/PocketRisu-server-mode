@@ -8,6 +8,7 @@
 
 import { DomMirror, type DomBatch } from 'src/ts/plugins/apiV3/domSync'
 import type { DisplayTarget } from './chatDisplay.svelte'
+import { unpackBatch } from './sharedNodes'
 import { ReceivedTexts, SentTexts } from './sharedTexts'
 import { syncSafeLocalStorage } from 'src/ts/plugins/pluginSafeClass'
 import { providerSnapshot } from 'src/ts/plugins/pluginProviders.svelte'
@@ -26,6 +27,7 @@ let sender: ((msg: Record<string, unknown>) => void) | null = null
 // No report yet (headless use) differs from an explicit selection clear.
 let phoneContext: PhoneContext | null | undefined
 let phoneConnected = false
+let resyncAsked = false
 let phoneSession = ''
 const sentTexts = new SentTexts()
 const receivedTexts = new ReceivedTexts()
@@ -372,8 +374,8 @@ export function handlePluginUiMessage(msg: any) {
         return
     }
     if (msg.op === 'batch' && msg.batch && typeof msg.batch === 'object') {
-        const batch = msg.batch as DomBatch
-        if (batch.snap) {
+        if (msg.batch.snap) {
+            resyncAsked = false
             offlineScreen?.remove()
             offlineScreen = null
             phoneConnected = true
@@ -392,7 +394,14 @@ export function handlePluginUiMessage(msg: any) {
             send({ op: 'root-keys', session: phoneSession, types: [...rootKeyEvents] })
             for (const [name, frame] of frames) if (frame.shown) openOnPhone(name, frame)
         }
-        mirror!.applyRemote(batch)
+        const batch = unpackBatch(msg.batch, receivedTexts)
+        if (batch) mirror!.applyRemote(batch)
+        // The phone counts on something this side does not have: start over,
+        // once, with a full picture. (Unconnected, one is on its way already.)
+        else if (phoneConnected && !resyncAsked) {
+            resyncAsked = true
+            send({ op: 'resync', session: phoneSession })
+        }
         return
     }
     if (msg.op === 'ev') {

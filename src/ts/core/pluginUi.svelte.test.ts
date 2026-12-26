@@ -445,6 +445,44 @@ test('redrawing the same message sends its text once, runs the plugins each time
     setPluginUiDisplayRunner(async data => data)
 })
 
+test('redrawn messages reach the plugins in full but travel as numbers, and a core that lost them gets a new picture', async () => {
+    const list = document.createElement('div')
+    list.id = 'redrawn'
+    document.body.append(list)
+    const redraw = async (last: string) => {
+        list.innerHTML = Array.from({ length: 20 }, (_, i) => `<div class="m"><p>${`message ${i} `.repeat(40)}</p><button>edit</button></div>`).join('') + `<p>${last}</p>`
+        const from = outgoing.length
+        await vi.advanceTimersByTimeAsync(200)
+        return outgoing.slice(from).filter(m => m.op === 'batch')
+    }
+    const shown = () => getPluginShadowDocument().getElementById('redrawn')?.innerHTML
+    const deliver = (msgs: Record<string, unknown>[]) => msgs.forEach(m => handlePluginUiMessage(JSON.parse(JSON.stringify(m))))
+    const first = await redraw('one')
+    deliver(first)
+    expect(shown()).toBe(list.innerHTML)
+    const second = await redraw('two')
+    deliver(second)
+    expect(shown()).toBe(list.innerHTML)
+    expect(JSON.stringify(second).length).toBeLessThan(JSON.stringify(first).length / 5)
+
+    // Two batches the core cannot read: it asks once, and is right again after.
+    const asked = incoming.length
+    for (const last of ['three', 'four']) {
+        const lost = JSON.parse(JSON.stringify(await redraw(last)).replace(/\{"n":\d+\}/g, '{"n":999999}'))
+        deliver(lost)
+    }
+    const requests = incoming.slice(asked).filter(m => m.op === 'resync')
+    expect(requests).toHaveLength(1)
+    const from = outgoing.length
+    socket.receive(requests[0])
+    deliver(outgoing.slice(from).filter(m => m.op === 'batch' || m.op === 'ctx'))
+    expect(shown()).toBe(list.innerHTML)
+    deliver(await redraw('five'))
+    expect(shown()).toBe(list.innerHTML)
+    list.remove()
+    await vi.advanceTimersByTimeAsync(200)
+})
+
 test('a streaming reply is passed through until it is complete, then drawn by the page', async () => {
     selected.set(0)
     const { DBState } = await import('../stores.svelte')

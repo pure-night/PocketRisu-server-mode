@@ -17,8 +17,8 @@ export class SentTexts {
     private next = 1
     private fresh = false
 
-    pack(text: string): PackedText {
-        if (text.length < MIN_CHARS) return text
+    pack(text: string, min = MIN_CHARS): PackedText {
+        if (text.length < min) return text
         const known = this.numbers.get(text)
         if (known !== undefined) return { n: known }
         if (this.chars + text.length > MAX_CHARS) {
