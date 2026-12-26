@@ -284,6 +284,7 @@ it('asks the still-connected phone for a fresh plugin UI snapshot when the core 
     const phone = new WebSocket(`${ui.replace('http:', 'ws:')}/ws?ticket=${ticket}`)
     try {
         await once(phone, 'open')
+        expect(phone.extensions).toContain('permessage-deflate')
         core.close()
         await once(core, 'close')
         const response = once(phone, 'message')

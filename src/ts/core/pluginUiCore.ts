@@ -8,6 +8,7 @@
 
 import { DomMirror, type DomBatch } from 'src/ts/plugins/apiV3/domSync'
 import type { DisplayTarget } from './chatDisplay.svelte'
+import { ReceivedTexts, SentTexts } from './sharedTexts'
 import { syncSafeLocalStorage } from 'src/ts/plugins/pluginSafeClass'
 import { providerSnapshot } from 'src/ts/plugins/pluginProviders.svelte'
 import type { PhoneDevice } from 'src/ts/plugins/apiV3/frameMirror'
@@ -26,6 +27,8 @@ let sender: ((msg: Record<string, unknown>) => void) | null = null
 let phoneContext: PhoneContext | null | undefined
 let phoneConnected = false
 let phoneSession = ''
+const sentTexts = new SentTexts()
+const receivedTexts = new ReceivedTexts()
 let coreJobChat: () => string | null = () => null
 let displayRunner: ((data: string) => Promise<string>) | null = null
 let displayLookup: ((target: DisplayTarget, input: string) => Promise<string | null>) | null = null
@@ -333,6 +336,18 @@ function dispatchPhoneEvent(ev: any) {
     target.dispatchEvent(event)
 }
 
+function sendDisplayResult(reqId: unknown, session: string, input: string, result: string | null) {
+    if (result === input) send({ op: 'display-result', reqId, session, unchanged: true })
+    // A phone that has moved on to a new session drops this answer, so it must
+    // not count as a text that phone has.
+    else send({ op: 'display-result', reqId, session, data: result !== null && session === phoneSession ? sentTexts.pack(result) : result })
+}
+
+function forgetSharedTexts() {
+    sentTexts.clear()
+    receivedTexts.clear()
+}
+
 export function handlePluginUiMessage(msg: any) {
     if (!msg || typeof msg !== 'object') return
     getPluginShadowDocument()
@@ -341,6 +356,7 @@ export function handlePluginUiMessage(msg: any) {
         phoneSession = ''
         phoneContext = undefined
         resetSentAssets()
+        forgetSharedTexts()
         ctxReady = Promise.resolve()
         const old = shadowDoc?.querySelector('.default-chat-screen')
         if (old && old !== offlineScreen && mirror?.getId(old)) old.remove()
@@ -363,6 +379,7 @@ export function handlePluginUiMessage(msg: any) {
             phoneConnected = true
             phoneSession = typeof msg.session === 'string' ? msg.session : ''
             resetSentAssets()
+            forgetSharedTexts()
             mirror!.resetForNewRemote()
             rects.clear()
             // A phone sharing its plugin localStorage for the first time adds
@@ -463,13 +480,20 @@ export function handlePluginUiMessage(msg: any) {
         return
     }
     if (msg.op === 'display-cache') {
-        const { reqId, target, data, session } = msg
+        const { reqId, session } = msg
+        const data = receivedTexts.unpack(msg.data)
+        const text = receivedTexts.unpack(msg.target?.text)
         const ctx = phoneContext
         const ready = ctxReady
         if (session !== phoneSession || !phoneConnected) return
+        if (data === undefined || text === undefined) {
+            send({ op: 'display-result', reqId, session, missing: true })
+            return
+        }
+        const target: DisplayTarget = { ...msg.target, text }
         void ready.then(async () => {
-            if (ready !== ctxReady || !ctx || session !== phoneSession || ctx.chaId !== target?.chaId ||
-                ctx.chatId !== target.chatId || typeof data !== 'string') return data
+            if (ready !== ctxReady || !ctx || session !== phoneSession || ctx.chaId !== target.chaId ||
+                ctx.chatId !== target.chatId) return data
             const result = await displayLookup?.(target, data)
             if (ready !== ctxReady || session !== phoneSession) return data
             const active = coreJobChat()
@@ -477,14 +501,18 @@ export function handlePluginUiMessage(msg: any) {
         }).catch(err => {
             console.error('[pluginUi] display lookup failed', err)
             return data
-        }).then(result => send({ op: 'display-result', reqId, session, data: result }))
+        }).then(result => sendDisplayResult(reqId, session, data, result))
         return
     }
     if (msg.op === 'display') {
         const reqId = msg.reqId
-        const data = typeof msg.data === 'string' ? msg.data : ''
         const run = displayRunner ?? (async (d: string) => d)
         const session = phoneSession
+        const data = receivedTexts.unpack(msg.data)
+        if (data === undefined) {
+            send({ op: 'display-result', session, reqId, missing: true })
+            return
+        }
         const ctx = phoneContext
         // Draw only once the phone's chat is loaded, or plugins see no messages.
         ctxReady
@@ -494,10 +522,10 @@ export function handlePluginUiMessage(msg: any) {
                     (active !== null && active !== ctx?.chatId)) return data
                 return run(data)
             })
-            .then((out) => send({ op: 'display-result', session, reqId, data: out }))
+            .then((out) => sendDisplayResult(reqId, session, data, out))
             .catch((err) => {
                 console.error('[pluginUi] display callback failed', err)
-                send({ op: 'display-result', session, reqId, data })
+                sendDisplayResult(reqId, session, data, data)
             })
         return
     }

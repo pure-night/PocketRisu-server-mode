@@ -11,6 +11,7 @@ import { applyProviderSnapshot } from 'src/ts/plugins/pluginProviders.svelte'
 import { isNodeServer } from 'src/ts/platform'
 import { isCoreRuntime } from './coreFlag'
 import { fixBatchUnits, watchFrameHeight } from './frameViewport'
+import { ReceivedTexts, SentTexts } from './sharedTexts'
 import type { DisplayTarget } from './chatDisplay.svelte'
 import { language } from 'src/lang'
 import { downloadFile, forageStorage } from 'src/ts/globalApi.svelte'
@@ -32,7 +33,9 @@ let session = ''
 let rootKeyEvents = new Set<string>()
 let pressedPluginElement: Element | null = null
 let reqSeq = 0
-const pendingDisplay = new Map<number, { resolve: (v: string | null) => void; timer: ReturnType<typeof setTimeout>; input: string }>()
+const pendingDisplay = new Map<number, { resolve: (v: string | null) => void; timer: ReturnType<typeof setTimeout>; input: string; target?: DisplayTarget }>()
+const sentTexts = new SentTexts()
+const receivedTexts = new ReceivedTexts()
 let displayMissed = false
 let openWaiters: (() => void)[] = []
 
@@ -312,6 +315,8 @@ function sendScreen() {
     rootKeyEvents.clear()
     mirror.resetForNewRemote()
     session = Math.random().toString(36).slice(2)
+    sentTexts.clear()
+    receivedTexts.clear()
     lastCtx = ''
     sendCtx(true)
     sendDevice(true)
@@ -408,11 +413,15 @@ function handleMessage(raw: string) {
         return
     }
     if (msg.op === 'display-result') {
+        // Read even when nobody waits any more: later answers may refer to it.
+        const result = receivedTexts.unpack(msg.data)
         const p = pendingDisplay.get(msg.reqId)
         if (!p) return
+        // The core does not have a text this side counted on: send it in full.
+        if (msg.missing === true && send({ op: p.target ? 'display-cache' : 'display', reqId: msg.reqId, data: p.input, session, target: p.target })) return
         pendingDisplay.delete(msg.reqId)
         clearTimeout(p.timer)
-        p.resolve(typeof msg.data === 'string' ? msg.data : null)
+        p.resolve(msg.unchanged === true || msg.missing === true ? p.input : result ?? null)
     }
 }
 
@@ -546,10 +555,13 @@ async function requestDisplay(data: string, target?: DisplayTarget): Promise<str
             displayMissed = true
             resolve(data)
         }, DISPLAY_TIMEOUT_MS)
-        pendingDisplay.set(reqId, { resolve, timer, input: data })
+        pendingDisplay.set(reqId, { resolve, timer, input: data, target })
         // The core must know which chat this is before plugins draw it.
         sendCtx()
-        if (!send({ op: target ? 'display-cache' : 'display', reqId, data, session, target })) {
+        if (!send({
+            op: target ? 'display-cache' : 'display', reqId, session, data: sentTexts.pack(data),
+            target: target && { ...target, text: sentTexts.pack(target.text) },
+        })) {
             clearTimeout(timer)
             pendingDisplay.delete(reqId)
             displayMissed = true

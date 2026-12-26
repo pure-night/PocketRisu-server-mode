@@ -1940,7 +1940,9 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
 
         const wsServer = new WebSocketServer({ noServer: true });
 
-        const phoneWsServer = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024 });
+        // Message texts and markup, over mobile data: compressed they are about a
+        // sixth. (The core's own socket is loopback and stays plain.)
+        const phoneWsServer = new WebSocketServer({ noServer: true, maxPayload: 32 * 1024 * 1024, perMessageDeflate: { threshold: 128 } });
 
         server.on('upgrade', (req, socket, head) => {
             try {

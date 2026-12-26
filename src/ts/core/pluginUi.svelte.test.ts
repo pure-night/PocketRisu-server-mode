@@ -308,7 +308,7 @@ test('a delayed display request never runs its hooks on a newly selected chat', 
     handlePluginUiMessage({ op: 'display', reqId: 91, data: 'current' })
     await vi.advanceTimersByTimeAsync(0)
     expect(render).toHaveBeenCalledExactlyOnceWith('current')
-    expect(incoming.find(m => m.reqId === 90)).toMatchObject({ data: 'old' })
+    expect(incoming.find(m => m.reqId === 90)).toMatchObject({ unchanged: true })
     expect(incoming.find(m => m.reqId === 91)).toMatchObject({ data: 'current!' })
 })
 
@@ -395,6 +395,54 @@ test('reconnected message lookup uses room and message identity, and returns an 
         chaId: 'c', chatId: 'b', index: 0, messageId: 'out', swipe: 0, text: 'answer',
     }, 'answer')
     setPluginUiDisplayLookup(null)
+})
+
+test('redrawing the same message sends its text once, runs the plugins each time, and survives a core that lost it', async () => {
+    selected.set(0)
+    const text = 'long message '.repeat(100)
+    let suffix = '?'
+    const render = vi.fn(async (data: string) => data + suffix)
+    setPluginUiDisplayRunner(render)
+    const turn = async (deliver = (msg: any) => handlePluginUiMessage(msg)) => {
+        const result = displayViaCore(text)
+        await vi.advanceTimersByTimeAsync(0)
+        handlePluginUiMessage(outgoing.findLast(m => m.op === 'ctx'))
+        const request = outgoing.findLast(m => m.op === 'display')!
+        deliver(request)
+        await vi.advanceTimersByTimeAsync(0)
+        const answer = incoming.findLast(m => m.op === 'display-result')!
+        socket.receive(answer)
+        return { result, request: JSON.stringify(request).length, answer: JSON.stringify(answer).length }
+    }
+    const first = await turn()
+    expect(await first.result).toBe(text + '?')
+    const second = await turn()
+    expect(await second.result).toBe(text + '?')
+    expect(first.request).toBeGreaterThan(1000)
+    expect(second.request).toBeLessThan(200)
+    expect(second.answer).toBeLessThan(200)
+    // A plugin that answers differently this time is seen at once.
+    suffix = '!'
+    expect(await (await turn()).result).toBe(text + '!')
+    expect(render).toHaveBeenCalledTimes(3)
+    // Unchanged by the plugins: nothing to send back.
+    suffix = ''
+    const same = await turn()
+    expect(await same.result).toBe(text)
+    expect(same.answer).toBeLessThan(200)
+
+    // The core no longer has the text: it asks, and gets it in full.
+    suffix = '!'
+    const sent = outgoing.length
+    const lost = await turn(msg => handlePluginUiMessage({ ...msg, data: { n: 99999 } }))
+    expect(incoming.findLast(m => m.op === 'display-result')).toMatchObject({ missing: true })
+    const resent = outgoing.slice(sent).findLast(m => m.op === 'display')!
+    expect(resent.data).toBe(text)
+    handlePluginUiMessage(resent)
+    await vi.advanceTimersByTimeAsync(0)
+    socket.receive(incoming.findLast(m => m.op === 'display-result')!)
+    expect(await lost.result).toBe(text + '!')
+    setPluginUiDisplayRunner(async data => data)
 })
 
 test('a streaming reply is passed through until it is complete, then drawn by the page', async () => {
