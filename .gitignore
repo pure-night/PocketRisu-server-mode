@@ -53,6 +53,7 @@ dist.zip
 .env
 /server/node/ssl/certificate
 /bin/
+/browser/
 
 
 # Due to Cargo.lock makes the project build fail, we ignore it

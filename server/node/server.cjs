@@ -9892,6 +9892,7 @@ function startCoreLauncher(proto, port) {
         coreKey: coreHost.getCoreKey(),
         isCoreConnected: coreHost.isCoreConnected,
         isSetUp: () => !!password && !!kvSize('database/database.bin'),
+        browserDir: path.join(process.cwd(), 'browser'),
         getTimezone: coreHost.getTimezone,
         logger: console,
     });

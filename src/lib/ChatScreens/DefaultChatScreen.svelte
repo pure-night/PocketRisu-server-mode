@@ -28,6 +28,7 @@
         coreJobs,
         savedDraftIds,
         endCorePendingSend,
+        coreUnavailableText,
         ensureCoreConnected,
         isServerCoreEnabled,
         send as coreSend,
@@ -400,7 +401,7 @@
             return
         }
         if (!isServerCoreEnabled() && !(await ensureCoreConnected())) {
-            alertNormal(language.coreUnavailable)
+            alertNormal(await coreUnavailableText())
             return
         }
 
@@ -512,7 +513,7 @@
             return
         }
         if (!isServerCoreEnabled()) {
-            alertNormal(language.coreUnavailable)
+            alertNormal(await coreUnavailableText())
             return
         }
 
@@ -617,7 +618,7 @@
             return
         }
         if (!isServerCoreEnabled() && !(await ensureCoreConnected())) {
-            alertNormal(language.coreUnavailable)
+            alertNormal(await coreUnavailableText())
             return
         }
         if (isServerCoreEnabled()) {
@@ -652,7 +653,7 @@
             return
         }
         if (!isServerCoreEnabled()) {
-            alertNormal(language.coreUnavailable)
+            alertNormal(await coreUnavailableText())
             return
         }
         if($doingChat) return

@@ -34,7 +34,7 @@ The server runs PocketRisu's code in a headless Chromium, called the **core**. C
 2. Open `http://localhost:6001` and set a password.
 3. The core connects within about 90 seconds.
 
-If no Chromium, Chrome, or Edge is found, set `RISU_CORE_CHROMIUM` to the browser's path.
+If there is no Chromium, Chrome, or Edge, Google's Chrome Headless Shell is downloaded into `browser/` in the install folder. If it does not start on a Linux server without a desktop, install one with `sudo apt install chromium`. To use a browser installed elsewhere, set `RISU_CORE_CHROMIUM` to its path.
 
 
 ## Remote access

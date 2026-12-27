@@ -18,7 +18,7 @@ PocketRisu 서버 모드는 다음 세 가지 방법으로 설치할 수 있습�
 | **CPU**     | 1코어        | 2코어 이상            |
 | **RAM**     | 2GB (실행만) | 4GB 이상 (빌드 포함)  |
 | **디스크**  | 2GB          | 4GB 이상              |
-| **브라우저** | 서버 PC에 Chromium, Chrome, Edge 중 하나 | (Docker에는 포함) |
+| **브라우저** | 서버 PC의 Chromium, Chrome, Edge 중 하나 | 없으면 첫 실행 때 자동으로 받음 (100~125MB, Docker에는 포함) |
 | **Node.js** | 22.12 이상   | (포터블/Docker는 불필요) |
 
 

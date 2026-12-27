@@ -4,6 +4,7 @@ const fs = require('fs')
 const os = require('os')
 const path = require('path')
 const { spawn } = require('child_process')
+const { browserPlatform, findDownloadedBrowser, downloadBrowser } = require('./core-browser.cjs')
 
 const LOG_PREFIX = '[CoreLauncher]'
 const CDP_COMMAND_TIMEOUT_MS = 15_000
@@ -12,6 +13,7 @@ const STABLE_CONNECTION_MS = 5 * 60_000
 const HEALTH_CHECK_INTERVAL_MS = 10_000
 const DISCONNECT_GRACE_MS = 90_000
 const SETUP_CHECK_INTERVAL_MS = 1_000
+const DOWNLOAD_RETRY_MS = 60_000
 // A frozen core page keeps its WebSocket "alive" (Chromium's network process answers
 // pings), so the page itself is probed over CDP; this many misses in a row = restart.
 const PAGE_PROBE_INTERVAL_MS = 30_000
@@ -62,6 +64,14 @@ function findChromiumExecutable() {
         } catch {}
     }
     return null
+}
+
+// Ubuntu 23.10 and later let only known programs make the namespaces Chromium's
+// sandbox needs, and a downloaded browser is not one: it would refuse to start.
+function userNamespacesAllowed() {
+    const read = (file) => { try { return fs.readFileSync(file, 'utf-8').trim() } catch { return null } }
+    return read('/proc/sys/kernel/apparmor_restrict_unprivileged_userns') !== '1' &&
+        read('/proc/sys/kernel/unprivileged_userns_clone') !== '0'
 }
 
 function isHttpsUrl(url) {
@@ -210,7 +220,7 @@ function createCdpPipeClient(writePipe, readPipe, onEvent, onPipeError) {
     }
 }
 
-function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, isSetUp = () => true, getTimezone = () => null, logger = console }) {
+function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, isSetUp = () => true, browserDir = null, getTimezone = () => null, logger = console }) {
     const disabled = String(process.env.RISU_CORE_LAUNCH || '').trim().toLowerCase() === 'off'
 
     let state = disabled ? 'disabled' : 'stopped'
@@ -226,6 +236,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
     let startWhenStopped = false
     let currentRun = null
     let restartTimer = null
+    let download = null                // { abort, percent } while the browser is downloaded
     let healthTimer = null
     let backoffIndex = 0
     let connectedSince = null
@@ -642,7 +653,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
             ]
             if (process.platform === 'linux') {
                 args.push('--disable-dev-shm-usage')
-                if (typeof process.getuid === 'function' && process.getuid() === 0) {
+                if (process.getuid?.() === 0 || (executable.startsWith(browserDir + path.sep) && !userNamespacesAllowed())) {
                     args.push('--no-sandbox')
                 }
             }
@@ -761,7 +772,11 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
         if (startWhenStopped) return
 
         stopped = false
-        executable = findChromiumExecutable()
+        executable = findChromiumExecutable() || (browserDir && findDownloadedBrowser(browserDir))
+        if (!executable && browserDir && browserPlatform()) {
+            void getBrowser()
+            return
+        }
         if (!executable) {
             state = 'no-browser'
             logger.warn?.(`${LOG_PREFIX} Chromium/Chrome/Edge를 찾지 못해 서버 코어를 띄우지 않습니다. RISU_CORE_CHROMIUM으로 경로를 지정하세요.`)
@@ -774,9 +789,45 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
         launch()
     }
 
+    // This PC has no browser: get one, then start. Tried again while it fails,
+    // for example until the PC is online.
+    async function getBrowser() {
+        if (download) return
+        const abort = new AbortController()
+        const current = download = { abort, percent: 0 }
+        let logged = 0
+        state = 'downloading-browser'
+        logger.info?.(`${LOG_PREFIX} No Chrome, Edge or Chromium found; downloading Chrome Headless Shell`)
+        try {
+            await downloadBrowser(browserDir, {
+                signal: abort.signal,
+                onProgress: (percent) => {
+                    current.percent = percent
+                    if (percent < logged + 10) return
+                    logged = percent
+                    logger.info?.(`${LOG_PREFIX} Downloading the browser: ${percent}%`)
+                },
+            })
+            download = null
+            if (!stopped) start()
+        } catch (err) {
+            download = null
+            if (stopped) return
+            state = 'no-browser'
+            lastError = `Browser download failed: ${err?.message || err}`
+            logger.error?.(`${LOG_PREFIX} ${lastError}. RISU_CORE_CHROMIUM can name an installed browser.`)
+            restartTimer = setTimeout(() => {
+                restartTimer = null
+                start()
+            }, DOWNLOAD_RETRY_MS)
+            restartTimer.unref?.()
+        }
+    }
+
     function stop() {
         stopped = true
         startWhenStopped = false
+        download?.abort.abort()
         if (restartTimer) {
             clearTimeout(restartTimer)
             restartTimer = null
@@ -844,6 +895,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
             state,
             pid: currentRun?.child?.pid ?? null,
             executable,
+            browserPercent: download?.percent ?? null,
             restarts,
             lastExit: lastExit ? { ...lastExit } : null,
             lastError,

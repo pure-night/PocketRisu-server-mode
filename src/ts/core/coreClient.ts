@@ -676,6 +676,21 @@ export async function ensureCoreConnected(): Promise<boolean> {
     return false
 }
 
+/** Why the core is not connected, as far as the server knows. */
+export async function coreUnavailableText(): Promise<string> {
+    try {
+        const response = await fetch('/api/core/status', {
+            headers: await buildAuthHeaders(), credentials: 'same-origin', cache: 'no-store',
+        })
+        const launcher = response.ok ? (await response.json())?.launcher : null
+        if (launcher?.state === 'downloading-browser') {
+            return language.coreBrowserDownloading.replace('{{percent}}', String(launcher.browserPercent ?? 0))
+        }
+        if (launcher?.state === 'no-browser') return language.coreNoBrowser
+    } catch { /* the plain message below */ }
+    return language.coreUnavailable
+}
+
 export function useServerTriggers(): boolean {
     return isNodeServer || isServerCoreEnabled()
 }
@@ -685,13 +700,13 @@ type SubmittedDraft = { submissionId: string; ready: Promise<void> }
 export async function sendTrigger(chaId: string, chatId: string | undefined, trigger: CoreTriggerRequest,
     options?: { draft?: SubmittedDraft; waitForResult?: boolean }) {
     if (!chatId) throw new Error(language.errors.chatLoadFailed)
-    if (!await ensureCoreConnected()) throw new Error(language.coreUnavailable)
+    if (!await ensureCoreConnected()) throw new Error(await coreUnavailableText())
     return send(chaId, chatId, '', 'trigger', trigger, options?.draft, options?.waitForResult)
 }
 
 export async function sendSuggest(chaId: string, chatId: string | undefined) {
     if (!chatId) throw new Error(language.errors.chatLoadFailed)
-    if (!await ensureCoreConnected()) throw new Error(language.coreUnavailable)
+    if (!await ensureCoreConnected()) throw new Error(await coreUnavailableText())
     return send(chaId, chatId, '', 'suggest')
 }
 
@@ -1602,7 +1617,7 @@ export async function previewCurrentChat(messagesOnly = false): Promise<ChatPrev
     const chatId = char?.chats[char.chatPage]?.id
     if (!chaId || !chatId) throw new Error(language.errors.chatLoadFailed)
     if (isCoreChatSaveBlocked(chatId)) throw new Error(language.errors.chatStillGenerating)
-    if (!await ensureCoreConnected()) throw new Error(language.coreUnavailable)
+    if (!await ensureCoreConnected()) throw new Error(await coreUnavailableText())
     if (!await flushSaves()) throw new Error(language.archiveSaveFailed)
     const response = await fetch('/api/core/preview', {
         method: 'POST',
@@ -1664,7 +1679,7 @@ export function translateBody(target: BodyTranslationTarget, text: string, regen
 }
 
 export async function translateInput(chaId: string, chatId: string, text: string, reverse: boolean): Promise<string> {
-    if (!await ensureCoreConnected()) throw new Error(language.coreUnavailable)
+    if (!await ensureCoreConnected()) throw new Error(await coreUnavailableText())
     const response = await fetch('/api/core/translate-input', {
         method: 'POST',
         headers: await buildAuthHeaders({ 'Content-Type': 'application/json' }),
@@ -1759,7 +1774,7 @@ export async function send(
 export async function sendBatch(req: CoreBatchRequest): Promise<{ jobId: string; batch: CoreBatchInfo }> {
     const { chaId, chatId } = req
     if (!chaId || !chatId) throw new Error(language.errors.chatLoadFailed)
-    if (!await ensureCoreConnected()) throw new Error(language.coreUnavailable)
+    if (!await ensureCoreConnected()) throw new Error(await coreUnavailableText())
     if (syncingChatIds.has(chatId) || retryChats.has(chatId)) await syncChatFromServer(chaId, chatId)
     if (retryChats.has(chatId)) throw new Error(language.coreChatSyncFailed)
     const wasPending = pendingSendChatIds.has(chatId)

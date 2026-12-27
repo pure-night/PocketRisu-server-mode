@@ -34,7 +34,7 @@
 2. `http://localhost:6001`에 접속해 비밀번호를 설정합니다.
 3. 약 90초 이내에 코어가 연결됩니다.
 
-Chromium, Chrome, Edge를 찾지 못하는 경우 `RISU_CORE_CHROMIUM`에 브라우저 경로를 지정합니다.
+Chromium, Chrome, Edge가 없으면 Google의 Chrome Headless Shell을 설치 폴더의 `browser/`에 자동으로 받습니다. 화면 없는 Linux 서버에서 이 브라우저가 실행되지 않으면 `sudo apt install chromium`으로 설치합니다. 다른 위치에 설치한 브라우저를 쓰려면 `RISU_CORE_CHROMIUM`에 경로를 지정합니다.
 
 
 ## 원격 접속

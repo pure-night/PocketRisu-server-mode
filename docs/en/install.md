@@ -18,7 +18,7 @@ PocketRisu Server Mode can be installed in three ways.
 | **CPU**     | 1 core              | 2+ cores                     |
 | **RAM**     | 2 GB (run only)     | 4+ GB (build included)       |
 | **Disk**    | 2 GB                | 4+ GB                        |
-| **Browser** | Chromium, Chrome, or Edge on the server machine | (included in Docker) |
+| **Browser** | Chromium, Chrome, or Edge on the server machine | Downloaded on the first start if there is none (100–125MB, included in Docker) |
 | **Node.js** | 22.12+              | (not required for portable/Docker) |
 
 

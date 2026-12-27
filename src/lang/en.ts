@@ -570,6 +570,8 @@ export const languageEnglish = {
     coreJobInterrupted: "The server lost track of this request. Check the chat before sending again.",
     coreInputCancelled: "Send cancelled. Your draft was kept.",
     coreUnavailable: "The server core is not connected.",
+    coreBrowserDownloading: "The server is downloading the browser it works with ({{percent}}%). It is ready to use once this is done.",
+    coreNoBrowser: "The server has no Chrome, Edge or Chromium, and downloading one failed. Check the server's internet connection or install one of them.",
     coreWaking: "Waking up the server...",
     coreReloadBusy: "A reply is still being generated, so the server cannot be refreshed yet. Try again when it finishes.",
     coreAutoSuggestFailed: "Auto suggestions could not be generated; the reply was kept.",
