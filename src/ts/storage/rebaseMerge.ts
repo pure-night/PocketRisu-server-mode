@@ -82,6 +82,9 @@ function mergePlugins(server: any, local: any, base: any, normalizeValue: (value
     const changed = (a: any, b: any, key: string) => changedKey(a, b, key, normalizeValue)
     const mergeOne = (serverPlugin: any, localPlugin: any, basePlugin: any) => {
         const merged = { ...serverPlugin }
+        // An update that changed an argument's type also reset its value; a
+        // value of the old type must not come back.
+        const retyped = (plugin: any, basePlugin: any, arg: string) => plugin.arguments?.[arg] !== basePlugin.arguments?.[arg]
         for (const key of new Set([...Object.keys(localPlugin), ...Object.keys(basePlugin)])) {
             if (!changed(localPlugin, basePlugin, key)) continue
             if (key === 'script' || key === 'scriptRef') {
@@ -91,10 +94,18 @@ function mergePlugins(server: any, local: any, base: any, normalizeValue: (value
             } else if (key === 'realArg' && isRecord(serverPlugin.realArg) && isRecord(localPlugin.realArg) && isRecord(basePlugin.realArg)) {
                 merged.realArg = { ...serverPlugin.realArg }
                 for (const arg of new Set([...Object.keys(localPlugin.realArg), ...Object.keys(basePlugin.realArg)])) {
-                    if (changed(localPlugin.realArg, basePlugin.realArg, arg)) copyKey(merged.realArg, localPlugin.realArg, arg)
+                    if (!retyped(serverPlugin, basePlugin, arg) && changed(localPlugin.realArg, basePlugin.realArg, arg)) {
+                        copyKey(merged.realArg, localPlugin.realArg, arg)
+                    }
                 }
             } else {
                 copyKey(merged, localPlugin, key)
+            }
+        }
+        if (isRecord(merged.realArg) && isRecord(localPlugin.realArg)) {
+            for (const arg of Object.keys(localPlugin.realArg)) {
+                if (!retyped(localPlugin, basePlugin, arg)) continue
+                merged.realArg = { ...merged.realArg, [arg]: localPlugin.realArg[arg] }
             }
         }
         return merged
@@ -266,7 +277,7 @@ export function mergeServerDbWithTrackedLocalChanges(
         mergedDb.modules = clone(localDb.modules)
     }
     if (toSave.plugins) {
-        mergedDb.plugins = mergePlugins(mergedDb.plugins, localDb.plugins, baselineDb?.plugins, normalizeValue) ?? clone(localDb.plugins)
+        mergedDb.plugins = (baselineDb && mergePlugins(mergedDb.plugins ?? [], localDb.plugins ?? [], baselineDb.plugins ?? [], normalizeValue)) ?? clone(localDb.plugins)
     }
 
     // Deactivation records are the server's: a device that deactivated a

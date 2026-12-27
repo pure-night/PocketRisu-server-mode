@@ -1448,14 +1448,15 @@ export async function saveDb() {
         if (ev.type === 'db-patch') {
             if (!Array.isArray(ev.patch)) return
             if (ev.patch.length === 0 && !ev.etag) return
+            // The paths are positions in the list, which may differ here.
+            const pluginsDiffer = () => changeTracker.plugins && ev.patch!.some((op) => /^\/plugins(\/|$)/.test(op.path))
             if (
                 !supportsPatchSync ||
                 !activeSavePatcher ||
                 !ev.etagBefore ||
                 localEtag !== ev.etagBefore ||
                 ev.patch.some((op) => !op || typeof op !== 'object' || typeof op.path !== 'string' || op.path === '') ||
-                // The paths are positions in the list, which may differ here.
-                (changeTracker.plugins && ev.patch.some((op) => /^\/plugins(\/|$)/.test(op.path)))
+                pluginsDiffer()
             ) {
                 await rebaseFromRemoteEvent(ev.etag ?? null)
                 return
@@ -1470,7 +1471,8 @@ export async function saveDb() {
             try {
                 const { applyPatch } = await import('fast-json-patch')
                 const appliedBaseline = await patcher.applyRemotePatch(ev.patch)
-                if (!appliedBaseline) {
+                // Checked again: the list may have been edited while waiting.
+                if (!appliedBaseline || pluginsDiffer()) {
                     patcher.restore(snap)
                     await rebaseFromRemoteEvent(ev.etag ?? null)
                     return

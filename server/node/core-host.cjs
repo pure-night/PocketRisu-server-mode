@@ -844,9 +844,15 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         const page = activeCorePage;
         if (!page || !corePages.get(page) || staleReload?.page === page) return;
         const reload = staleReload = { page };
-        void reloadCorePage({ discard: true, page })
-            .catch((err) => logger.warn?.('[CoreHost] Could not reload the core after a restore:', err?.message || err))
-            .finally(() => setTimeout(() => { if (staleReload === reload) staleReload = null; }, 3000).unref());
+        const release = () => { if (staleReload === reload) staleReload = null; };
+        void reloadCorePage({ discard: true, page }).then((sent) => {
+            // Not delivered: the page is told again when it connects or saves.
+            if (sent) setTimeout(release, 3000).unref();
+            else release();
+        }, (err) => {
+            release();
+            logger.warn?.('[CoreHost] Could not reload the core after a restore:', err?.message || err);
+        });
     }
 
     function isChatBusy(chatId) {

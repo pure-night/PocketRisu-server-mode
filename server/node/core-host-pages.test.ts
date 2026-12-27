@@ -93,3 +93,19 @@ test('a second restore also reloads the page that booted between restores', () =
         expect(next.core.send).toHaveBeenCalledWith(discard)
     } finally { cleanup() }
 })
+
+test('a failed discard followed by a quick reconnect still reloads a stale page', async () => {
+    vi.useFakeTimers()
+    const {host, connect, cleanup} = setup()
+    try {
+        const first = connect('old')
+        first.core.send.mockImplementationOnce(() => { throw Error('socket closed') })
+        host.reloadStaleCore()
+        expect(first.core.send).toHaveBeenCalledWith(JSON.stringify({type:'reload-page', discard:true}))
+        first.core.emit('close')
+        await vi.advanceTimersByTimeAsync(2000)
+        const retry = connect('old')
+        await vi.advanceTimersByTimeAsync(10000)
+        expect(retry.core.send).toHaveBeenCalledWith(JSON.stringify({type:'reload-page', discard:true}))
+    } finally { cleanup(); vi.useRealTimers() }
+})
