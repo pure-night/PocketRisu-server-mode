@@ -54,7 +54,8 @@ export default defineConfig(({command, mode}) => {
       chunkSizeWarningLimit: 2000,
       rollupOptions: {
         input: {
-          main: fileURLToPath(new URL('./index.html', import.meta.url)),
+          // Mod tools made for the original app look for assets/index-*.js.
+          index: fileURLToPath(new URL('./index.html', import.meta.url)),
           core: fileURLToPath(new URL('./core.html', import.meta.url)),
         },
       },

@@ -256,14 +256,32 @@ describe('with the engine loaded', () => {
     expect(render('{{length::{{risu}}}}', false).output).toBe(String(logo.length))
   })
 
-  test.each([
-    ['depth budget', 'ERROR: Call stack limit reached'],
-    ['alloc budget', 'ERROR: Allocation limit reached'],
-  ])('stops at the upstream %s limit without replaying writes', (reason, message) => {
-    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
-    vi.mocked(rcbsChatParser).mockImplementationOnce(() => { throw new Error('RCBS: ' + reason + ' exceeded') })
-    expect(render('{{addvar::hp::1}}', false)).toEqual({ output: message, variables: { $hp: '7' } })
-    error.mockRestore()
+  test('stops at the upstream depth budget limit without replaying writes', () => {
+    vi.mocked(rcbsChatParser).mockImplementationOnce(() => { throw new Error('RCBS: depth budget exceeded') })
+    expect(render('{{addvar::hp::1}}', false)).toEqual({ output: 'ERROR: Call stack limit reached', variables: { $hp: '7' } })
+  })
+
+  test('renders again with the legacy parser over the memory limit, writing once', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.mocked(rcbsChatParser).mockImplementationOnce((_text, args) => {
+      ;(args as unknown as { pendingVars: Map<string, string> }).pendingVars.set('hp', '100')
+      throw new Error('RCBS: alloc budget exceeded')
+    })
+    expect(render('{{addvar::hp::1}}{{getvar::hp}}', false)).toEqual({ output: '8', variables: { $hp: '8' } })
+    expect(rcbsChatParser).toHaveBeenCalledOnce()
+    expect(warn).toHaveBeenCalledOnce()
+    warn.mockRestore()
+  })
+
+  test('renders a text that really passes the memory limit', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const items = JSON.stringify(Array.from({ length: 3000 }, (_, i) => i))
+    const text = `{{setvar::a::${'x'.repeat(40000)}}}{{#each ${items} as n}}{{setvar::b::{{getvar::a}}{{slot::n}}}}{{/each}}end`
+    const { output, variables } = render(text, false)
+    expect(output).toBe('end')
+    expect(variables.$b).toHaveLength(40004)
+    expect(warn).toHaveBeenCalledOnce()
+    warn.mockRestore()
   })
 
   test.each([

@@ -2012,7 +2012,12 @@ export function risuChatParser(da:string, arg:{
     }
 
     const rapid = tryRapidCBS(da, arg, db, chara)
-    if (rapid !== null) return rapid
+    // The error text would go into the prompt, the saved reply or the screen, so
+    // a render over RapidCBS's memory limit is done again by the legacy parser.
+    // RapidCBS writes no variables when it stops there.
+    if (rapid === 'ERROR: Allocation limit reached') {
+        console.warn('RapidCBS ran out of memory, using the legacy CBS parser')
+    } else if (rapid !== null) return rapid
 
     let pointer = 0;
     let nested:string[] = [""]
