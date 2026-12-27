@@ -59,6 +59,8 @@ It was built from PocketRisu keeping four things:
 
 Everything else — RisuAI compatibility, providers, lorebooks, backups, translation, and more — works as in PocketRisu. For what behaves differently, see the [server mode guide](docs/en/server-mode.md#differences-from-pocketrisu).
 
+Plugins and external tools that modify `index.html` are supported. Only their display features apply; server and optimization features are not supported.
+
 
 ## Versions
 
