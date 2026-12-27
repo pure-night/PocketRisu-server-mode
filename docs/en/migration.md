@@ -56,6 +56,7 @@ The save format is the same, so PocketRisu's `save` folder or Docker volume can 
   docker compose down
   curl -L https://raw.githubusercontent.com/pure-night/PocketRisu-server-mode/server-mode/docker-compose.yml -o docker-compose.yml
   docker compose up -d
+  docker tag ghcr.io/pure-night/pocketrisu-server-mode:latest ghcr.io/pocketrisu/pocketrisu:server-mode
   ```
 
 ### 4. Save Folder Zip Upload

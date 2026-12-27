@@ -81,6 +81,10 @@ Data in the `save/` folder is preserved.
 
 Works anywhere Docker / Docker Desktop is installed.
 
+> Using SidePocket with Docker needs Docker 29 or later. A Docker updated from an older version may still use the older image store even on 29 or later, and SidePocket cannot be installed there. You are fine if `docker info --format '{{.DriverStatus}}'` shows `containerd`.
+>
+> SidePocket's install script only accepts an image that carries the original PocketRisu name. The `docker tag` in the run and update commands below adds it.
+
 ### Install Docker
 
 - **Windows / macOS**: Download and install [Docker Desktop](https://www.docker.com/products/docker-desktop/)
@@ -94,6 +98,7 @@ Works anywhere Docker / Docker Desktop is installed.
 ```bash
 curl -L https://raw.githubusercontent.com/pure-night/PocketRisu-server-mode/server-mode/docker-compose.yml -o docker-compose.yml
 docker compose up -d
+docker tag ghcr.io/pure-night/pocketrisu-server-mode:latest ghcr.io/pocketrisu/pocketrisu:server-mode
 ```
 
 Open `http://localhost:6001` in your browser.
@@ -102,6 +107,7 @@ Open `http://localhost:6001` in your browser.
 
 ```bash
 docker compose pull && docker compose up -d
+docker tag ghcr.io/pure-night/pocketrisu-server-mode:latest ghcr.io/pocketrisu/pocketrisu:server-mode
 ```
 
 ### Data Location

@@ -81,6 +81,10 @@ cd PocketRisu-server-mode-vX.X.X.X-linux-*
 
 Docker 또는 Docker Desktop이 설치된 환경에서 동작합니다.
 
+> SidePocket을 Docker로 함께 쓰려면 Docker 29 이상이 필요합니다. 예전 버전에서 업데이트한 Docker는 29 이상이어도 이전 이미지 저장 방식을 그대로 쓸 수 있고, 그러면 SidePocket을 설치할 수 없습니다. `docker info --format '{{.DriverStatus}}'` 결과에 `containerd`가 보이면 됩니다.
+>
+> SidePocket 설치 스크립트는 원본 PocketRisu 이름이 붙은 이미지만 받습니다. 아래 실행과 업데이트 명령의 `docker tag`가 그 이름을 붙여 줍니다.
+
 ### Docker 설치
 
 - **Windows / macOS**: [Docker Desktop](https://www.docker.com/products/docker-desktop/) 다운로드 후 설치
@@ -94,6 +98,7 @@ Docker 또는 Docker Desktop이 설치된 환경에서 동작합니다.
 ```bash
 curl -L https://raw.githubusercontent.com/pure-night/PocketRisu-server-mode/server-mode/docker-compose.yml -o docker-compose.yml
 docker compose up -d
+docker tag ghcr.io/pure-night/pocketrisu-server-mode:latest ghcr.io/pocketrisu/pocketrisu:server-mode
 ```
 
 브라우저에서 `http://localhost:6001`로 접속합니다.
@@ -102,6 +107,7 @@ docker compose up -d
 
 ```bash
 docker compose pull && docker compose up -d
+docker tag ghcr.io/pure-night/pocketrisu-server-mode:latest ghcr.io/pocketrisu/pocketrisu:server-mode
 ```
 
 ### 데이터 위치

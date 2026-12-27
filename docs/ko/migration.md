@@ -56,6 +56,7 @@ RisuAI나 기존 PocketRisu에서 PocketRisu 서버 모드로 데이터를 옮�
   docker compose down
   curl -L https://raw.githubusercontent.com/pure-night/PocketRisu-server-mode/server-mode/docker-compose.yml -o docker-compose.yml
   docker compose up -d
+  docker tag ghcr.io/pure-night/pocketrisu-server-mode:latest ghcr.io/pocketrisu/pocketrisu:server-mode
   ```
 
 ### 4. Save 폴더 zip 업로드
