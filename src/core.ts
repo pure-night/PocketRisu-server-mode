@@ -111,6 +111,7 @@ function installCoreFetchGuard(coreKey: string | null) {
                 if (coreKey && !headers.has('x-core-key')) {
                     headers.set('x-core-key', coreKey)
                 }
+                if (coreKey) headers.set('x-core-page', NodeStorage.corePage)
                 return origFetch(input, { ...init, headers })
             }
         } catch {
@@ -167,7 +168,7 @@ async function bootCore() {
             : []
 
         if (injectedCoreKey) {
-            activeRunner = startCoreRunner({ coreKey: injectedCoreKey })
+            activeRunner = startCoreRunner({ coreKey: injectedCoreKey, corePage: NodeStorage.corePage })
         } else {
             console.warn('[core] __risuCoreKey not injected; WebSocket runner not started')
         }

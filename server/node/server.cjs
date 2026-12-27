@@ -1782,7 +1782,8 @@ const BACKUP_NDJSON_HEARTBEAT_MS = Math.max(
 );
 
 let importInProgress = false;
-let backupCommitPending = false;
+// Restores and imports whose final replacement is queued or running.
+let backupCommitPending = 0;
 // These operations read both SQLite and inlay files across awaits. Holding
 // the storage queue for an entire download would also block ordinary saves.
 let backupSourceUsers = 0;
@@ -3624,6 +3625,7 @@ async function importBackupFromSourceUnguarded(dataSource, restore, { maxBytes =
         })();
     };
 
+    let commitQueued = false;
     try {
         for await (const chunk of dataSource) {
             bytesReceived += chunk.length;
@@ -3797,7 +3799,8 @@ async function importBackupFromSourceUnguarded(dataSource, restore, { maxBytes =
             }
         }
         const stamp = await restore.prepare();
-        backupCommitPending = true;
+        backupCommitPending++;
+        commitQueued = true;
         await queueStorageOperation(() => {
             assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
             restore.commit(stamp, () => {
@@ -3835,7 +3838,7 @@ async function importBackupFromSourceUnguarded(dataSource, restore, { maxBytes =
             revokeAllPages();
         });
     } finally {
-        backupCommitPending = false;
+        if (commitQueued) backupCommitPending--;
         if (stagingTableUsed) dropBackupStagingTable();
     }
 
@@ -7668,6 +7671,7 @@ async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
     assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
     const restore = await inlayRestore.begin();
     let imported = 0;
+    let commitQueued = false;
     try {
         await queueStorageOperation(async () => {
             await flushPendingDb();
@@ -7678,7 +7682,8 @@ async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
         // Fence new writes before writing the install marker and queuing the
         // final replacement so an old tab cannot queue behind revokeAll() and
         // overwrite imported inlays.
-        backupCommitPending = true;
+        backupCommitPending++;
+        commitQueued = true;
         const stamp = await restore.prepare();
         await queueStorageOperation(() => {
             assertNoPendingInlayBackup(path.join(savePath, 'inlays_import_backup'));
@@ -7696,7 +7701,7 @@ async function replaceWithHexImport(dbValue, writeRows, inlaySource = []) {
             revokeAllPages();
         });
     } finally {
-        backupCommitPending = false;
+        if (commitQueued) backupCommitPending--;
         preImportSnapshotKey = null;
         await restore.cleanup();
     }
@@ -10805,6 +10810,9 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
             return res.status(404).json({ error: 'Snapshot not found' });
         }
         let snapshotMissing = false;
+        // As for the backup imports: a save admitted from here on would run
+        // after the restore and put the old data back.
+        backupCommitPending++;
         await queueStorageOperation(async () => {
             restoringSnapshotKey = key;
             try {
@@ -10822,7 +10830,7 @@ app.post('/api/db/snapshots/restore', async (req, res, next) => {
                 snapshotMissing = true;
                 return;
             }
-        });
+        }).finally(() => { backupCommitPending--; });
         if (snapshotMissing) {
             return res.status(404).json({ error: 'Snapshot not found' });
         }

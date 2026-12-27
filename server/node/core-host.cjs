@@ -308,7 +308,7 @@ function sanitizePersistedBatch(raw) {
     return out;
 }
 const PERMISSION_KEY_RE = /^[0-9a-f]{64}_[A-Za-z]+$/;
-const VALID_PLUGIN_PERMISSIONS = new Set(['fetchLogs', 'db', 'dbWrite', 'mainDom', 'replacer', 'provider', 'sendChat', 'inlay']);
+const VALID_PLUGIN_PERMISSIONS = new Set(['fetchLogs', 'db', 'dbWrite', 'mainDom', 'replacer', 'provider', 'sendChat', 'embedding', 'inlay']);
 const MAX_PENDING_PERMISSIONS = 50;
 const PENDING_PERMISSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -360,6 +360,8 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     logger.info?.(`[CoreHost] Core key written to ${keyPath}`);
 
     let activeCoreWs = null;
+    // The page behind that connection, as named by its x-core-page header.
+    let activeCorePage = null;
     const activeJobsByChat = new Map(); // chatId -> job
     const jobsById = new Map();         // jobId -> job
     const recentFinishedJobs = [];      // newest first, max MAX_RECENT_FINISHED_JOBS
@@ -649,9 +651,10 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     }
 
     // `discard`: its data is outdated, so it reloads at once without saving.
-    async function reloadCorePage({ discard = false } = {}) {
+    async function reloadCorePage({ discard = false, page = null } = {}) {
         // Without a fresh token the reloaded core cannot sign in.
         if (refreshCoreToken && !await refreshCoreToken()) return false;
+        if (page && page !== activeCorePage) return false;
         return sendToCore({ type: 'reload-page', ...(discard ? { discard } : {}) });
     }
 
@@ -824,22 +827,26 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         const id = corePageId(req);
         if (!id || !corePages.get(id)) return false;
         // Its reload did not come through (or not yet): ask again.
-        void reloadStalePage();
+        reloadStalePage();
         return true;
     }
 
     /** The data was replaced: the pages known so far must not save anymore. */
     function reloadStaleCore() {
         for (const id of corePages.keys()) corePages.set(id, true);
-        if (corePages.size > 0) void reloadStalePage();
+        reloadStalePage();
     }
 
+    // A late save of a page that is already gone must not restart its
+    // successor, and one just loaded can be stale too (a second restore).
     let staleReload = null;
     function reloadStalePage() {
-        staleReload ??= reloadCorePage({ discard: true })
+        const page = activeCorePage;
+        if (!page || !corePages.get(page) || staleReload?.page === page) return;
+        const reload = staleReload = { page };
+        void reloadCorePage({ discard: true, page })
             .catch((err) => logger.warn?.('[CoreHost] Could not reload the core after a restore:', err?.message || err))
-            .finally(() => setTimeout(() => { staleReload = null; }, 3000).unref());
-        return staleReload;
+            .finally(() => setTimeout(() => { if (staleReload === reload) staleReload = null; }, 3000).unref());
     }
 
     function isChatBusy(chatId) {
@@ -2176,6 +2183,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     }
                     authenticated = true;
                     activeCoreWs = ws;
+                    activeCorePage = typeof msg.page === 'string' && msg.page ? msg.page : null;
                     lastCoreEmotionSeqByKey.clear();
                     clearTimeout(reconnectTimer);
                     reconnectTimer = null;
@@ -2209,6 +2217,8 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                         ws.close(1011, 'Failed to send ack');
                         return;
                     }
+                    // The data was replaced while this page was loading.
+                    reloadStalePage();
                     wakeDone?.();
                     // The phone socket may have stayed open while the core restarted.
                     sendToPhone({ type: 'pui', op: 'resync' });
@@ -2247,6 +2257,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 }
                 if (activeCoreWs === ws) {
                     activeCoreWs = null;
+                    activeCorePage = null;
                     logger.warn?.('[CoreHost] Core WebSocket disconnected');
                     rejectAllPendingPreviews('Core disconnected');
                     for (const alertId of pendingCoreAlerts.keys()) broadcastSse({ type: 'core-alert-resolved', alertId });

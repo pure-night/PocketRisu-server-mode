@@ -87,7 +87,11 @@ export function diffChatEdits(base: ChatEditBaseline, chat: any, opts: ChatEditD
     }
     const fields = chatFields(chat)
     if (fields !== base.fields) {
-        const patch = compare(JSON.parse(base.fields), JSON.parse(fields))
+        const before = JSON.parse(base.fields), after = JSON.parse(fields)
+        // One op per variable: the first ones as a whole map would replace
+        // those the core has set meanwhile.
+        if (after.scriptstate) before.scriptstate ??= {}
+        const patch = compare(before, after)
         if (patch.length) ops.push({ kind: 'chat', patch })
     }
     return { ops, next: { chat: base.chat, messages, fields } as ChatEditBaseline }
@@ -130,6 +134,7 @@ export function applyChatEdits(chat: any, ops: ChatEditOp[], extraLists: any[][]
         if (!op || typeof op !== 'object') continue
         if (op.kind === 'chat') {
             if (!Array.isArray(op.patch)) continue
+            if (op.patch.some(p => p?.path?.startsWith?.('/scriptstate/'))) chat.scriptstate ??= {}
             applied += applyEach(chat, op.patch, path => !SKIPPED_CHAT_FIELDS.has(path.split('/')[1] ?? ''))
             continue
         }

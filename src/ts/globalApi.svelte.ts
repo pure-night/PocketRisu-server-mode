@@ -1453,7 +1453,9 @@ export async function saveDb() {
                 !activeSavePatcher ||
                 !ev.etagBefore ||
                 localEtag !== ev.etagBefore ||
-                ev.patch.some((op) => !op || typeof op !== 'object' || typeof op.path !== 'string' || op.path === '')
+                ev.patch.some((op) => !op || typeof op !== 'object' || typeof op.path !== 'string' || op.path === '') ||
+                // The paths are positions in the list, which may differ here.
+                (changeTracker.plugins && ev.patch.some((op) => /^\/plugins(\/|$)/.test(op.path)))
             ) {
                 await rebaseFromRemoteEvent(ev.etag ?? null)
                 return

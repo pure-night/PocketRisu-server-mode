@@ -233,6 +233,47 @@ describe('mergeServerDbWithTrackedLocalChanges — deactivated-character list', 
         )
         expect(untouched.plugins).toEqual([{ name: 'server-plugin' }])
     })
+
+    describe('plugins, with a baseline', () => {
+        const plugin = (name: string, over = {}) => ({ name, enabled: true, realArg: { a: '1', b: '1' }, scriptRef: { sha256: name }, ...over })
+        const merge = (base: any[], server: any[], local: any[]) => mergeServerDbWithTrackedLocalChanges(
+            { characters: [], plugins: server } as any, { characters: [], plugins: local } as any,
+            { ...toSave(), plugins: true } as any, clone, passChats, new Set(), { characters: [], plugins: base } as any,
+        ).mergedDb.plugins as any[]
+
+        test('a switch here and settings saved by the core are both kept', () => {
+            const base = [plugin('x'), plugin('y')]
+            expect(merge(base,
+                [plugin('x', { realArg: { a: 'core', b: '1' } }), plugin('y', { realArg: { a: '1' } })],
+                [plugin('x', { enabled: false, realArg: { a: '1', b: 'here' } }), plugin('y', { displayName: 'Y' })],
+            )).toEqual([
+                plugin('x', { enabled: false, realArg: { a: 'core', b: 'here' } }),
+                plugin('y', { displayName: 'Y', realArg: { a: '1' } }),
+            ])
+        })
+
+        test('a new order here keeps the plugin installed on the other side', () => {
+            const base = [plugin('x'), plugin('y'), plugin('z')]
+            expect(merge(base, [...base, plugin('new')], [plugin('z'), plugin('x'), plugin('y')]).map((p) => p.name))
+                .toEqual(['z', 'new', 'x', 'y'])
+        })
+
+        test('removals on either side stay removed', () => {
+            const base = [plugin('x'), plugin('y'), plugin('z')]
+            expect(merge(base, [plugin('x'), plugin('y')], [plugin('y'), plugin('z'), plugin('mine')]).map((p) => p.name)).toEqual(['y', 'mine'])
+        })
+
+        test('updated code replaces the old reference, also while still inline', () => {
+            const { scriptRef: _old, ...rest } = plugin('x')
+            const [merged] = merge([plugin('x')], [plugin('x', { enabled: false })], [{ ...rest, script: 'new code' }])
+            expect(merged).toEqual({ ...rest, enabled: false, script: 'new code' })
+        })
+
+        test('names that cannot be matched fall back to the local list', () => {
+            const local = [plugin('x'), plugin('x', { enabled: false })]
+            expect(merge([plugin('x')], [plugin('x')], local)).toEqual(local)
+        })
+    })
 })
 
 describe('mergeServerDbWithTrackedLocalChanges — protection pins (nodeOnlyPinnedCharacterIds)', () => {

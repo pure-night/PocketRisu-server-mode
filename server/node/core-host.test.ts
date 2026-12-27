@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, test, vi } from 'vitest'
 import express from 'express'
 import { once } from 'node:events'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
@@ -1188,7 +1188,7 @@ test('after the data was replaced, an older core page reloads without saving and
     const page = (id: string, key = guardHost.getCoreKey()) => ({ headers: { 'x-core-key': key, 'x-core-page': id } })
     try {
         await once(guardCore, 'open')
-        guardCore.send(JSON.stringify({ type: 'hello', key: guardHost.getCoreKey(), jobs: [] }))
+        guardCore.send(JSON.stringify({ type: 'hello', key: guardHost.getCoreKey(), page: 'old', jobs: [] }))
         await vi.waitFor(() => expect(received.some(m => m.type === 'hello_ack')).toBe(true))
         guardHost.noteCorePage(page('old'))
         expect(guardHost.isStaleCorePage(page('old'))).toBe(false)

@@ -441,7 +441,7 @@ export class NodeStorage{
     private static coreKey: string | null = null
     // One per page load, unlike sessionId: the server refuses the saves of a
     // core page that loaded its data before a restore.
-    private static readonly corePage = mintWriterSessionId()
+    static readonly corePage = mintWriterSessionId()
 
     static configureCoreMode(opts: {
         token?: string | null

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO="PocketRisu/PocketRisu"
+REPO="pure-night/PocketRisu-server-mode"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
@@ -18,7 +18,7 @@ fi
 
 if [ -z "$CURRENT" ]; then
     # Fallback: read from package.json
-    CURRENT="v$(node -e "console.log(require('./package.json').version)" 2>/dev/null || echo "unknown")"
+    CURRENT="v$(node -e "const p=require('./package.json');console.log(p.version+'.'+(p.serverMode?.build ?? 0))" 2>/dev/null || echo "unknown")"
 fi
 
 info "Current version: $CURRENT"

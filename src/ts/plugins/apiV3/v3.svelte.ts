@@ -1004,6 +1004,12 @@ const authorizationHeaders = [
 ]
 
 function projectionForSnapshot(key: string, options?: DbFieldFilter): DbFieldFilter | undefined {
+    if (options && key === 'plugins') {
+        // `script` is held as `scriptRef` until withPluginCode puts the code back.
+        const include = options.include?.plugins, exclude = options.exclude?.plugins
+        if (include?.includes('script')) return { include: { plugins: [...include, 'scriptRef'] } }
+        if (exclude?.includes('script')) return { exclude: { plugins: [...exclude, 'scriptRef'] } }
+    }
     if (!options || (key !== 'characters' && key !== 'modules')) return options
     const assets = key === 'characters' ? 'additionalAssets' : 'assets'
     const manifest = key === 'characters' ? 'additionalAssetManifest' : 'assetManifest'

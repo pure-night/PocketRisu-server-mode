@@ -14,6 +14,111 @@ function chatIdsOf(chats: any): string[] | null {
     return new Set(ids).size === ids.length ? ids : null
 }
 
+const copyKey = (target: any, source: any, key: string) => {
+    if (source[key] === undefined) delete target[key]
+    else target[key] = source[key]
+}
+
+/** Whether `key` differs from the baseline, which is already normalized. */
+function changedKey(localHolder: any, baseHolder: any, key: string, normalizeValue: (value: any) => any): boolean {
+    const inLocal = localHolder[key] !== undefined
+    const inBase = baseHolder[key] !== undefined
+    if (!inLocal || !inBase) return inLocal !== inBase
+    try {
+        return JSON.stringify(normalizeValue(localHolder[key])) !== JSON.stringify(baseHolder[key])
+    } catch {
+        return true
+    }
+}
+
+/**
+ * The order is the server's unless it was changed here. Entries the other
+ * side does not have go right after the one they follow there.
+ */
+function mergeOrder(serverIds: string[], localIds: string[], baseIds: string[], kept: { has(id: string): boolean }): string[] {
+    const common = (ids: string[], other: string[]) => {
+        const known = new Set(other)
+        return ids.filter((id) => known.has(id)).join('\n')
+    }
+    const reorderedHere = common(localIds, baseIds) !== common(baseIds, localIds)
+    const [first, second] = reorderedHere ? [localIds, serverIds] : [serverIds, localIds]
+    const order = first.filter((id) => kept.has(id))
+    const placed = new Set(order)
+    let previous: string | null = null
+    for (const id of second) {
+        if (!kept.has(id)) continue
+        if (!placed.has(id)) {
+            order.splice(previous === null ? 0 : order.indexOf(previous) + 1, 0, id)
+            placed.add(id)
+        }
+        previous = id
+    }
+    return order
+}
+
+const isRecord = (value: any): value is Record<string, any> => !!value && typeof value === 'object' && !Array.isArray(value)
+
+/** Plugin names, or null when one has no name or two share one. */
+function pluginNamesOf(plugins: any): string[] | null {
+    if (!Array.isArray(plugins)) return null
+    const names = plugins.map((plugin) => plugin?.name)
+    if (names.some((name) => typeof name !== 'string' || name.length === 0)) return null
+    return new Set(names).size === names.length ? names : null
+}
+
+/**
+ * Three-way merge of the plugin list. The core saves the settings its plugins
+ * write while the client turns plugins on or off, sorts or updates them, so
+ * either list taken whole would undo the other's change.
+ *
+ * Returns null when the plugins cannot be matched by name.
+ */
+function mergePlugins(server: any, local: any, base: any, normalizeValue: (value: any) => any): any[] | null {
+    const serverNames = pluginNamesOf(server)
+    const localNames = pluginNamesOf(local)
+    const baseNames = pluginNamesOf(base)
+    if (!serverNames || !localNames || !baseNames) return null
+
+    const changed = (a: any, b: any, key: string) => changedKey(a, b, key, normalizeValue)
+    const mergeOne = (serverPlugin: any, localPlugin: any, basePlugin: any) => {
+        const merged = { ...serverPlugin }
+        for (const key of new Set([...Object.keys(localPlugin), ...Object.keys(basePlugin)])) {
+            if (!changed(localPlugin, basePlugin, key)) continue
+            if (key === 'script' || key === 'scriptRef') {
+                // The same code, inline or as a reference: one replaces the other.
+                copyKey(merged, localPlugin, 'script')
+                copyKey(merged, localPlugin, 'scriptRef')
+            } else if (key === 'realArg' && isRecord(serverPlugin.realArg) && isRecord(localPlugin.realArg) && isRecord(basePlugin.realArg)) {
+                merged.realArg = { ...serverPlugin.realArg }
+                for (const arg of new Set([...Object.keys(localPlugin.realArg), ...Object.keys(basePlugin.realArg)])) {
+                    if (changed(localPlugin.realArg, basePlugin.realArg, arg)) copyKey(merged.realArg, localPlugin.realArg, arg)
+                }
+            } else {
+                copyKey(merged, localPlugin, key)
+            }
+        }
+        return merged
+    }
+
+    const byName = (plugins: any[]) => new Map<string, any>(plugins.map((plugin) => [plugin.name, plugin]))
+    const serverPlugins = byName(server)
+    const localPlugins = byName(local)
+    const basePlugins = byName(base)
+    const kept = new Map<string, any>()
+    for (const [name, plugin] of localPlugins) {
+        const serverPlugin = serverPlugins.get(name)
+        const basePlugin = basePlugins.get(name)
+        if (serverPlugin) kept.set(name, basePlugin ? mergeOne(serverPlugin, plugin, basePlugin) : plugin)
+        // Installed here; one the baseline had was removed on the other side.
+        else if (!basePlugin) kept.set(name, plugin)
+    }
+    for (const [name, plugin] of serverPlugins) {
+        // Installed on the other side; one the baseline had was removed here.
+        if (!localPlugins.has(name) && !basePlugins.has(name)) kept.set(name, plugin)
+    }
+    return mergeOrder(serverNames, localNames, baseNames, kept).map((name) => kept.get(name))
+}
+
 /**
  * Three-way merge of one character: what this client changed since `base`
  * comes from local, everything else from the server. A tracked character may
@@ -37,20 +142,7 @@ function mergeCharacter(
     const baseIds = chatIdsOf(base.chats)
     if (!serverIds || !localIds || !baseIds) return null
 
-    const changed = (localHolder: any, baseHolder: any, key: string): boolean => {
-        const inLocal = localHolder[key] !== undefined
-        const inBase = baseHolder[key] !== undefined
-        if (!inLocal || !inBase) return inLocal !== inBase
-        try {
-            return JSON.stringify(normalizeValue(localHolder[key])) !== JSON.stringify(baseHolder[key])
-        } catch {
-            return true
-        }
-    }
-    const copyKey = (target: any, source: any, key: string) => {
-        if (source[key] === undefined) delete target[key]
-        else target[key] = source[key]
-    }
+    const changed = (localHolder: any, baseHolder: any, key: string) => changedKey(localHolder, baseHolder, key, normalizeValue)
 
     const merged = { ...server }
     for (const key of new Set([...Object.keys(local), ...Object.keys(base)])) {
@@ -82,22 +174,7 @@ function mergeCharacter(
         if (!localChats.has(id) && !baseChats.has(id)) kept.set(id, convertChats([chat])[0])
     }
 
-    // The order is the server's unless it was changed here. Chats the other
-    // side does not have go right after the chat they follow there.
-    const common = (ids: string[], other: Map<string, any>) => ids.filter((id) => other.has(id)).join('\n')
-    const reorderedHere = common(localIds, baseChats) !== common(baseIds, localChats)
-    const [first, second] = reorderedHere ? [localIds, serverIds] : [serverIds, localIds]
-    const order = first.filter((id) => kept.has(id))
-    const placed = new Set(order)
-    let previous: string | null = null
-    for (const id of second) {
-        if (!kept.has(id)) continue
-        if (!placed.has(id)) {
-            order.splice(previous === null ? 0 : order.indexOf(previous) + 1, 0, id)
-            placed.add(id)
-        }
-        previous = id
-    }
+    const order = mergeOrder(serverIds, localIds, baseIds, kept)
     merged.chats = order.map((id) => kept.get(id))
 
     // chatPage is an index: keep pointing at the chat that is open here.
@@ -189,7 +266,7 @@ export function mergeServerDbWithTrackedLocalChanges(
         mergedDb.modules = clone(localDb.modules)
     }
     if (toSave.plugins) {
-        mergedDb.plugins = clone(localDb.plugins)
+        mergedDb.plugins = mergePlugins(mergedDb.plugins, localDb.plugins, baselineDb?.plugins, normalizeValue) ?? clone(localDb.plugins)
     }
 
     // Deactivation records are the server's: a device that deactivated a

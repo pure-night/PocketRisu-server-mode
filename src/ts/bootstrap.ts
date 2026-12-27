@@ -617,6 +617,7 @@ function assignIds() {
 export async function loadCoreData() {
     if (get(loadedStore)) return
     applyEarlyLanguage()
+    const rapidCBSInit = loadRapidCBS()
     await forageStorage.Init()
     if ((await forageStorage.getRisuAccountImportStatus()).blocking) {
         throw new Error('RisuAI account import is in progress')
@@ -636,6 +637,7 @@ export async function loadCoreData() {
         char.chats = convertStubsToPlaceholders(char.chats)
     }
     selectedCharID.set(-1)
+    await rapidCBSInit
     loadedStore.set(true)
     assignIds()
     registerModelDynamic()

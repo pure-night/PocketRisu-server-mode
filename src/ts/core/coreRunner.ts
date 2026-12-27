@@ -229,8 +229,8 @@ function computePluginFingerprint(): { fingerprint: string; count: number } {
     }
 }
 
-export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
-    const { coreKey } = opts
+export function startCoreRunner(opts: { coreKey: string, corePage?: string }): CoreRunnerHandle {
+    const { coreKey, corePage } = opts
     let ws: WebSocket | null = null
     let connected = false
     let sseClientCount = 0
@@ -2667,7 +2667,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             const jobs = [...finished.keys()]
             if (running) jobs.push(running.jobId)
             for (const entry of queue) if (entry.kind === 'send' || entry.kind === 'batch') jobs.push(entry.jobId)
-            socket.send(JSON.stringify({ type: 'hello', key: coreKey, jobs }))
+            socket.send(JSON.stringify({ type: 'hello', key: coreKey, page: corePage, jobs }))
         })
 
         socket.addEventListener('message', (ev) => {
