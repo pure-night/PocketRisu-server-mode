@@ -24,6 +24,12 @@ export function sincePluginWork(): number | undefined {
     return lastEndedAt === -Infinity ? undefined : Date.now() - lastEndedAt
 }
 
+/** Whether a request made at or after this time is still running. */
+export function hasPluginRequestSince(time: number): boolean {
+    for (const work of started) if (work.at >= time) return true
+    return false
+}
+
 export function isPluginWorking(): boolean {
     const now = Date.now()
     for (const work of started) if (now - work.at >= MAX_AGE_MS) started.delete(work)

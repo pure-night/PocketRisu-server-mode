@@ -50,7 +50,7 @@ import { loadPlugins, pluginV2 } from '../plugins/plugins.svelte'
 import { loadPluginCodes, pluginCodeAtHand } from '../plugins/pluginCode'
 import { v3ScriptHandlers } from '../plugins/apiV3/v3.svelte'
 import { noteCoreJobState } from './coreJobWaiters'
-import { isPluginWorking, sincePluginWork } from "../plugins/apiV3/pluginWork"
+import { hasPluginRequestSince, isPluginWorking, sincePluginWork } from "../plugins/apiV3/pluginWork"
 import { handlePluginUiMessage, setPluginUiContextHandler, setPluginUiCoreJobChat, setPluginUiDisplayLookup, setPluginUiDisplayRunner, setPluginUiSender } from './pluginUiCore'
 import {
     getActiveCorePermissionRequests,
@@ -172,6 +172,11 @@ function firstOf(a: Promise<void>, b: Promise<void>): Promise<void> {
 }
 const PLUGIN_CHECK_DEBOUNCE_MS = 1500
 const PLUGIN_SETTLE_MS = 1000
+// Work the plugins go on with after a reply: how long until its first request,
+// how long between two, and how long another chat waits for it at most.
+const PLUGIN_WORK_START_MS = 60_000
+const PLUGIN_WORK_GAP_MS = 15_000
+const PLUGIN_WORK_MAX_MS = 10 * 60_000
 // Headless core has no toaster UI to dismiss completed request statuses.
 // Keep terminal entries just long enough for async finalRecount() to publish
 // authoritative token counts, then evict them so memory stays bounded.
@@ -238,6 +243,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
     const finished = new Map<string, Record<string, unknown>>()
     let running: RunningJob | null = null
     let draining = false
+    let lastReply: { chatId: string; startedAt: number; endedAt: number } | null = null
     let activeChat: ActiveChat | null | undefined
     let otherRoomToggles = false
     let idleChat: ActiveChat | null = null
@@ -846,6 +852,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
     async function executeSendJob(req: SendJobRequest): Promise<void> {
         const { jobId, chaId, chatId, text, mode } = req
         const genKey = chatGenKey(chatId)
+        const startedAt = Date.now()
         const abortController = new AbortController()
         let resolveForceRelease!: () => void
         const forceReleasePromise = new Promise<'force-released'>((resolve) => {
@@ -870,6 +877,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             if (state === 'aborted' || state === 'error') {
                 closeOrphanedChatStatuses(chatId, state === 'aborted' ? 'aborted' : 'failed')
             }
+            if (completion?.generated) lastReply = { chatId, startedAt, endedAt: Date.now() }
             reportJob(jobId, state, error, current.reloadDisplay, completion)
         }
 
@@ -1364,6 +1372,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
     async function executeBatchJob(req: BatchJobRequest): Promise<void> {
         const { jobId, chaId, chatId, batchKind } = req
         const genKey = chatGenKey(chatId)
+        const startedAt = Date.now()
         const abortController = new AbortController()
         let resolveForceRelease!: () => void
         const forceReleasePromise = new Promise<'force-released'>((resolve) => {
@@ -1398,6 +1407,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             if (state === 'aborted' || state === 'error') {
                 closeOrphanedChatStatuses(chatId, state === 'aborted' ? 'aborted' : 'failed')
             }
+            if (progress.completed > 0) lastReply = { chatId, startedAt, endedAt: Date.now() }
             reportBatchFinished(jobId, state, progress, failures, error, current.reloadDisplay)
         }
 
@@ -2177,19 +2187,21 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
     async function selectIdleChat() {
         const desired = activeChat
         if (desired === undefined) return
+        // A job that waits for plugins leaves the core idle meanwhile.
+        const moved = () => disposed || desired !== activeChat || (queue.length > 0 && !waitsForPlugins(queue[0]))
         await applyPendingRemoteDbEvents()
-        if (disposed || desired !== activeChat || queue.length) return
+        if (moved()) return
         const previous = idleChat
         const switching = previous?.chaId !== desired?.chaId || previous?.chatId !== desired?.chatId
         if (desired) await reloadingChats.get(desired.chatId)
-        if (disposed || desired !== activeChat || queue.length) return
+        if (moved()) return
         const target = resolveActiveChat(getDatabase().characters, desired)
         if (target) {
             await ensureChatHydrated(target.char.chats, target.chatIdx, target.char.chaId)
         }
-        if (disposed || desired !== activeChat || queue.length) return
+        if (moved()) return
         const releasePrevious = previous && switching && await flushSaves()
-        if (disposed || desired !== activeChat || queue.length) return
+        if (moved()) return
         if (releasePrevious) {
             const old = findHydratedChat(previous.chaId, previous.chatId)
             if (old && !reloadingChats.has(previous.chatId)) {
@@ -2211,10 +2223,38 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
         display?.watch(desired)
     }
 
+    async function moveIdleChat() {
+        selectionPending = false
+        try {
+            await selectIdleChat()
+        } catch (error) {
+            console.error('[core] could not load active chat', error)
+            selectedCharID.set(-1)
+            idleChat = null
+            display?.watch(null)
+        }
+    }
+
     function refreshIdleChat() {
         if (activeChat === undefined) return
         selectionPending = true
         void drainQueue()
+    }
+
+    // A plugin can go on after its reply is done (ask a model, then draw the
+    // images), and nothing says when it has finished. Another chat's job waits
+    // until the plugins have made no request for a while.
+    function waitsForPlugins(next: QueueEntry): boolean {
+        if (!lastReply || next.kind === 'preview' || next.chatId === lastReply.chatId) return false
+        const sinceReply = Date.now() - lastReply.endedAt
+        const hooks = pluginV2.chatOutput.size + pluginV2.replacerafterRequest.size + pluginV2.editoutput.size
+        if (hooks > 0 && sinceReply < PLUGIN_WORK_MAX_MS && (
+            sinceReply < PLUGIN_WORK_START_MS ||
+            hasPluginRequestSince(lastReply.startedAt) ||
+            (sincePluginWork() ?? Infinity) < PLUGIN_WORK_GAP_MS
+        )) return true
+        lastReply = null
+        return false
     }
 
     async function drainQueue() {
@@ -2226,6 +2266,17 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                     await pluginReloadPromise
                 }
                 if (disposed || !connected) break
+                if (queue[0] && waitsForPlugins(queue[0])) {
+                    // Previews are for the screen and do not wait.
+                    const preview = queue.findIndex((entry) => entry.kind === 'preview')
+                    if (preview > 0) {
+                        queue.unshift(...queue.splice(preview, 1))
+                    } else {
+                        if (selectionPending) await moveIdleChat()
+                        else await new Promise((r) => setTimeout(r, 200))
+                        continue
+                    }
+                }
                 // Keep the job cancellable in the queue until idle plugin writes
                 // are durable. Marking it running first would block that save.
                 const head = queue[0]
@@ -2251,15 +2302,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
                 }
                 const next = queue.shift()
                 if (!next) {
-                    selectionPending = false
-                    try {
-                        await selectIdleChat()
-                    } catch (error) {
-                        console.error('[core] could not load active chat', error)
-                        selectedCharID.set(-1)
-                        idleChat = null
-                        display?.watch(null)
-                    }
+                    await moveIdleChat()
                     continue
                 }
                 display?.freeze()

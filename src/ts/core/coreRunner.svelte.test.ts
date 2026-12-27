@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { startCoreRunner, type CoreRunnerHandle } from './coreRunner'
 import { beginPluginWork } from '../plugins/apiV3/pluginWork'
 import { isChatSaveBlockedByCore } from '../storage/chatStorage'
@@ -24,6 +24,7 @@ const mocks = vi.hoisted(() => ({
     setCoreTtsHandlers: vi.fn((_handler?: unknown, _onError?: unknown, _canDispatch?: () => boolean) => () => {}),
     edits: new Set<(text: string) => string | Promise<string>>(),
     display: new Set<(text: string) => string | Promise<string>>(),
+    output: new Set<() => void>(),
     displayModules: [] as { id: string, regex: { out: string }[] }[],
     screen: vi.fn(),
     lookup: vi.fn(),
@@ -106,7 +107,7 @@ vi.mock('../util', () => ({
     getUserName: () => 'User',
     replacePlaceholders: (s: string) => s,
 }))
-vi.mock('../plugins/plugins.svelte', () => ({ pluginV2: { editinput: mocks.edits, editdisplay: mocks.display }, loadPlugins: mocks.reload }))
+vi.mock('../plugins/plugins.svelte', () => ({ pluginV2: { editinput: mocks.edits, editdisplay: mocks.display, chatOutput: mocks.output, replacerafterRequest: new Set(), editoutput: new Set() }, loadPlugins: mocks.reload }))
 vi.mock('../plugins/pluginStorageStore', () => ({
     invalidateKeys: vi.fn(), keyFromKvKey: (key: string) => key,
     needsCorePluginReload: (keys: string[]) => keys.includes('settings'), refreshIndex: vi.fn(),
@@ -159,6 +160,7 @@ beforeEach(() => {
     vi.resetAllMocks()
     mocks.edits.clear()
     mocks.display.clear()
+    mocks.output.clear()
     db.useSayNothing = true
     db.useAutoSuggestions = false
     db.autoSuggestPrompt = ''
@@ -1361,4 +1363,102 @@ test('an unused core offers a reload only while neither a job nor a plugin reque
     } finally {
         vi.useRealTimers()
     }
+})
+
+describe('another chat waits for the plugins that go on after a reply', () => {
+    let clock = Date.now()
+    const second = 1000, settle = () => new Promise(resolve => setTimeout(resolve, 450))
+    const state = (jobId: string) => frames.filter(f => f.type === 'job' && f.jobId === jobId).at(-1)?.state
+    const ask = (jobId: string, chatId: string) => socket.receive({ ...send, jobId, chatId })
+    const pass = (ms: number) => vi.setSystemTime(Date.now() + ms)
+    beforeEach(async () => {
+        vi.useFakeTimers({ toFake: ['Date'] })
+        const room = (id: string) => ({ id, message: [], _placeholder: false })
+        db.characters[0].chats = [room('a'), room('b')]
+        mocks.fetchChat.mockImplementation(async (_chaId: string, _index: number, id: string) => ({ chat: room(id), deltaBase: null }))
+        mocks.generate.mockImplementation(async (_idx, options) => { options.onOutputMessage('reply'); return true })
+        mocks.output.add(() => {})
+        // Later than anything the tests before this one did.
+        vi.setSystemTime(clock += 24 * 60 * 60 * second)
+    })
+    afterEach(() => { vi.useRealTimers() })
+    async function firstDone() {
+        ask('first', 'a')
+        await vi.waitFor(() => expect(state('first')).toBe('done'))
+    }
+
+    test('until their requests, with short pauses between them, have ended', async () => {
+        await firstDone()
+        ask('other', 'b')
+        pass(41 * second)
+        const model = beginPluginWork('runLLMModel')!
+        pass(150 * second)
+        await settle()
+        expect(state('other')).toBeUndefined()
+        model()
+        pass(8 * second)
+        const image = beginPluginWork('nativeFetch')!
+        pass(6 * second)
+        image()
+        pass(14 * second)
+        await settle()
+        expect(state('other')).toBeUndefined()
+        pass(2 * second)
+        await vi.waitFor(() => expect(state('other')).toBe('done'))
+    })
+
+    test('for a minute when they make none, and not at all without such plugins', async () => {
+        await firstDone()
+        ask('other', 'b')
+        pass(58 * second)
+        await settle()
+        expect(state('other')).toBeUndefined()
+        pass(3 * second)
+        await vi.waitFor(() => expect(state('other')).toBe('done'))
+        mocks.output.clear()
+        ask('back', 'a')
+        await vi.waitFor(() => expect(state('back')).toBe('done'))
+    })
+
+    test('never longer than ten minutes, nor for a request from before that reply', async () => {
+        const old = beginPluginWork('nativeFetch')!
+        pass(second)
+        await firstDone()
+        ask('other', 'b')
+        pass(61 * second)
+        await vi.waitFor(() => expect(state('other')).toBe('done'))
+        const stuck = beginPluginWork('nativeFetch')!
+        ask('back', 'a')
+        pass(9 * 60 * second)
+        await settle()
+        expect(state('back')).toBeUndefined()
+        pass(61 * second)
+        await vi.waitFor(() => expect(state('back')).toBe('done'))
+        old(); stuck()
+    })
+
+    test('but the same chat goes on at once, and a waiting job can be stopped', async () => {
+        await firstDone()
+        ask('again', 'a')
+        await vi.waitFor(() => expect(state('again')).toBe('done'))
+        ask('other', 'b')
+        await settle()
+        socket.receive({ type: 'stop', jobId: 'other' })
+        expect(state('other')).toBe('aborted')
+        expect(mocks.generate).toHaveBeenCalledTimes(2)
+    })
+
+    test('while the core follows the open chat and still answers previews', async () => {
+        const char = db.characters[0]
+        await firstDone()
+        ask('other', 'b')
+        socket.receive({ type: 'active-chat', target: { chaId: 'char', chatId: 'b' } })
+        await vi.waitFor(() => expect(char.chatPage).toBe(1))
+        expect(state('other')).toBeUndefined()
+        socket.receive({ type: 'preview', requestId: 'look', chaId: 'char', chatId: 'a', text: '' })
+        await vi.waitFor(() => expect(frames.some(f => f.type === 'preview-result')).toBe(true))
+        expect(state('other')).toBeUndefined()
+        pass(61 * second)
+        await vi.waitFor(() => expect(state('other')).toBe('done'))
+    })
 })
