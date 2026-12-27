@@ -1171,3 +1171,39 @@ it('events are gzipped for a client that takes it, each arriving at once', async
         }
     }
 })
+
+test('after the data was replaced, an older core page reloads without saving and its writes are refused', async () => {
+    const refreshCoreToken = vi.fn(async () => true)
+    const guardHost = pkg.createCoreHost({ savePath, checkAuth: async () => true, logger: {}, refreshCoreToken })
+    const app = express()
+    guardHost.attachRoutes(app)
+    const guardServer = createServer(app)
+    guardHost.attachWebSocket(guardServer)
+    guardServer.listen(0, '127.0.0.1')
+    await once(guardServer, 'listening')
+    const { port: guardPort } = guardServer.address() as { port: number }
+    const guardCore = new WebSocket(`ws://127.0.0.1:${guardPort}/api/core/ws`)
+    const received: any[] = []
+    guardCore.on('message', raw => received.push(JSON.parse(raw.toString())))
+    const page = (id: string, key = guardHost.getCoreKey()) => ({ headers: { 'x-core-key': key, 'x-core-page': id } })
+    try {
+        await once(guardCore, 'open')
+        guardCore.send(JSON.stringify({ type: 'hello', key: guardHost.getCoreKey(), jobs: [] }))
+        await vi.waitFor(() => expect(received.some(m => m.type === 'hello_ack')).toBe(true))
+        guardHost.noteCorePage(page('old'))
+        expect(guardHost.isStaleCorePage(page('old'))).toBe(false)
+
+        guardHost.reloadStaleCore()
+        expect(guardHost.isStaleCorePage(page('old'))).toBe(true)
+        await vi.waitFor(() => expect(received.filter(m => m.type === 'reload-page')).toEqual([{ type: 'reload-page', discard: true }]))
+        expect(refreshCoreToken).toHaveBeenCalledTimes(1)
+
+        // The page that loaded afterwards has the new data.
+        guardHost.noteCorePage(page('new'))
+        expect(guardHost.isStaleCorePage(page('new'))).toBe(false)
+        expect(guardHost.isStaleCorePage(page('old', 'wrong key'))).toBe(false)
+    } finally {
+        guardCore.close()
+        guardServer.close()
+    }
+})

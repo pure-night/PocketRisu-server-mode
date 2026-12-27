@@ -1,5 +1,6 @@
 <script lang="ts">
-    import { PlusIcon, LinkIcon, CodeXmlIcon, PowerIcon, PowerOffIcon, ShieldIcon, HardDriveUploadIcon, CloudDownloadIcon, ListOrderedIcon } from "@lucide/svelte";
+    import PluginOrderModal from "src/lib/Others/PluginOrderModal.svelte";
+    import { ArrowUpDownIcon, PlusIcon, LinkIcon, CodeXmlIcon, PowerIcon, PowerOffIcon, ShieldIcon, HardDriveUploadIcon, CloudDownloadIcon, ListOrderedIcon } from "@lucide/svelte";
     import { protonImportDialogOpen } from "src/ts/proton/protonImport";
     import { language } from "src/lang";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
@@ -27,6 +28,7 @@
     let postOrderOpen = $state(false)
 
     // Plugins are keyed by name (no id); track expanded parameter panels by name.
+    let showOrder = $state(false)
     let showParams = $state<string[]>([])
 
     function toggleParams(index: number) {
@@ -111,6 +113,8 @@
                 a.href = '/plugin_start.7z';
                 a.download = 'plugin_starter.7z';
                 document.body.appendChild(a);
+                a.click();
+                a.remove();
             }
         }
     }
@@ -136,6 +140,9 @@
     {#snippet actions()}
         <ShButton size="sm" onclick={() => importPlugin()}><HardDriveUploadIcon />{language.pluginImport}</ShButton>
         <ShButton size="sm" variant="outline" onclick={() => protonImportDialogOpen.set(true)} title={language.protonImport} aria-label={language.protonImport}><CloudDownloadIcon /></ShButton>
+        {#if DBState.db.plugins?.filter(plugin => plugin.version === '3.0').length > 1}
+            <ShButton size="sm" variant="outline" onclick={() => showOrder = true} title={language.pluginLoadOrder} aria-label={language.pluginLoadOrder}><ArrowUpDownIcon /></ShButton>
+        {/if}
         <ShButton size="sm" variant="outline" onclick={openDevTools} title={language.pluginDevTools}><CodeXmlIcon /></ShButton>
     {/snippet}
     {#snippet trailingActions()}
@@ -322,3 +329,7 @@
     <span class="text-textcolor2 p-3">{language.noPlugins}</span>
 {/if}
 </SettingPage>
+
+{#if showOrder}
+    <PluginOrderModal onclose={() => showOrder = false} />
+{/if}

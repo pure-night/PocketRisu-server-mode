@@ -34,6 +34,7 @@
         retranslate: boolean
         renderRevision?: number
         bodyRoot?: HTMLElement|null
+        isStreaming?: boolean
         modelShortName: string
         renderRawStreaming?: boolean
         rawStreamingText?: string
@@ -50,6 +51,7 @@
         retranslate = $bindable(false),
         renderRevision = 0,
         bodyRoot,
+        isStreaming = false,
         modelShortName = '',
         renderRawStreaming = false,
         rawStreamingText = '',
@@ -291,7 +293,7 @@
                         deferredServerAutoTranslate = false
                         // The Auto Translation checkbox is hidden while Translator Language is
                         // Disabled (''), so a stale autoTranslate must not keep translating.
-                        if(DBState.db.autoTranslate && DBState.db.translator && DBState.db.translatorType !== 'none' && !isServerTranslationFailed(messageChatId)){
+                        if(!isStreaming && DBState.db.autoTranslate && DBState.db.translator && DBState.db.translatorType !== 'none' && !isServerTranslationFailed(messageChatId)){
                             if(DBState.db.autoTranslateCachedOnly && DBState.db.translatorType === 'llm'){
                                 const cache = DBState.db.translateBeforeHTMLFormatting
                                 ? await getLLMCache(data)
@@ -323,7 +325,7 @@
                     console.error(error)
                 }
             }
-            if((retranslate || translated) && !deferServerAutoTranslate){
+            if(!isStreaming && (retranslate || translated) && !deferServerAutoTranslate){
                 const translationRequest = {
                     target: untrack(() => captureTarget(chatID)),
                     data,

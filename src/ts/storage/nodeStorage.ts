@@ -9,11 +9,62 @@ import { language } from "src/lang"
 import { alertInput, waitAlert, notifyError } from "../alert"
 import { decodeRisuSave, encodeRisuSaveLegacy } from "./risuSave"
 import { normalizeChat } from "./database.svelte"
+import { setAssetVersion } from "./assetUrl"
+import { noteCharacterActivitySaved, noteCharacterAssetSaved } from "./characterStatsRevision.svelte"
 import type { PatchServerTimings } from "./saveMetrics"
 import { assembleDatabase, indexedDbCopy, isDbCopySupported, type DbCopyInfo, type PluginValues } from "./dbCopy"
 import { hash64 } from "./chatFingerprint"
 import { assembleChat, type HeldChat } from "./chatDeltaSync"
 import { applyTextPatch, splitText, type TextPatch } from "./textPatch"
+
+function extractRequestPathname(input: RequestInfo | URL): string {
+    if (input instanceof URL) return input.pathname
+    const raw = typeof input === 'string'
+        ? input
+        : (typeof Request !== 'undefined' && input instanceof Request ? input.url : String(input))
+    try {
+        return new URL(raw, 'http://localhost').pathname
+    } catch {
+        return raw.split('?')[0]
+    }
+}
+
+function isActivityAffectingEndpoint(pathname: string): boolean {
+    if (pathname.startsWith('/api/chat-content/')) return true
+    if (pathname === '/api/characters/archive-batch') return true
+    if (pathname.startsWith('/api/characters/') && (pathname.endsWith('/archive') || pathname.endsWith('/activate'))) {
+        return true
+    }
+    if (
+        pathname === '/api/db/snapshots/restore'
+        || pathname === '/api/backup/import'
+        || pathname === '/api/backup/server/restore'
+        || pathname === '/api/db/archive/purge-orphans'
+    ) {
+        return true
+    }
+    return false
+}
+
+function isActivityAffectingStorageKey(key: string): boolean {
+    return key.startsWith('archive/')
+        || key.startsWith('archive-meta/')
+        || key.startsWith('coldstorage/')
+        || key.startsWith('cold/')
+        || key.startsWith('coldstorage_')
+}
+
+function patchTouchesCharacterStatsPaths(patch: unknown): boolean {
+    if (!Array.isArray(patch)) return false
+    const matches = (p: unknown): boolean => typeof p === 'string' && (
+        p === ''
+        || p === '/characters'
+        || p.startsWith('/characters/')
+        || p === '/nodeOnlyArchivedCharacters'
+        || p.startsWith('/nodeOnlyArchivedCharacters/')
+    )
+    return patch.some((op: any) => matches(op?.path) || matches(op?.from))
+}
 
 const AUTH_FETCH_TRANSIENT_MAX_RETRIES = 3
 const AUTH_FETCH_TRANSIENT_BASE_DELAY_MS = 500
@@ -388,6 +439,9 @@ export class NodeStorage{
     private static coreAllowRootDbPatch = false
     private static coreToken: string | null = null
     private static coreKey: string | null = null
+    // One per page load, unlike sessionId: the server refuses the saves of a
+    // core page that loaded its data before a restore.
+    private static readonly corePage = mintWriterSessionId()
 
     static configureCoreMode(opts: {
         token?: string | null
@@ -449,14 +503,15 @@ export class NodeStorage{
 
     private async _doInitSession() {
         try {
-            const ok = await authRequest('/api/session', {
+            const version = await authRequest('/api/session', {
                 method: 'POST',
                 headers: {
                     'risu-auth': await this.createAuth(),
                     'x-session-id': NodeStorage.sessionId,
                 },
-            }, async (res) => res.ok)
-            if (ok) {
+            }, async (res) => res.ok ? res.headers.get('x-asset-version') : undefined)
+            if (version !== undefined) {
+                setAssetVersion(version)
                 NodeStorage.sessionInitialized = true
             }
             // Non-ok (400/401/500): will retry on next checkAuth() call.
@@ -560,7 +615,7 @@ export class NodeStorage{
             ?? new DOMException('The operation was aborted.', 'AbortError')
     }
 
-    private async authFetch(input: RequestInfo | URL, init: RequestInit = {}, retry = true) {
+    async authFetch(input: RequestInfo | URL, init: RequestInit = {}, retry = true, transientRetry = true) {
         const retryOptions = this.getAuthFetchRetryOptions()
         let transientRetries = 0
 
@@ -571,7 +626,7 @@ export class NodeStorage{
 
             try {
                 const response = await this.authFetchOnce(input, init, retry)
-                if (!this.isTransientStatus(response.status) || transientRetries >= retryOptions.maxRetries) {
+                if (!transientRetry || !this.isTransientStatus(response.status) || transientRetries >= retryOptions.maxRetries) {
                     return response
                 }
 
@@ -584,7 +639,7 @@ export class NodeStorage{
                 }
                 // Only genuine network failures retry — fetch rejects those as
                 // TypeError. Auth/login errors and bugs must surface at once.
-                if (!(error instanceof TypeError)) {
+                if (!transientRetry || !(error instanceof TypeError)) {
                     throw error
                 }
                 if (transientRetries >= retryOptions.maxRetries) {
@@ -666,6 +721,7 @@ export class NodeStorage{
             headers.set('x-session-id', NodeStorage.sessionId)
         } else if (NodeStorage.coreKey) {
             headers.set('x-core-key', NodeStorage.coreKey)
+            headers.set('x-core-page', NodeStorage.corePage)
         }
         if (isUserActive()) headers.set('x-user-active', '1')
 
@@ -688,6 +744,22 @@ export class NodeStorage{
             this.cachedJwt = null
             await this.checkAuth()
             return this.authFetchOnce(input, init, false)
+        }
+
+        if (response.ok) {
+            const method = (
+                init.method
+                ?? (typeof Request !== 'undefined' && input instanceof Request ? input.method : 'GET')
+            ).toUpperCase()
+            if (method === 'POST' || method === 'PUT' || method === 'DELETE') {
+                const pathname = extractRequestPathname(input)
+                if (isActivityAffectingEndpoint(pathname)) {
+                    noteCharacterActivitySaved(
+                        response.headers.get('x-character-stats-revision'),
+                        response.headers.get('x-character-stats-epoch'),
+                    )
+                }
+            }
         }
 
         return response
@@ -761,6 +833,14 @@ export class NodeStorage{
         }
         if (key === 'database/database.bin') {
             this._lastDbWriteDiagnostics = parseHashDiagnostics(data)
+        }
+        if (key.startsWith('assets/') || key.startsWith('remotes/')) {
+            noteCharacterAssetSaved(da)
+        } else if (key === 'database/database.bin' || isActivityAffectingStorageKey(key)) {
+            noteCharacterActivitySaved(
+                da.headers.get('x-character-stats-revision'),
+                da.headers.get('x-character-stats-epoch'),
+            )
         }
     }
 
@@ -914,6 +994,12 @@ export class NodeStorage{
         const data = await da.json()
         if(data.error){
             throw data.error
+        }
+        if (isActivityAffectingStorageKey(key)) {
+            noteCharacterActivitySaved(
+                da.headers.get('x-character-stats-revision'),
+                da.headers.get('x-character-stats-epoch'),
+            )
         }
     }
 
@@ -1116,6 +1202,12 @@ export class NodeStorage{
         const serverTimings = data.timings && typeof data.timings === 'object'
             ? data.timings as PatchServerTimings
             : undefined
+        if (patchTouchesCharacterStatsPaths(patchData.patch)) {
+            noteCharacterActivitySaved(
+                da.headers.get('x-character-stats-revision'),
+                da.headers.get('x-character-stats-epoch'),
+            )
+        }
         return { success: true, etag: nextEtag, persistWarning, serverTimings }
     }
 
@@ -1413,7 +1505,10 @@ export class NodeStorage{
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ size }),
         })
-        if (da.status === 409) throw new Error('Another import is already in progress')
+        if (da.status === 409) {
+            const body = await da.json().catch(() => ({}))
+            throw new Error(body.error || 'Another import is already in progress')
+        }
         if (da.status === 413) throw new Error('Backup file is too large')
         if (da.status === 507) {
             const body = await da.json().catch(() => ({}))
@@ -1494,7 +1589,13 @@ export class NodeStorage{
                 }
                 drainNdjson()
                 if (serverErrorMsg) reject(new BackupImportError(serverErrorMsg, serverErrorCode))
-                else if (result) resolve(result)
+                else if (result) {
+                    noteCharacterActivitySaved(
+                        xhr.getResponseHeader('x-character-stats-revision'),
+                        xhr.getResponseHeader('x-character-stats-epoch'),
+                    )
+                    resolve(result)
+                }
                 else reject(new Error('backup import: no result received'))
             }
 
@@ -1565,7 +1666,6 @@ export class NodeStorage{
             body: JSON.stringify({ filename }),
         })
         if (da.status === 404) throw new Error('Backup file not found')
-        if (da.status === 409) throw new Error('Another import is already in progress')
         if (da.status < 200 || da.status >= 300) {
             const body = await da.json().catch(() => ({}))
             throw new Error(body.error || `server backup restore error: ${da.status}`)
@@ -1862,13 +1962,16 @@ export class NodeStorage{
         return da.json()
     }
 
-    async executeSaveFolderImport(folderPath?: string): Promise<{ok: boolean, imported: number}> {
+    async executeSaveFolderImport(folderPath?: string): Promise<{ok: boolean, imported: number, committed?: boolean, migrationMarkerWritten?: boolean, warning?: string}> {
         const da = await this.authFetch('/api/migrate/save-folder/execute', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ path: folderPath }),
         })
-        if (da.status === 409) throw new Error('Another import is already in progress')
+        if (da.status === 409) {
+            const body = await da.json().catch(() => ({}))
+            throw new Error(body.error || 'Another import is already in progress')
+        }
         if (da.status < 200 || da.status >= 300) {
             const body = await da.json().catch(() => ({}))
             throw new Error(body.error || `import error: ${da.status}`)
@@ -1879,7 +1982,7 @@ export class NodeStorage{
     async uploadSaveFolderZip(
         file: Blob,
         onProgress?: (loaded: number, total: number) => void
-    ): Promise<{ok: boolean, imported: number}> {
+    ): Promise<{ok: boolean, imported: number, committed?: boolean, migrationMarkerWritten?: boolean, warning?: string}> {
         const authHeader = await this.createAuth()
 
         return await new Promise((resolve, reject) => {

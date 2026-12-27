@@ -2463,7 +2463,12 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
         }
         if (msg.type === 'reload-page') {
             // Home refresh button or a long idle time. Only when idle, and after
-            // pending saves.
+            // pending saves. After a restore this page's data is outdated: at once,
+            // and nothing of it may be saved.
+            if (msg.discard === true) {
+                location.reload()
+                return
+            }
             if (running || queue.length > 0) {
                 return
             }

@@ -31,7 +31,7 @@ export function createNewCharacter() {
 export async function getCharThumb(loc:string) {
     const src = await getCharImage(loc, 'plain')
     if (!(globalThis as any).__NODE__ || typeof src !== 'string' || !src.startsWith('/api/asset/')) return src
-    return `${src}?thumb=1`
+    return `${src}${src.includes('?') ? '&' : '?'}thumb=1`
 }
 
 export async function getCharImage(loc:string, type:'plain'|'css'|'contain'|'lgcss') {
@@ -618,7 +618,9 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
     if(checkNullish(cha.customscript)){
         cha.customscript = []
     }
-    cha.lastInteraction = Date.now()
+    if(arg.updateInteraction){
+        cha.nodeOnlyLastOpenedAt = Date.now()
+    }
     if(typeof(indexOrCharacter) === 'number'){
         setCharacterByIndex(indexOrCharacter, cha)
     }

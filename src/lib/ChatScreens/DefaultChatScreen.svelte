@@ -1,9 +1,12 @@
 <script lang="ts">
     import { getActiveHypaV3Preset } from "src/ts/process/memory/memoryPresets";
 
+    import OnboardingModal from '../Others/OnboardingModal.svelte';
+    import OnboardingFloatingButton from '../Others/OnboardingFloatingButton.svelte';
+    import { getActiveOnboarding, isOnboardingPending } from 'src/ts/onboarding';
     import Suggestion from './Suggestion.svelte';
     import CoreBatchBanner from './CoreBatchBanner.svelte';
-    import { CameraIcon, ChevronUpIcon, ChevronDownIcon, ChevronsUpIcon, ChevronsDownIcon, DatabaseIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, ZapIcon, Maximize2, Minimize2 } from "@lucide/svelte";
+    import { CompassIcon, ChevronRightIcon, CameraIcon, ChevronUpIcon, ChevronDownIcon, ChevronsUpIcon, ChevronsDownIcon, DatabaseIcon, GlobeIcon, ImagePlusIcon, LanguagesIcon, Laugh, MenuIcon, MicOffIcon, PackageIcon, Plus, RefreshCcwIcon, ReplyIcon, Send, StepForwardIcon, XIcon, BrainIcon, ArrowDown, ZapIcon, Maximize2, Minimize2 } from "@lucide/svelte";
     import ShDropdownMenu from 'src/lib/UI/GUI/ShDropdownMenu.svelte';
     import ShDropdownMenuTrigger from 'src/lib/UI/GUI/ShDropdownMenuTrigger.svelte';
     import ShDropdownMenuContent from 'src/lib/UI/GUI/ShDropdownMenuContent.svelte';
@@ -47,7 +50,8 @@
     import { runTrigger } from 'src/ts/process/triggers';
     import { v4 } from 'uuid';
     import { applyCommandDraftOutcome, processMultiCommand } from 'src/ts/process/command';
-    import { postChatFile } from 'src/ts/process/files/multisend';
+    import { RISU_APP_INTERNAL_DRAG_TYPE, RISU_SIDEBAR_DRAG_TYPE } from 'src/ts/dragTypes'
+    import { isChatDropFile, postChatFile } from 'src/ts/process/files/multisend';
     import { getInlayAsset } from 'src/ts/process/files/inlays';
     import { quickMenu } from 'src/ts/hotkey';
     import { loadChatDraft, scheduleSaveChatDraft, flushChatDraft, removeChatDraft, stageChatDraft } from 'src/ts/storage/chatDraft';
@@ -97,6 +101,16 @@
     let currentCharacter = $derived(DBState.db.characters[$selectedCharID])
     let currentChatSlot = $derived(currentCharacter?.chats[currentCharacter.chatPage])
     let currentChatReady = $derived(!!currentChatSlot && !currentChatSlot._placeholder)
+    const activeOnboarding = $derived(currentChatReady ? getActiveOnboarding(currentCharacter) : null)
+    let onboardingTarget = $state.raw<ChatData | null>(null)
+    function openOnboarding() {
+        if (activeOnboarding) onboardingTarget = currentChatSlot
+    }
+    $effect(() => {
+        if (onboardingTarget && (onboardingTarget !== currentChatSlot || !activeOnboarding)) {
+            onboardingTarget = null
+        }
+    })
     let currentChat = $derived(currentChatReady ? currentChatSlot.message : [])
     let currentChatFmIndex = $derived(currentChatReady ? (currentChatSlot.fmIndex ?? -1) : -1)
 
@@ -128,13 +142,96 @@
         flushChatDraft(draftChaId, draftChatId, { m: messageInput, t: messageInputTranslate })
     }
 
+
+    async function attachFiles(input: string | File[]) {
+        const chaId = draftChaId
+        const chatId = draftChatId
+        const current = () => chaId === draftChaId && chatId === draftChatId
+        if (typeof input === 'string') {
+            const results = await postChatFile(input)
+            if (current()) appendPostFileResults(results)
+            return
+        }
+        for (const file of input) {
+            if (!current()) return
+            try {
+                const data = new Uint8Array(await file.arrayBuffer())
+                if (!current()) return
+                const results = await postChatFile({ name: file.name, data })
+                if (current()) appendPostFileResults(results)
+            } catch (error) {
+                notifyError(error, { description: file.name, source: 'attachment' })
+            }
+        }
+    }
+
+    function appendPostFileResults(results: Awaited<ReturnType<typeof postChatFile>>) {
+        if(!results) return
+        for(const res of results){
+            if(res?.type === 'asset'){
+                fileInput.push(res.data)
+            }
+            if(res?.type === 'text'){
+                messageInput += `{{file::${res.name}::${res.data}}}`
+            }
+        }
+        updateInputSizeAll()
+    }
+
+    let chatFileDragDepth = $state(0)
+    const chatFileDropOutlineClass = 'outline-2 outline-dashed -outline-offset-2 outline-textcolor'
+
+    function hasChatDropFileDrag(e: DragEvent) {
+        const types = Array.from(e.dataTransfer?.types ?? [])
+        if (types.includes(RISU_APP_INTERNAL_DRAG_TYPE) || types.includes(RISU_SIDEBAR_DRAG_TYPE)) return false
+        return Array.from(e.dataTransfer?.items ?? []).some((item) => {
+            return item.kind === 'file' && (
+                item.type.startsWith('image/') ||
+                item.type.startsWith('audio/') ||
+                item.type.startsWith('video/')
+            )
+        })
+    }
+
+    function handleChatFileDragEnter(e: DragEvent) {
+        if(!hasChatDropFileDrag(e)){
+            return
+        }
+        e.preventDefault()
+        chatFileDragDepth += 1
+    }
+
+    function handleChatFileDragOver(e: DragEvent) {
+        if(!hasChatDropFileDrag(e)){
+            return
+        }
+        e.preventDefault()
+        e.stopPropagation()
+        e.dataTransfer.dropEffect = 'copy'
+    }
+
+    function handleChatFileDragLeave() {
+        chatFileDragDepth = Math.max(0, chatFileDragDepth - 1)
+    }
+
+    async function handleChatFileDrop(e: DragEvent) {
+        chatFileDragDepth = 0
+        const types = Array.from(e.dataTransfer?.types ?? [])
+        if (types.includes(RISU_APP_INTERNAL_DRAG_TYPE) || types.includes(RISU_SIDEBAR_DRAG_TYPE)) return
+        const files = Array.from(e.dataTransfer?.files ?? []).filter(isChatDropFile)
+        if (files.length === 0) return
+        e.preventDefault()
+        e.stopPropagation()
+        await attachFiles(files)
+    }
+
     // Load on chat enter (keyed by id, so no wait for hydration); flush the
     // latest text for the chat being left on switch / unmount.
     $effect(() => {
         const chaId = draftChaId
         const chatId = draftChatId
         if (!chaId || !chatId) return
-        untrack(() => { restoredSubmission = null; messageInput = ''; messageInputTranslate = ''; draftLoading = true })
+        untrack(() => { restoredSubmission = null; messageInput = ''; messageInputTranslate = ''; fileInput = []; chatFileDragDepth = 0; draftLoading = true })
         let active = true
         ;(async () => {
             const draft = await loadChatDraft(chaId, chatId)
@@ -1302,7 +1399,12 @@
                      plugins that locate the composer via div[class*="items-stretch"] (e.g. gemini-cache-keeper)
                      relied on the pre-redesign container class. Keep it so they can still find/anchor their UI,
                      and it scopes the timer re-flow rules in <style> below. -->
-                <div class="flex flex-wrap items-center gap-1 rounded-3xl border border-darkborderc bg-bgcolor px-2 py-1.5 transition-colors focus-within:border-textcolor plugin-compat-items-stretch">
+                <div class="flex flex-wrap items-center gap-1 rounded-3xl border border-darkborderc bg-bgcolor px-2 py-1.5 transition-colors focus-within:border-textcolor plugin-compat-items-stretch {chatFileDragDepth > 0 ? chatFileDropOutlineClass : ''}"
+                     role="group" aria-label={language.postFile}
+                     ondragenter={handleChatFileDragEnter}
+                     ondragover={handleChatFileDragOver}
+                     ondragleave={handleChatFileDragLeave}
+                     ondrop={handleChatFileDrop}>
                 {#if DBState.db.characters[$selectedCharID]?.chaId !== '§playground'}
                     <ShDropdownMenu bind:open={openMenu}>
                         <ShDropdownMenuTrigger>
@@ -1330,6 +1432,11 @@
                                     <DatabaseIcon /><span>{language.chatList}</span>
                                 </ShDropdownMenuItem>
                             {/if}
+                            {#if activeOnboarding}
+                                <ShDropdownMenuItem onSelect={openOnboarding}>
+                                    <CompassIcon /><span>{language.onboarding}</span>
+                                </ShDropdownMenuItem>
+                            {/if}
                             {#each additionalChatMenu as menu}
                                 <ShDropdownMenuItem onSelect={() => { menu.callback() }}>
                                     <PluginDefinedIcon ico={menu} /><span>{menu.name}</span>
@@ -1349,17 +1456,7 @@
                                 <CameraIcon /><span>{language.screenshot}</span>
                             </ShDropdownMenuItem>
                             <ShDropdownMenuItem onSelect={async () => {
-                                const results = await postChatFile(messageInput)
-                                if(!results) return
-                                for(const res of results){
-                                    if(res?.type === 'asset'){
-                                        fileInput.push(res.data)
-                                    }
-                                    if(res?.type === 'text'){
-                                        messageInput += `{{file::${res.name}::${res.data}}}`
-                                    }
-                                }
-                                updateInputSizeAll()
+                                await attachFiles(messageInput)
                             }}>
                                 <ImagePlusIcon /><span>{language.postFile}</span>
                             </ShDropdownMenuItem>
@@ -1425,44 +1522,15 @@
                         }
                     }}
                           onpaste={(e) => {
-                        const items = e.clipboardData?.items
-                        if(!items){
-                            return
-                        }
-                        let canceled = false
-
-                        for(const item of items){
-                            if(item.kind === 'file' && item.type.startsWith('image')){
-                                if(!canceled){
-                                    e.preventDefault()
-                                    canceled = true
-                                }
-                                const file = item.getAsFile()
-                                if(file){
-                                    const reader = new FileReader()
-                                    reader.onload = async (e) => {
-                                        const buf = e.target?.result as ArrayBuffer
-                                        const uint8 = new Uint8Array(buf)
-                                        const results = await postChatFile({
-                                            name: file.name,
-                                            data: uint8
-                                        })
-                                        if(!results) return
-                                        for(const res of results){
-                                            if(res?.type === 'asset'){
-                                                fileInput.push(res.data)
-                                            }
-                                            if(res?.type === 'text'){
-                                                messageInput += `{{file::${res.name}::${res.data}}}`
-                                            }
-                                        }
-                                        updateInputSizeAll()
-                                    }
-                                    reader.readAsArrayBuffer(file)
-                                }
-                            }
-                        }
-                    }}
+                              const files = Array.from(e.clipboardData?.items ?? [])
+                                  .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+                                  .map(item => item.getAsFile())
+                                  .filter((file): file is File => !!file)
+                              if (files.length > 0) {
+                                  e.preventDefault()
+                                  void attachFiles(files)
+                              }
+                          }}
                           oninput={()=>{updateInputTransateMessage(false)}}
                           onblur={persistDraftNow}
                           style:height={inputHeight}
@@ -1528,7 +1596,14 @@
             {/if}
 
             {#if fileInput.length > 0}
-                <div class="flex items-center ml-4 flex-wrap p-2 m-2 border-darkborderc border rounded-md">
+                <div
+                        class="flex items-center ml-4 flex-wrap p-2 m-2 border-darkborderc border rounded-md {chatFileDragDepth > 0 ? chatFileDropOutlineClass : ''}"
+                        role="group" aria-label={language.postFile}
+                        ondragenter={handleChatFileDragEnter}
+                        ondragover={handleChatFileDragOver}
+                        ondragleave={handleChatFileDragLeave}
+                        ondrop={handleChatFileDrop}
+                >
                     {#each fileInput as file, i}
                         {#await getInlayAsset(file) then inlayAsset}
                             <div class="relative">
@@ -1642,6 +1717,20 @@
                 {/if}
             {:else}
 
+            {#if isOnboardingPending(currentCharacter, currentChatSlot)}
+                <div class="mx-4 my-2 flex justify-center">
+                    <button class="w-full max-w-xl flex items-center gap-3 px-4 py-3 rounded-md border border-darkborderc bg-darkbg text-left text-textcolor hover:bg-selected transition-colors"
+                        onclick={openOnboarding}>
+                        <CompassIcon size={20} class="shrink-0" />
+                        <span class="flex flex-col min-w-0 flex-1">
+                            <span class="text-sm font-semibold">{language.onboardingAvailable}</span>
+                            <span class="text-xs text-textcolor2">{language.onboardingAvailableDesc}</span>
+                        </span>
+                        <ChevronRightIcon size={18} class="shrink-0" />
+                    </button>
+                </div>
+            {/if}
+
             {#if chatFoldedStateMessageIndex.index !== -1}
                 <button class="w-full flex justify-center max-w-full p-4">
                     <Button className="max-w-xl w-full" onclick={() => {
@@ -1724,8 +1813,15 @@
     {/if}
 </div>
 
-{#if additionalFloatingActionButtons.length > 0}
-    <div class="fixed top-4 right-4 flex flex-col gap-3 z-50">
+{#if activeOnboarding && onboardingTarget === currentChatSlot}
+    <OnboardingModal onclose={() => { onboardingTarget = null }} />
+{/if}
+
+{#if additionalFloatingActionButtons.length > 0 || activeOnboarding?.floatingButton}
+    <div class="fixed top-4 right-4 flex flex-col items-end gap-3 z-50">
+        {#if activeOnboarding?.floatingButton}
+            <OnboardingFloatingButton char={currentCharacter} onboarding={activeOnboarding} onclick={openOnboarding} />
+        {/if}
         {#each additionalFloatingActionButtons as button}
             <button class="bg-primary text-white px-4 py-2 rounded-full shadow-lg flex items-center gap-2 hover:bg-primary/90 transition-colors" onclick={() => {
                 button.callback()

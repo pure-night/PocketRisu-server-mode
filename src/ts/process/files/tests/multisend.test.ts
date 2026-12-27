@@ -1,5 +1,5 @@
 import { beforeEach, expect, test, vi } from 'vitest'
-import { postChatFile } from '../multisend'
+import { postChatFile, isChatDropFile } from '../multisend'
 
 const {
     notifyError,
@@ -144,4 +144,15 @@ test('non-server .po preserves existing room history and prior entries even when
     expect(rebuilt).toContain('msgid "First line"\nmsgstr "첫 번째 번역"')
     expect(rebuilt).toContain('msgid "Second line"\nmsgstr ""')
     expect(rebuilt).toContain('msgid "Third line"\nmsgstr "세 번째 번역"')
+})
+
+test('dropped image, audio and video names are case-insensitive and stay in the inlay pipeline', async () => {
+    for (const name of ['sample.JpG', 'one.MP3', 'two.WeBm']) {
+        expect(isChatDropFile({ name })).toBe(true)
+        postInlayAsset.mockResolvedValueOnce(name)
+        expect(await postChatFile({ name, data: new Uint8Array([1]) })).toEqual([{ type: 'asset', data: name }])
+    }
+    for (const name of ['preset.risup', 'char.charx', 'text.txt', 'not.png.exe']) {
+        expect(isChatDropFile({ name })).toBe(false)
+    }
 })

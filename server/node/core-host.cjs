@@ -648,10 +648,11 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         return isCoreConnected();
     }
 
-    async function reloadCorePage() {
+    // `discard`: its data is outdated, so it reloads at once without saving.
+    async function reloadCorePage({ discard = false } = {}) {
         // Without a fresh token the reloaded core cannot sign in.
         if (refreshCoreToken && !await refreshCoreToken()) return false;
-        return sendToCore({ type: 'reload-page' });
+        return sendToCore({ type: 'reload-page', ...(discard ? { discard } : {}) });
     }
 
     // The core answered that its plugins are not working on anything either.
@@ -803,6 +804,46 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         const candBuf = Buffer.from(candidate, 'utf-8');
         if (candBuf.byteLength !== coreKeyBuf.byteLength) return false;
         return crypto.timingSafeEqual(candBuf, coreKeyBuf);
+    }
+
+    // Core pages seen since the server started, by the id each load gives
+    // itself, and whether the data was replaced after it loaded.
+    const corePages = new Map();
+
+    function corePageId(req) {
+        const header = req.headers?.['x-core-page'];
+        return typeof header === 'string' && header && isCoreRequest(req) ? header : null;
+    }
+
+    function noteCorePage(req) {
+        const id = corePageId(req);
+        if (id && !corePages.has(id)) corePages.set(id, false);
+    }
+
+    function isStaleCorePage(req) {
+        const id = corePageId(req);
+        if (!id || !corePages.get(id)) return false;
+        // Its reload did not come through (or not yet): ask again.
+        void reloadStalePage();
+        return true;
+    }
+
+    /** The data was replaced: the pages known so far must not save anymore. */
+    function reloadStaleCore() {
+        for (const id of corePages.keys()) corePages.set(id, true);
+        if (corePages.size > 0) void reloadStalePage();
+    }
+
+    let staleReload = null;
+    function reloadStalePage() {
+        staleReload ??= reloadCorePage({ discard: true })
+            .catch((err) => logger.warn?.('[CoreHost] Could not reload the core after a restore:', err?.message || err))
+            .finally(() => setTimeout(() => { staleReload = null; }, 3000).unref());
+        return staleReload;
+    }
+
+    function isChatBusy(chatId) {
+        return activeJobsByChat.has(chatId);
     }
 
     function hasCoreKeyHeader(req) {
@@ -2239,6 +2280,10 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         getTimezone: () => timezone,
         broadcastDbEvent,
         notifyDbReplaced,
+        noteCorePage,
+        isStaleCorePage,
+        reloadStaleCore,
+        isChatBusy,
         notifyActiveChat,
         attachRoutes,
         attachWebSocket,

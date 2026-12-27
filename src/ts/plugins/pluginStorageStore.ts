@@ -387,6 +387,9 @@ async function worker(key: string) {
             } catch (e) {
                 inflight.delete(key);
                 if (attempt >= attempts) {
+                    if (intent.op.op === "set" && knownHashes.get(key) === intent.op.hash) {
+                        knownHashes.delete(key);
+                    }
                     const name = intent.op.op === "set" ? "write" : "remove";
                     console.error(`[pluginStorage] ${name} "${key}" failed after ${attempt} attempts`, e);
                     if (batch.some((b) => b.sync)) {
@@ -424,6 +427,9 @@ export async function setItem(key: string, value: any): Promise<void> {
     if (value === undefined) return removeItem(key);
     await init();
     const json = JSON.stringify(value);
+    if (json === undefined) {
+        throw new TypeError(`Cannot serialize plugin storage value for "${key}"`);
+    }
     const bytes = encoder.encode(json);
     const hash = contentHash(json);
     if (serverHasValue(key, hash)) {
@@ -671,6 +677,9 @@ function enqueueSync(key: string, op: PendingOp) {
 export function setItemSync(key: string, value: any): void {
     if (value === undefined) return removeItemSync(key);
     const json = JSON.stringify(value);
+    if (json === undefined) {
+        throw new TypeError(`Cannot serialize plugin storage value for "${key}"`);
+    }
     const bytes = encoder.encode(json);
     const hash = contentHash(json);
     if (serverHasValue(key, hash)) {

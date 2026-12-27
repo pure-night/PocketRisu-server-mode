@@ -4,11 +4,28 @@
  * Data-driven definition of all settings in AccessibilitySettings page.
  */
 
+import { isMacOS } from '../platform';
 import type { SettingItem } from './types';
 import { isNodeServer } from '../platform';
 import { getCurrentChat, getDatabase, loadTogglesFromChat } from '../storage/database.svelte';
 
 export const accessibilitySettingsItems: SettingItem[] = [
+    {
+        id: 'acc.useLegacyMacOSCtrlHotkeys',
+        type: 'check',
+        labelKey: 'useLegacyMacOSCtrlHotkeys',
+        bindKey: 'useLegacyMacOSCtrlHotkeys',
+        helpKey: 'useLegacyMacOSCtrlHotkeys',
+        condition: () => isMacOS(),
+        keywords: ['macos', 'command', 'ctrl', 'control', 'hotkey', 'keyboard']
+    },
+    {
+        id: 'acc.confirmOnLeave',
+        type: 'check',
+        labelKey: 'confirmOnLeave',
+        bindKey: 'confirmOnLeave',
+        keywords: ['confirm', 'leave', 'back', 'button', 'exit', 'close'],
+    },
     // Checkboxes
     {
         id: 'acc.confirmReroll',
@@ -369,6 +386,7 @@ const pick = (ids: string[]): SettingItem[] =>
         .filter((i): i is SettingItem => !!i);
 
 export const accessibilityEditingItems = pick([
+    'acc.useLegacyMacOSCtrlHotkeys',
     'acc.confirmReroll',
     'acc.sendKeyPC',
     'acc.sendKeyMobile',
@@ -409,6 +427,7 @@ export const accessibilityCharacterItems = pick([
 ]);
 
 export const accessibilityOtherItems = pick([
+    'acc.confirmOnLeave',
     'acc.nodeOnlyRestoreLastChat',
     'acc.botSettingAtStart',
     'acc.goCharacterOnImport',

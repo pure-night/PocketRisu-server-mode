@@ -7,6 +7,11 @@
  */
 
 export const helpKo = {
+        "onboarding": "온보딩은 채팅을 시작하기 전에 사용자가 선택지를 고를 수 있게 해주는 간단한 설문입니다. 각 답변은 채팅 변수에 저장되며 `{{getvar::이름}}`이나 트리거에서 사용할 수 있습니다.\n\n사용자가 완료하거나 건너뛰기 전까지 채팅에 온보딩을 여는 배너가 표시됩니다. 채팅 메뉴에서 다시 열 수도 있습니다.\n\n**폼** 모드에서는 선택지와 텍스트 질문을 만들 수 있습니다. 다중 선택 답변은 JSON 배열로 저장됩니다.\n\n**HTML** 모드에서는 직접 레이아웃을 작성할 수 있습니다. 채팅 메시지와 동일하게 정화되며 `<style>`을 지원합니다. 요소에 `risu-change-var-name=\"변수명\"`과 `risu-change-var-value=\"값\"`을 추가하면 클릭 시 변수가 설정되고, 클릭된 요소에는 `selected` 클래스가 붙습니다. `<input>`, `<select>`, `<textarea>`에서는 입력값이 변수에 저장됩니다.",
+        "onboardingHTML": "채팅 메시지와 동일하게 정화되며 `<style>`과 실시간 CBS를 지원합니다.\n\n- `risu-change-var-name` / `risu-change-var-value`: 클릭 시 채팅 변수 설정 (`.selected` 클래스 적용)\n- `risu-change-var-mode=\"toggle\"`: JSON 배열에 값 토글\n- `risu-onboarding-action=\"done|skip|close\"`: 완료/건너뛰기/닫기 동작 실행\n- `<input>`, `<select>`, `<textarea>`에 `risu-change-var-name`: 입력값 바인딩",
+        "onboardingFullCustomHTML": "기본 팝업 테두리와 버튼을 제거하여 HTML이 화면 전체를 직접 구성하도록 합니다.",
+        "onboardingFloatingButtonHTML": "비어 있지 않으면 기본 플로팅 버튼 대신 표시됩니다. CBS와 `<style>`을 지원합니다.",
+        "loreBookScanGreeting": "현재 채팅에서 선택한 첫 메시지를 가장 오래된 한 건으로 셉니다. 검색 깊이가 5라면 일반 메시지가 4개일 때까지 포함합니다. 비활성화했거나 이전 메시지와 함께 제외한 첫 메시지는 검색하지 않습니다.",
         "model": "채팅의 메인 LLM 모델입니다. 모든 응답 생성에 사용됩니다.\n\n현재 메인 모델이 OpenAI/Claude/Gemini/오픈소스인지에 따라 아래 표시되는 API 키, URL, 파라미터 영역이 바뀝니다.",
         "submodel": "보조 모델은 메인 응답이 아닌 부가 작업(감정 이미지 분석, 자동 응답 제안, 번역, 요약 등)에 사용됩니다. 메인 모델보다 가볍고 저렴한 모델을 선택하면 비용 절감이 큽니다.",
         "oaiapikey": "OpenAI용 API 키입니다. https://platform.openai.com/account/api-keys에서 구하실 수 있습니다.",
@@ -108,7 +113,8 @@ export const helpKo = {
         "moduleIntergration": "모듈 통합 섹션에 모듈 네임스페이스를 입력하여 모듈을 활성화할 수 있습니다. 여러 모듈을 활성화하려면 쉼표로 구분하세요. 예: `module1,module2,module3`. 프리셋에 따라 모듈 사용을 다르게 하고 싶은 고급 사용자를 위한 기능입니다.",
         "customCSS": "스타일링을 위한 커스텀 CSS입니다.",
         "betaMobileGUI": "활성화되면 작은 화면(800px 미만)에서 베타 모바일 GUI를 사용합니다. 새로고침이 필요합니다.",
-        "enableScrollToActiveChar": "활성화되면 단축키를 누르거나 캐릭터를 드래그하는 동안 Ctrl을 누르면 현재 활성 캐릭터로 스크롤합니다. 폴더가 닫혀있으면 자동으로 열립니다.",
+        "useLegacyMacOSCtrlHotkeys": "활성화하면 저장된 Ctrl 단축키가 macOS에서 Command 대신 Control 키로 동작합니다. 일반적인 macOS 단축키 동작을 원하면 꺼두세요.",
+        "enableScrollToActiveChar": "활성화되면 단축키를 누르거나 캐릭터를 드래그하는 동안 Ctrl(macOS 기본값은 Command)을 누르면 현재 활성 캐릭터로 스크롤합니다. 폴더가 닫혀있으면 자동으로 열립니다.",
         "unrecommended": "비권장 설정입니다. 이 설정을 사용하는 것은 권장되지 않습니다.",
         "jsonSchema": "AI 모델이 JSON 스키마를 지원하는 경우 AI 모델로 전송될 JSON 스키마입니다.\n\n하지만 JSON 스키마는 배우기 어렵기 때문에, PocketRisu에서는 JSON 스키마 대신 TypeScript 인터페이스의 하위 집합을 사용할 수 있습니다. PocketRisu가 런타임에 이를 변환합니다. 예를 들어 다음과 같은 JSON을 보내고 싶다면:\n\n```js\n{\n  \"name\": \"PocketRisu\", //이름은 PocketRisu여야 함,\n  \"age\": 1, //나이는 숫자여야 함,\n  \"icon\": \"slim\", //아이콘은 'slim' 또는 'rounded'여야 함\n  \"thoughts\": [\"Good View!\", \"Lorem\"] //생각은 문자열 배열이어야 함\n}\n```\n\n다음과 같이 TypeScript 인터페이스를 입력할 수 있습니다:\n\n```typescript\ninterface Schema {\n  name: string;\n  age: number;\n  icon: 'slim'|'rounded'\n  thoughts: string[]\n}\n```\n\n인터페이스의 이름은 중요하지 않습니다. 자세한 내용은 TypeScript 문서를 참조하세요. (https://www.typescriptlang.org/docs/handbook/interfaces.html), 지원되는 TypeScript 하위 집합을 확인하려면 아래를 참조하세요.<details><summary>지원되는 TypeScript 하위 집합</summary>\n\n지원되는 타입은 `boolean`, `number`, `string`, `Array`입니다. 유닛 타입, 교차 타입, 유니온 타입, 옵셔널, 리터럴 타입 등 고급 타이핑은 다음 경우를 제외하고 지원되지 않습니다:\n\n        - 원시 타입의 배열: (예: `string[]`, `Array<boolean>)`\n        - 문자열 간의 유닛 타입: (예: `'slim'|'rounded'`).\n\n        속성은 한 줄에 하나씩 있어야 합니다. 한 줄에 여러 속성이 있으면 오류가 발생합니다. 속성 이름과 인터페이스 이름은 ASCII 범위 내의 라틴 문자만 사용해야 합니다. 속성 이름은 따옴표나 큰따옴표로 감싸지 않아야 합니다. 인터페이스 내부 중첩은 지원되지 않습니다. 속성이 정의된 줄에 `{` 또는 `}`를 넣을 수 없습니다. 더 고급 타입을 사용하려면 대신 JSON 스키마를 사용하세요.\n        </details>",
         "strictJsonSchema": "활성화되면 일부 모델에서 제공된 JSON 스키마를 엄격하게 따릅니다. 비활성화되면 JSON 스키마를 무시할 수도 있습니다.",
@@ -145,6 +151,7 @@ export const helpKo = {
         "hideMessagePageCountDesc": "재생성 메세지 및 퍼스트 메세지의 페이지 카운터(예: 1/3)를 숨깁니다. 화살표와 재생성 버튼은 유지됩니다.",
         "embedding": "임베딩 모델은 여러 기능에서 유사도 검색에 사용됩니다:\n\n- **장기 기억**: HypaV2, HypaV3, Hanurai Memory, SupaMemory (HypaMemory 활성화 시)\n- **추가 텍스트**: 컨텍스트 기반 캐릭터 추가 정보 매칭\n- **동적 에셋**: 정확한 에셋 이름을 찾지 못했을 때 유사한 이름 검색\n- **트리거 스크립트**: 트리거 스크립트의 유사도 조건\n- **파일 첨부**: PDF/TXT/XML 첨부 파일 내 검색",
         "reSummarizationPrompt": "벌크 수정에서 선택한 여러 요약을 하나로 합칠 때 사용되는 프롬프트입니다. 비어있으면 기본 프롬프트를 사용합니다. 요약 결과가 빈 줄(\\n\\n)을 기준으로 청크 단위로 분리되어 유사도 검색에 사용됩니다.",
+        "hypaV3MaxMemoryTokensRatio": "메모리 토큰 비율의 추정 최댓값입니다. 현재 설정이 만드는 고정 프롬프트 오버헤드(프롬프트 템플릿, 캐릭터, 페르소나, 로어북 예산)와 HypaV3가 요약하지 않는 최근 채팅을 현재 채팅에서 실측해 뺀 값이며, 채팅 메시지가 쿼리 채팅 수보다 적으면 부족한 만큼 최대 응답 크기로 계산합니다. 정규식 스크립트, 트리거, 턴마다 달라지는 로어북 활성화는 포함하지 않습니다.",
         "hypaV3MemoryTokensRatio": "프롬프트의 최대 컨텍스트 크기에서 장기기억 블록 {{slot}}에 할당되는 비율입니다.",
         "hypaV3ExtraSummarizationRatio": "요약이 멈추는 기준을 낮추는 비율입니다. 0이면 최대 컨텍스트 이하가 되었을 때 요약을 멈추고, 높을수록 더 많이 요약을 진행한 뒤 멈춥니다.",
         "hypaV3MaxChatsPerSummary": "하나의 요약본을 만들 때 포함할 최대 채팅 메시지 수입니다.",
@@ -223,6 +230,7 @@ export const helpKo = {
         "rememberToolUsage": "모델이 도구(검색·이미지 생성 등)를 사용한 결과를 채팅에 남기고, 이후 응답에 참고 정보로 활용할 수 있게 합니다. 끄면 도구 결과가 일회성으로 처리됩니다.",
         "bookmark": "채팅 메시지에 북마크 표시를 달고 메뉴에서 모아볼 수 있게 합니다. 긴 채팅에서 중요 메시지를 빠르게 다시 찾을 때 사용합니다.",
         "simplifiedToolUse": "도구(tool) 호출 결과를 채팅에 단순화된 형태로 표시합니다. 도구 raw output이 길거나 복잡할 때 가독성을 위해 사용합니다.",
+        "useLegacyCBS": "기본 엔진은 RapidCBS입니다. 기존 캐릭터의 조건문이나 변수 값이 예상과 다르게 동작하면 이 옵션을 켜서 이전 JavaScript 파서를 사용하세요.",
         "useTokenizerCaching": "같은 텍스트의 토큰 수를 다시 계산하지 않고 캐시된 결과를 사용합니다. 채팅이 길수록 성능이 크게 향상되며 일반적으로 켜두는 것을 권장합니다.",
         "auxModelUnderModelSettings": "보조 모델 선택 UI를 별도 위치 대신 메인 모델 설정 바로 아래 보이도록 정렬합니다. 한 화면에서 두 모델을 같이 비교/조정하고 싶을 때 켜세요.",
         "pluginDevelopMode": "플러그인을 직접 작성할 때 사용합니다. 호출 로그·재로드·hot-reload 등 개발 보조 기능이 활성화됩니다. 일반 사용자는 끄세요.",

@@ -590,9 +590,10 @@ export async function translateHTML(
                     await translate(currentChunk.chunks[i]
                 , reverse, chunkTranslateOpts))
             }
+            return
         }
         
-        for(let i = 0; i < split.length; i++){
+        for(let i = 0; i < Math.min(split.length, currentChunk.resolvers.length); i++){
             console.log(split[i])
             currentChunk.resolvers[i](split[i])
         }

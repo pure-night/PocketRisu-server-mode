@@ -544,7 +544,7 @@ const EDIT_FLUSH_DELAY_MS = 800
 const EDIT_FLUSH_MAX_DELAY_MS = 3000
 let editFailureNotified = false
 
-function isCoreWorkingOn(chatId: string): boolean {
+export function isCoreWorkingOn(chatId: string): boolean {
     return get(coreJobs).has(chatId) || pendingSendChatIds.has(chatId)
 }
 

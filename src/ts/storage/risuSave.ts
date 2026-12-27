@@ -92,7 +92,7 @@ enum RisuSaveType {
     PLUGINS = 9,
     LOADOUTS = 10,
     PLUGIN_STORAGE = 11,
-    /** Reserved: upstream SaveKV namespace block, never written by PocketRisu */
+    /** Preserved server-side and in backups, outside the reactive database. */
     KV = 12,
 }
 
@@ -1541,7 +1541,8 @@ export class RisuSavePatcher {
             if (structural) {
                 // Initialize missing arrays before subsequent indexed edits.
                 const normModules = normalizeJSON(curModulesArr) ?? []
-                patch.push({ op: lastModules === undefined ? 'add' : 'replace', path: '/modules', value: normModules })
+                const op = Object.hasOwn(this.lastSyncedDb, 'modules') ? 'replace' : 'add'
+                patch.push({ op, path: '/modules', value: normModules })
                 this.hashBlocks['modules'] = calculateHash(normModules);
                 this.lastSyncedDb.modules = normModules;
                 this.lastModuleJsons = new JsonSizeMap();
@@ -1687,12 +1688,12 @@ export class RisuSavePatcher {
             }
         }
 
-        this.lastSyncedDb = {
-            characters: this.lastSyncedDb.characters,
-            botPresets: this.lastSyncedDb.botPresets,
-            modules: this.lastSyncedDb.modules,
-            ...nextRoot
-        }
+        // Older saves may lack an entire block. A synthetic undefined key
+        // has no matching server hash and makes the next patch hash zero.
+        const baseline = this.lastSyncedDb
+        this.lastSyncedDb = { characters: baseline.characters, ...nextRoot }
+        if (Object.hasOwn(baseline, 'botPresets')) this.lastSyncedDb.botPresets = baseline.botPresets
+        if (Object.hasOwn(baseline, 'modules')) this.lastSyncedDb.modules = baseline.modules
 
         return {
             patch,
