@@ -53,7 +53,7 @@ It was built from PocketRisu keeping four things:
 ## What Server Mode Changes
 
 - **Processing on the server**: Prompt building, model requests, post-processing, and saving run on the server.
-- **Plugins on the server**: Model providers, illustration add-ons, and other plugins run in the server core. Permission prompts and plugin windows are shown on the client.
+- **Plugins on the server**: Plugins for AI calls, post-processing, and more run in the server core. Permission prompts and plugin windows are shown on the client.
 - **Server-side state**: Reroll, continue, and stop follow the server.
 - **Several chats**: You can send messages in several chats, and their replies are made in turn. The next chat starts once the plugins have finished all their work on the one before it.
 - **Sleep**: After an hour without use the server core goes to sleep, and it wakes up when you connect.
