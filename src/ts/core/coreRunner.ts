@@ -173,7 +173,7 @@ function firstOf(a: Promise<void>, b: Promise<void>): Promise<void> {
 const PLUGIN_CHECK_DEBOUNCE_MS = 1500
 const PLUGIN_SETTLE_MS = 1000
 // Work the plugins go on with after a reply: how long until its first request,
-// how long between two, and how long another chat waits for it at most.
+// how long between two, and how long the next job waits for it at most.
 const PLUGIN_WORK_START_MS = 60_000
 const PLUGIN_WORK_GAP_MS = 15_000
 const PLUGIN_WORK_MAX_MS = 10 * 60_000
@@ -243,7 +243,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
     const finished = new Map<string, Record<string, unknown>>()
     let running: RunningJob | null = null
     let draining = false
-    let lastReply: { chatId: string; startedAt: number; endedAt: number } | null = null
+    let lastReply: { startedAt: number; endedAt: number } | null = null
     let activeChat: ActiveChat | null | undefined
     let otherRoomToggles = false
     let idleChat: ActiveChat | null = null
@@ -877,7 +877,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             if (state === 'aborted' || state === 'error') {
                 closeOrphanedChatStatuses(chatId, state === 'aborted' ? 'aborted' : 'failed')
             }
-            if (completion?.generated) lastReply = { chatId, startedAt, endedAt: Date.now() }
+            if (completion?.generated) lastReply = { startedAt, endedAt: Date.now() }
             reportJob(jobId, state, error, current.reloadDisplay, completion)
         }
 
@@ -1407,7 +1407,7 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
             if (state === 'aborted' || state === 'error') {
                 closeOrphanedChatStatuses(chatId, state === 'aborted' ? 'aborted' : 'failed')
             }
-            if (progress.completed > 0) lastReply = { chatId, startedAt, endedAt: Date.now() }
+            if (progress.completed > 0) lastReply = { startedAt, endedAt: Date.now() }
             reportBatchFinished(jobId, state, progress, failures, error, current.reloadDisplay)
         }
 
@@ -2242,10 +2242,10 @@ export function startCoreRunner(opts: { coreKey: string }): CoreRunnerHandle {
     }
 
     // A plugin can go on after its reply is done (ask a model, then draw the
-    // images), and nothing says when it has finished. Another chat's job waits
-    // until the plugins have made no request for a while.
+    // images), and nothing says when it has finished. The next job, of this chat
+    // or another, waits until the plugins have made no request for a while.
     function waitsForPlugins(next: QueueEntry): boolean {
-        if (!lastReply || next.kind === 'preview' || next.chatId === lastReply.chatId) return false
+        if (!lastReply || next.kind === 'preview') return false
         const sinceReply = Date.now() - lastReply.endedAt
         const hooks = pluginV2.chatOutput.size + pluginV2.replacerafterRequest.size + pluginV2.editoutput.size
         if (hooks > 0 && sinceReply < PLUGIN_WORK_MAX_MS && (

@@ -1365,7 +1365,7 @@ test('an unused core offers a reload only while neither a job nor a plugin reque
     }
 })
 
-describe('another chat waits for the plugins that go on after a reply', () => {
+describe('the next job waits for the plugins that go on after a reply', () => {
     let clock = Date.now()
     const second = 1000, settle = () => new Promise(resolve => setTimeout(resolve, 450))
     const state = (jobId: string) => frames.filter(f => f.type === 'job' && f.jobId === jobId).at(-1)?.state
@@ -1418,6 +1418,8 @@ describe('another chat waits for the plugins that go on after a reply', () => {
         mocks.output.clear()
         ask('back', 'a')
         await vi.waitFor(() => expect(state('back')).toBe('done'))
+        ask('again', 'a')
+        await vi.waitFor(() => expect(state('again')).toBe('done'))
     })
 
     test('never longer than ten minutes, nor for a request from before that reply', async () => {
@@ -1437,13 +1439,22 @@ describe('another chat waits for the plugins that go on after a reply', () => {
         old(); stuck()
     })
 
-    test('but the same chat goes on at once, and a waiting job can be stopped', async () => {
+    test('in the same chat too, and a waiting job can be stopped', async () => {
         await firstDone()
         ask('again', 'a')
+        const image = beginPluginWork('nativeFetch')!
+        pass(90 * second)
+        await settle()
+        expect(state('again')).toBeUndefined()
+        image()
+        pass(16 * second)
         await vi.waitFor(() => expect(state('again')).toBe('done'))
+        ask('stopped', 'a')
         ask('other', 'b')
         await settle()
+        socket.receive({ type: 'stop', jobId: 'stopped' })
         socket.receive({ type: 'stop', jobId: 'other' })
+        expect(state('stopped')).toBe('aborted')
         expect(state('other')).toBe('aborted')
         expect(mocks.generate).toHaveBeenCalledTimes(2)
     })
