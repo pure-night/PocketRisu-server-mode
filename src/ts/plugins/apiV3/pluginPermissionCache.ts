@@ -296,6 +296,14 @@ export function createPluginPermissionGate(deps: PluginPermissionGateDeps) {
         return decided
     }
 
+    // The permissions that have a stored decision for this code. Reads the shared
+    // state itself, so answers given on another device count too.
+    async function decidedPermissions(scriptHash: string): Promise<PluginPermission[]> {
+        await writing.catch(() => {})
+        const stored = new Map((await deps.read())?.cache ?? [])
+        return pluginPermissions.filter(permission => typeof stored.get(getPluginPermissionKey(scriptHash, permission)) === 'boolean')
+    }
+
     async function resetAll() {
         await load()
         decisions.clear()
@@ -316,5 +324,5 @@ export function createPluginPermissionGate(deps: PluginPermissionGateDeps) {
         runtimeDecisions = new Map()
     }
 
-    return { request, requestDecision, answerExternal, resetScript, resetAll, invalidate, needsRuntimeReload, beginRuntime }
+    return { request, requestDecision, answerExternal, resetScript, decidedPermissions, resetAll, invalidate, needsRuntimeReload, beginRuntime }
 }

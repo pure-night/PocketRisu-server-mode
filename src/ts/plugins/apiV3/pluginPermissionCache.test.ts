@@ -219,6 +219,21 @@ describe('plugin permission gate', () => {
         expect(await gate.resetScript('code-1')).toEqual([])
     })
 
+    it('tells what the replaced code was answered for, on any device, without changing it', async () => {
+        const h = makeHarness()
+        const gate = h.restart()
+        await gate.request('Plug', 'code-1', 'db')
+        const other = h.restart()
+        h.setAnswer(() => false)
+        await other.request('Plug', 'code-1', 'replacer')
+        await other.request('Other', 'code-2', 'mainDom')
+
+        const before = h.stored()
+        expect(await gate.decidedPermissions('code-1')).toEqual(['db', 'replacer'])
+        expect(await gate.decidedPermissions('code-3')).toEqual([])
+        expect(h.stored()).toEqual(before)
+    })
+
     it('reports whether a decision had to wait for a dialog (dbWrite)', async () => {
         const h = makeHarness()
         const gate = h.restart()

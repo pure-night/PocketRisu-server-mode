@@ -9,7 +9,7 @@ import { DBState, hotReloading, pluginAlertModalStore, selectedCharID } from "..
 import type { ScriptMode } from "../process/scripts";
 import { checkCodeSafety } from "./pluginSafety";
 import { SafeDocument, SafeIdbFactory, SafeLocalStorage, syncSafeLocalStorage } from "./pluginSafeClass";
-import { loadV3Plugins, reloadV3Plugin } from "./apiV3/v3.svelte";
+import { askUpdatedPluginPermissions, loadV3Plugins, reloadV3Plugin } from "./apiV3/v3.svelte";
 import { pluginCodeTranspiler } from "./apiV3/transpiler";
 import { isCoreRuntime } from "../core/coreFlag";
 import { displayViaCore, isServerPluginUiEnabled, startPluginUiClient } from "../core/pluginUiClient";
@@ -470,6 +470,13 @@ export async function importPlugin(code:string|null = null, argu:{
         console.log(`Imported plugin: ${pluginData.name} (API v${apiVersion})`)
         setDatabaseLite(db)
         void requestImmediateSave()
+
+        // Before the new code starts, so its own first request shares the dialog.
+        // Hot reload replaces the code on every edit, so it only asks on use.
+        if(oldPlugin?.version === '3.0' && apiInternalVersion === '3.0' && !argu.isHotReload){
+            await askUpdatedPluginPermissions(oldPlugin, pluginData)
+                .catch(err => console.error('[V3] permission request failed:', err))
+        }
 
         if(isUpdate && oldPlugin?.version === '3.0' && apiInternalVersion === '3.0'){
             await reloadV3Plugin(pluginData)

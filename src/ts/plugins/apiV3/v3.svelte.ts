@@ -867,18 +867,32 @@ export async function resetAllPluginPermissions() {
     await pluginPermissionGate.resetAll()
 }
 
-/** Forgets the plugin's decisions, then asks for all of them again without waiting for the plugin to need them. */
-export async function resetPluginPermission(pluginName: string) {
-    // Decisions are keyed by code: this clears those of the installed script.
-    const plugin = DBState.db.plugins?.find(p => p.name === pluginName)
-    const scriptHash = plugin?.scriptRef?.sha256 ?? (plugin?.script ? await hasher(new TextEncoder().encode(plugin.script)) : '')
-    if (!scriptHash) return
-    for (const permission of await pluginPermissionGate.resetScript(scriptHash)) {
+// Decisions are keyed by the plugin's code.
+async function installedScriptHash(plugin: RisuPlugin | undefined): Promise<string> {
+    return plugin?.scriptRef?.sha256 ?? (plugin?.script ? await hasher(new TextEncoder().encode(plugin.script)) : '')
+}
+
+function askPluginPermissions(pluginName: string, scriptHash: string, permissions: PluginPermission[]) {
+    for (const permission of permissions) {
         // The same path as a request from the server core, so one that comes
         // from the restarting plugin shares the dialog.
         pluginPermissionGate.answerExternal(pluginName, getPluginPermissionKey(scriptHash, permission), permission)
             .catch(err => console.error('[V3] permission request failed:', err))
     }
+}
+
+/** Forgets the plugin's decisions, then asks for all of them again without waiting for the plugin to need them. */
+export async function resetPluginPermission(pluginName: string) {
+    const scriptHash = await installedScriptHash(DBState.db.plugins?.find(p => p.name === pluginName))
+    if (!scriptHash) return
+    askPluginPermissions(pluginName, scriptHash, await pluginPermissionGate.resetScript(scriptHash))
+}
+
+/** After an update: asks at once for every permission the replaced code had an answer for. */
+export async function askUpdatedPluginPermissions(oldPlugin: RisuPlugin, plugin: RisuPlugin) {
+    const [oldHash, newHash] = await Promise.all([installedScriptHash(oldPlugin), installedScriptHash(plugin)])
+    if (!oldHash || !newHash || oldHash === newHash) return
+    askPluginPermissions(plugin.name, newHash, await pluginPermissionGate.decidedPermissions(oldHash))
 }
 
 type PluginV3ProviderOptions = PluginV2ProviderOptions & {
