@@ -11145,10 +11145,11 @@ app.post('/api/self-update', async (req, res) => {
                 const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
                 execFileSync(tar, ['-xf', archivePath, '-C', extractDir], { timeout: 300000 });
             } catch {
+                // Without PSModulePath: see scripts/updater.cjs.
                 execFileSync(
                     'powershell',
                     ['-NoProfile', '-Command', 'Expand-Archive -Force -LiteralPath $env:PR_ZIP -DestinationPath $env:PR_DEST'],
-                    { timeout: 300000, env: { ...process.env, PR_ZIP: archivePath, PR_DEST: extractDir } },
+                    { timeout: 300000, env: { ...process.env, PSModulePath: undefined, PR_ZIP: archivePath, PR_DEST: extractDir } },
                 );
             }
         } else {

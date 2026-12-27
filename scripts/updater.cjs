@@ -11,7 +11,7 @@ const http = require('http');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { execSync } = require('child_process');
+const { execSync, execFileSync } = require('child_process');
 
 // Server mode: portable updates come from this fork's releases, never from
 // upstream PocketRisu (that would replace server mode with the original).
@@ -271,7 +271,20 @@ async function main() {
     const extractedPath = path.join(tmpDir, 'extracted');
     fs.mkdirSync(extractedPath, { recursive: true });
     if (asset.name.endsWith('.zip')) {
-        execSync(`powershell -Command "Expand-Archive -Path '${downloadPath}' -DestinationPath '${extractedPath}' -Force"`, { stdio: 'inherit' });
+        try {
+            // Windows' own tar.exe reads zip. By full path: a tar found first on
+            // PATH (Git's) cannot. The in-app updater does the same.
+            const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+            execFileSync(tar, ['-xf', downloadPath, '-C', extractedPath], { stdio: 'inherit' });
+        } catch {
+            // Without PSModulePath: one inherited from PowerShell 7 makes Windows
+            // PowerShell load the wrong Expand-Archive, which fails.
+            execFileSync(
+                'powershell',
+                ['-NoProfile', '-Command', 'Expand-Archive -Force -LiteralPath $env:PR_ZIP -DestinationPath $env:PR_DEST'],
+                { stdio: 'inherit', env: { ...process.env, PSModulePath: undefined, PR_ZIP: downloadPath, PR_DEST: extractedPath } },
+            );
+        }
     } else {
         execSync(`tar -xzf "${downloadPath}" -C "${extractedPath}"`, { stdio: 'inherit' });
     }
