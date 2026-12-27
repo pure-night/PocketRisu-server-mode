@@ -54,7 +54,12 @@ It was built from PocketRisu keeping four things:
 
 - **Processing on the server**: Prompt building, model requests, post-processing, and saving run on the server.
 - **Plugins on the server**: Model providers, illustration add-ons, and other plugins run in the server core. Permission prompts and plugin windows are shown on the client.
-- **Server-side state**: Reroll, continue, stop, and queued chats follow the server.
+- **Server-side state**: Reroll, continue, and stop follow the server.
+- **Several chats**: You can send messages in several chats, and their replies are made in turn. The next chat starts once the plugins have finished all their work on the one before it.
+- **Sleep**: After an hour without use the server core goes to sleep, and it wakes up when you connect.
+- **Post-processing order**: Choose the order of the plugins that run after a reply, or run several at the same time. Turn it on with the "Post-processing order" button in Settings > Plugin; it is off by default.
+
+  <img src="assets/server-mode-plugins.png" alt="Post-processing order button in the plugin tab" width="330" /> <img src="assets/server-mode-post-order.png" alt="Post-processing order window" width="420" />
 
 Everything else — RisuAI compatibility, providers, lorebooks, backups, translation, and more — works as in PocketRisu. For what behaves differently, see the [server mode guide](docs/en/server-mode.md#differences-from-pocketrisu).
 
