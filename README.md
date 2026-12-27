@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="assets/pocketrisu-banner-1024.png" alt="PocketRisu — Self-hosted AI Roleplay Chat Platform" width="900" />
-</p>
-
 <h1 align="center">PocketRisu Server Mode</h1>
 
 <p align="center">

@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="../assets/pocketrisu-banner-1024.png" alt="PocketRisu — 셀프호스팅 AI 롤플레이 채팅 플랫폼" width="900" />
-</p>
-
 <h1 align="center">PocketRisu 서버 모드</h1>
 
 <p align="center">

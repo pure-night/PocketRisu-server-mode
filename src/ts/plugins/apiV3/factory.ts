@@ -719,7 +719,7 @@ export class SandboxHost {
         });
     }
 
-    private replaceStreamsWithPorts(obj: any, onDone: () => void): { result: any, ports: MessagePort[], cleanups: (() => void)[] } {
+    private replaceStreamsWithPorts(obj: any, onDone: () => void, onUnread?: (waits: boolean) => void): { result: any, ports: MessagePort[], cleanups: (() => void)[] } {
         const ports: MessagePort[] = [];
         const cleanups: (() => void)[] = [];
         if (!obj || typeof obj !== 'object') return { result: obj, ports, cleanups };
@@ -733,6 +733,7 @@ export class SandboxHost {
 
             const reader = val.getReader();
             openStreams++;
+            onUnread?.(true);
             let credits = 0;
             let reading = false;
             let finished = false;
@@ -756,6 +757,7 @@ export class SandboxHost {
             const pump = async () => {
                 if (reading || finished) return;
                 reading = true;
+                onUnread?.(false);
                 try {
                     while (credits > 0 && !finished) {
                         credits--;
@@ -769,6 +771,7 @@ export class SandboxHost {
                     finish();
                 } finally {
                     reading = false;
+                    if (!finished) onUnread?.(true);
                 }
             };
 
@@ -972,7 +975,7 @@ export class SandboxHost {
 
 
                     response.result = this.serialize(result);
-                    const { result: streamResult, ports: streamPorts, cleanups } = this.replaceStreamsWithPorts(response.result, releaseSignals);
+                    const { result: streamResult, ports: streamPorts, cleanups } = this.replaceStreamsWithPorts(response.result, releaseSignals, endWork?.unread);
                     response.result = streamResult;
                     streamCleanups = cleanups;
                     transferables = this.collectTransferables(response, streamPorts);
