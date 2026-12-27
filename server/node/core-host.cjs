@@ -927,6 +927,12 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         }
     }
 
+    // A client wrote the whole root DB instead of a patch. No patch to forward
+    // exists, so the core loads the new revision, as after a missed one.
+    function notifyDbReplaced(etag) {
+        if (typeof etag === 'string' && etag) sendToCore({ type: 'db-etag', etag });
+    }
+
     function broadcastDbEvent(payload, originTag) {
         if (!payload || typeof payload !== 'object') return;
         const origin = typeof originTag === 'string' && originTag.length > 0
@@ -2232,6 +2238,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         getCoreKey: () => coreKey,
         getTimezone: () => timezone,
         broadcastDbEvent,
+        notifyDbReplaced,
         notifyActiveChat,
         attachRoutes,
         attachWebSocket,

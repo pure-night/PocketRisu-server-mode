@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import pkg from './core-launcher.cjs'
@@ -101,4 +101,50 @@ it.skipIf(process.platform === 'win32')('starting again right after a stop waits
     await vi.waitFor(() => expect(l.getStatus().pid).toBeNull(), 10_000)
     expect(l.getStatus().state).toBe('stopped')
     expect(launches()).toBe(2)
+})
+
+it.skipIf(process.platform === 'win32')('on a new install the open browser loads the core page again once it is set up', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'core-launcher-test-'))
+    const browser = join(dir, 'browser.cjs')
+    writeFileSync(browser, FAKE_BROWSER)
+    chmodSync(browser, 0o755)
+    vi.stubEnv('RISU_CORE_CHROMIUM', browser)
+    vi.stubEnv('RISU_CORE_LAUNCH', '')
+    let setUp = false
+    let minted = 0
+    const l = launcher = pkg.createCoreLauncher({
+        getCoreUrl: () => 'http://localhost/core.html', mintToken: () => `token${++minted}`, coreKey: 'key',
+        isCoreConnected: () => false, isSetUp: () => setUp, logger: {} as any,
+    })
+    l.start()
+    const navigations = () => readFileSync(join(dir, 'log'), 'utf-8').split('\n').filter((line) => line.includes('Page.navigate')).length
+    await vi.waitFor(() => expect(l.getStatus().state).toBe('running'), 10_000)
+    const pid = l.getStatus().pid
+    await new Promise((r) => setTimeout(r, 1_500))
+    expect(navigations()).toBe(1)
+    setUp = true
+    await vi.waitFor(() => expect(navigations()).toBe(2), 5_000)
+    expect(minted).toBe(2)
+    expect(l.getStatus()).toMatchObject({ pid, restarts: 0 })
+})
+
+it.skipIf(process.platform === 'win32')('removes profile folders of servers that are gone, and only those', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'core-launcher-test-'))
+    const browser = join(dir, 'browser.cjs')
+    writeFileSync(browser, FAKE_BROWSER)
+    chmodSync(browser, 0o755)
+    vi.stubEnv('RISU_CORE_CHROMIUM', browser)
+    vi.stubEnv('RISU_CORE_LAUNCH', '')
+    vi.stubEnv('TMPDIR', dir)
+    const gone = join(dir, 'risu-core-99999999-abcdef')
+    const running = join(dir, `risu-core-${process.ppid}-abcdef`)
+    const other = join(dir, 'risu-core-abcdef')
+    for (const path of [gone, running, other]) mkdirSync(path)
+    launcher = pkg.createCoreLauncher({
+        getCoreUrl: () => 'http://localhost/core.html', mintToken: () => 'token', coreKey: 'key',
+        isCoreConnected: () => true, logger: {} as any,
+    })
+    launcher.start()
+    expect([gone, running, other].map((path) => existsSync(path))).toEqual([false, true, true])
+    await vi.waitFor(() => expect(launcher!.getStatus().state).toBe('running'), 10_000)
 })

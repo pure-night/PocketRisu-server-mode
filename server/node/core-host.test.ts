@@ -224,6 +224,13 @@ it('forwards only room identity to the core, including an explicit return Home',
     }
 })
 
+it('gives the core the new revision after a client wrote the whole database', async () => {
+    const next = once(core, 'message')
+    host.notifyDbReplaced(null)
+    host.notifyDbReplaced('new')
+    expect(JSON.parse((await next)[0].toString())).toEqual({ type: 'db-etag', etag: 'new' })
+})
+
 it('rejects an early failure instead of confirming a draft that never reached storage', async () => {
     const response = send()
     const jobId = await receiveJob()

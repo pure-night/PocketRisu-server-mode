@@ -5074,6 +5074,7 @@ app.post('/api/write', async (req, res, next) => {
                     delete saveTimers[DB_HEX_KEY];
                 }
                 dbEtag = persistedEtag;
+                coreHost?.notifyDbReplaced(dbEtag);
                 createBackupAndRotate();
             }
 
@@ -9385,8 +9386,10 @@ app.post('/api/self-update', async (req, res) => {
 
         if (process.platform === 'win32') {
             try {
-                // Windows 10 1803+ has tar.exe built-in, handles zip, much faster than PowerShell
-                execSync(`tar -xf "${archivePath}" -C "${extractDir}"`, { timeout: 300000 });
+                // Windows 10 1803+ has tar.exe built-in, handles zip, much faster than PowerShell.
+                // By full path: a tar found first on PATH (Git's) cannot read zip.
+                const tar = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+                execSync(`"${tar}" -xf "${archivePath}" -C "${extractDir}"`, { timeout: 300000 });
             } catch {
                 execSync(
                     `powershell -NoProfile -Command "Expand-Archive -Force -Path '${archivePath}' -DestinationPath '${extractDir}'"`,
@@ -9888,6 +9891,7 @@ function startCoreLauncher(proto, port) {
         mintToken: createServerJwt,
         coreKey: coreHost.getCoreKey(),
         isCoreConnected: coreHost.isCoreConnected,
+        isSetUp: () => !!password && !!kvSize('database/database.bin'),
         getTimezone: coreHost.getTimezone,
         logger: console,
     });

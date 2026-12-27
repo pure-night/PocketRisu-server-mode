@@ -11,6 +11,7 @@ const RESTART_DELAYS_MS = [2_000, 5_000, 15_000, 30_000, 60_000]
 const STABLE_CONNECTION_MS = 5 * 60_000
 const HEALTH_CHECK_INTERVAL_MS = 10_000
 const DISCONNECT_GRACE_MS = 90_000
+const SETUP_CHECK_INTERVAL_MS = 1_000
 // A frozen core page keeps its WebSocket "alive" (Chromium's network process answers
 // pings), so the page itself is probed over CDP; this many misses in a row = restart.
 const PAGE_PROBE_INTERVAL_MS = 30_000
@@ -209,7 +210,7 @@ function createCdpPipeClient(writePipe, readPipe, onEvent, onPipeError) {
     }
 }
 
-function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, getTimezone = () => null, logger = console }) {
+function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, isSetUp = () => true, getTimezone = () => null, logger = console }) {
     const disabled = String(process.env.RISU_CORE_LAUNCH || '').trim().toLowerCase() === 'off'
 
     let state = disabled ? 'disabled' : 'stopped'
@@ -256,6 +257,46 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
         } catch {}
     }
 
+    // A closed console window ends this process before Chromium let go of its
+    // files, so the folder stays. Each one carries the pid of the server that made it.
+    function removeLeftoverProfiles() {
+        let names = []
+        try { names = fs.readdirSync(os.tmpdir()) } catch {}
+        for (const name of names) {
+            const pid = Number(/^risu-core-(\d+)-/.exec(name)?.[1])
+            if (!pid) continue
+            if (pid !== process.pid) {
+                try {
+                    process.kill(pid, 0)
+                    continue
+                } catch (err) {
+                    if (err?.code !== 'ESRCH') continue
+                }
+            }
+            try { fs.rmSync(path.join(os.tmpdir(), name), { recursive: true, force: true }) } catch {}
+        }
+    }
+
+    // On a new install there is no password or database yet, and the core page
+    // cannot load without them. The browser is kept open meanwhile, and the page
+    // is loaded again as soon as both exist.
+    function waitForSetup(run) {
+        if (isSetUp()) return
+        run.waitingForSetup = true
+        const timer = setInterval(() => {
+            if (stopped || run.terminated || run.killing) return clearInterval(timer)
+            if (!isSetUp()) return
+            clearInterval(timer)
+            run.waitingForSetup = false
+            disconnectedSince = Date.now()
+            if (!run.cdp || !run.pageSessionId) return
+            injectToken(run)
+                .then(() => run.cdp.send('Page.navigate', { url: getCoreUrl() }, run.pageSessionId))
+                .catch((err) => logger.warn?.(`${LOG_PREFIX} Could not load the core page after setup: ${err?.message || err}`))
+        }, SETUP_CHECK_INTERVAL_MS)
+        timer.unref?.()
+    }
+
     function stopHealthCheck() {
         if (healthTimer) {
             clearInterval(healthTimer)
@@ -269,6 +310,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
             if (stopped || run.terminated || run.killing || currentRun !== run) return
             const now = Date.now()
             probePage(run, now)
+            if (run.waitingForSetup) return
             let connected = false
             try {
                 connected = !!isCoreConnected()
@@ -577,7 +619,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
         let profileDir = null
         try {
             const coreUrl = getCoreUrl()
-            profileDir = fs.mkdtempSync(path.join(os.tmpdir(), 'risu-core-'))
+            profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `risu-core-${process.pid}-`))
 
             const args = [
                 '--headless=new',
@@ -673,6 +715,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
             )
 
             startHealthCheck(run)
+            waitForSetup(run)
             bootstrapCdp(run, coreUrl)
         } catch (err) {
             if (profileDir) {
@@ -726,6 +769,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, g
         }
 
         started = true
+        removeLeftoverProfiles()
         attachProcessHooks()
         launch()
     }
