@@ -493,6 +493,9 @@ export class DomMirror {
             if ((lower === 'href' || lower === 'src' || lower === 'xlink:href' || lower === 'action' || lower === 'formaction') &&
                 /^\s*javascript:/i.test(value)) return
         }
+        // Writing the same value again still wakes observers: a plugin watching a
+        // <details> would take our echo of its click for a second one.
+        if (el.getAttribute(name) === value) return
         try {
             el.setAttribute(name, value)
         } catch {

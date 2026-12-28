@@ -170,3 +170,28 @@ test('an element the app moved is still placed by the remote list', () => {
     expect(doc.querySelectorAll('section').length).toBe(1)
     expect(copy.querySelectorAll('section').length).toBe(1)
 })
+
+test('an attribute the remote sends with the value we already have wakes no observer', async () => {
+    const doc = document.implementation.createHTMLDocument('')
+    const mirror = new DomMirror({ doc, prefix: 's', send: () => {}, styleText: true, sanitize: false, flushDelayMs: 1 })
+    mirror.start()
+    doc.body.innerHTML = '<details><summary>x</summary></details>'
+    mirror.flush()
+    const details = doc.querySelector('details')!
+    const id = mirror.getId(details)!
+    const seen: string[] = []
+    const observer = new MutationObserver((records) => records.forEach((r) => seen.push(r.attributeName!)))
+    observer.observe(details, { attributes: true })
+
+    // The relayed click opened it here; the other side then reports the same.
+    details.setAttribute('open', '')
+    mirror.applyRemote({ seq: 1, ack: 0, at: [{ i: id, a: { open: '' } }] } as any)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(seen).toEqual(['open'])
+
+    mirror.applyRemote({ seq: 2, ack: 0, at: [{ i: id, a: { open: null } }] } as any)
+    await new Promise((r) => setTimeout(r, 20))
+    expect(seen).toEqual(['open', 'open'])
+    expect(details.hasAttribute('open')).toBe(false)
+    observer.disconnect()
+})
