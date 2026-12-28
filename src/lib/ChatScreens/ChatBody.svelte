@@ -5,7 +5,7 @@
     import { sleep } from "src/ts/util"
     import { alertError } from "../../ts/alert"
     import { tick, untrack } from 'svelte'
-    import { chatDisplayLookup, displayRecovered } from 'src/ts/core/pluginUiClient'
+    import { chatDisplayLookup, displayRecovered, serverChatDisplayActive } from 'src/ts/core/pluginUiClient'
     import { addMetadataToElement, getDistance, ParseMarkdown, postTranslationParse, resolveInlayPlaceholders, trimMarkdown, type CbsConditions, type simpleCharacterArgument } from "../../ts/parser/parser.svelte"
     import { getLLMCache, translateHTML } from "../../ts/translator/translator"
     import { getModuleAssets, getModules } from "src/ts/process/modules";
@@ -482,6 +482,16 @@
 
     let markParsingResult = $derived.by(() => markParsing(msgDisplay, character, idx, renderRevision))
 
+    // A complete preview and its saved replacement mount separately. Neither
+    // has a previous render to show while the core's display handler runs.
+    function pendingReply() {
+        if (lastParsed || role !== 'char' || idx < 0 || !serverChatDisplayActive()) return
+        const char = getCurrentCharacter()
+        const chat = char?.chats?.[char.chatPage]
+        if (!chat || (isStreaming && !chat.streamComplete) || !getMessageMeta(idx).isLatestCharMessage) return
+        return ParseMarkdown(msgDisplay, character, 'notrim', idx, getCbsCondition(), { lookup: async input => input })
+    }
+
     const finishImages = async () => {
         await checkImg()
         await tick() // Wait for Svelte to re-render the {:then} block into DOM
@@ -522,7 +532,16 @@
     <span class="whitespace-pre-wrap">{rawStreamingText}</span>
 {:else}
     {#await markParsingResult}
-        {@html addMetadataToElement(trimMarkdown(lastParsed), modelShortName)}
+        {@const fallback = pendingReply()}
+        {#if fallback}
+            {#await fallback then html}
+                {@html addMetadataToElement(trimMarkdown(html), modelShortName)}
+            {:catch}
+                <span class="whitespace-pre-wrap">{msgDisplay}</span>
+            {/await}
+        {:else}
+            {@html addMetadataToElement(trimMarkdown(lastParsed), modelShortName)}
+        {/if}
     {:then md}
         {@html addMetadataToElement(trimMarkdown(redrawn?.of === markParsingResult ? redrawn.html : md), modelShortName)}
     {/await}

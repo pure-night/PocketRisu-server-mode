@@ -103,6 +103,7 @@ export interface CoreJobInfo {
     manualTrigger?: boolean
     // sendChat stage in the core (1 prompt, 2 memory, 3 request, 4 post-process)
     stage?: number
+    revision?: string
 }
 
 function parseStage(value: unknown): number | undefined {
@@ -119,8 +120,11 @@ const SSE_DEAD_AFTER_MS = 45_000
 // A send or stop is broadcast at once, so silence after it means a dead connection.
 const SSE_REPLY_WITHIN_MS = 3_000
 const TEMP_STREAM_PREFIX = '__core_stream__'
-// jobId -> streaming text received so far (server sends deltas on top of it)
-const streamTexts = new Map<string, string>()
+// The next delta and a chat loaded after the last delta both need this snapshot.
+const streamTexts = new Map<string, {
+    chaId: string, chatId: string, text: string, separateContinuation: boolean, complete: boolean
+    saved?: boolean
+}>()
 
 export const coreConnected = writable<boolean>(false)
 export const coreEnabled = writable<boolean>(false)
@@ -560,11 +564,12 @@ function resetEditBaseline(chaId: string, chatId: string): void {
     })
 }
 
-function ensureEditBaseline(chaId: string, chatId: string): void {
+function ensureEditBaseline(chaId: string, chatId: string): boolean {
     const found = findLoadedChat(chaId, chatId)
     const entry = editBaselines.get(chatId)
-    if (!found || entry?.base.chat === found.chat) return
+    if (!found || entry?.base.chat === found.chat) return false
     resetEditBaseline(chaId, chatId)
+    return true
 }
 
 function noteBlockedEdit(chaId: string, chatId: string): void {
@@ -810,18 +815,33 @@ function trimRerollPreview(chaId: string, chatId: string, jobId: string): void {
 
 // A chat loaded while the core rerolls it still holds the old reply on the
 // server. In the last stage (4) that reply can already be the new one.
-function noteChatHydrated(chaId: string, chatId: string): void {
+function noteChatHydrated(chaId: string, chatId: string, first = true): void {
     const job = get(coreJobs).get(chatId)
-    if (!job) return
-    ensureEditBaseline(chaId, chatId)
+    if (!job || job.chaId !== chaId) return
+    // Repeated stage/status updates must not rewrite edits on the same copy.
+    if (!ensureEditBaseline(chaId, chatId) && !first) return
     if (job.mode === 'reroll' && (trimmedRerollJobs.has(job.jobId) || job.stage !== 4)) {
         trimRerollPreview(chaId, chatId, job.jobId)
     }
+    applyStreamText(job.jobId)
 }
 
-function applyStreamText(chaId: string, chatId: string, jobId: string, text: string, separateContinuation: boolean, complete: boolean): void {
+// Match the host's retirement of the preview at save time, but keep the
+// text for the completion notification if the chat isn't loaded.
+function retireStream(chatId: string, revision: string): void {
+    const job = get(coreJobs).get(chatId)
+    // On reconnect the job and its stream may already follow this input save.
+    if (!job || job.revision === revision) return
+    const stream = streamTexts.get(job.jobId)
+    if (stream) stream.saved = true
+}
+
+function applyStreamText(jobId: string): void {
+    const stream = streamTexts.get(jobId)
+    if (!stream || stream.saved) return
+    const { chaId, chatId, text, separateContinuation, complete } = stream
     const activeJob = get(coreJobs).get(chatId)
-    if (!activeJob || activeJob.jobId !== jobId) return
+    if (!activeJob || activeJob.jobId !== jobId || activeJob.chaId !== chaId) return
 
     const found = findLoadedChat(chaId, chatId)
     if (!found) return
@@ -921,6 +941,8 @@ export async function syncChatFromServer(chaId: string, chatId: string): Promise
         if (job?.mode === 'reroll' && (trimmedRerollJobs.has(job.jobId) || rerollTrimsAfterSync.delete(job.jobId))) {
             trimRerollPreview(chaId, chatId, job.jobId)
         }
+        // A stream may have arrived while the previous server copy was loading.
+        if (job) applyStreamText(job.jobId)
         if (redrawAfterSync.delete(chatId)) redrawChats()
     }
 }
@@ -1055,6 +1077,7 @@ function handleSseEvent(event: any): void {
             coreJobs.update((m) => {
                 const next = new Map(m)
                 const info: CoreJobInfo = { jobId, chaId, chatId, state }
+                if (typeof event.revision === 'string') info.revision = event.revision
                 if (mode) info.mode = mode
                 if (event.manualTrigger === true) info.manualTrigger = true
                 const stage = parseStage(event.stage)
@@ -1063,14 +1086,11 @@ function handleSseEvent(event: any): void {
                 return next
             })
             if (first) rememberJobs()
-            ensureEditBaseline(chaId, chatId)
-            if (mode === 'reroll') {
-                trimRerollPreview(chaId, chatId, jobId)
-            }
+            noteChatHydrated(chaId, chatId, first)
             return
         }
         if (state === 'done' || state === 'error' || state === 'aborted') {
-            const lastStreamText = streamTexts.get(jobId) ?? ''
+            const lastStreamText = streamTexts.get(jobId)?.text ?? ''
             if (state === 'done') {
                 recordServerFailedTranslations(event.failedTranslationMessageIds)
             }
@@ -1167,7 +1187,8 @@ function handleSseEvent(event: any): void {
     if (event.type === 'stream') {
         const { jobId, chaId, chatId } = event
         if (typeof jobId !== 'string' || typeof chaId !== 'string' || typeof chatId !== 'string') return
-        const text = applyStreamEvent(streamTexts.get(jobId), event)
+        if (terminalJobs.has(jobId)) return
+        const text = applyStreamEvent(streamTexts.get(jobId)?.text, event)
         if (text === null) {
             // Missed an update: reconnect, which resends each running stream in full.
             streamTexts.delete(jobId)
@@ -1175,8 +1196,8 @@ function handleSseEvent(event: any): void {
             void connectEventStream()
             return
         }
-        streamTexts.set(jobId, text)
-        applyStreamText(chaId, chatId, jobId, text, event.separateContinuation === true, event.complete === true)
+        streamTexts.set(jobId, { chaId, chatId, text, separateContinuation: event.separateContinuation === true, complete: event.complete === true })
+        applyStreamText(jobId)
         return
     }
 
@@ -1212,6 +1233,7 @@ function handleSseEvent(event: any): void {
             if (typeof event.revision === 'string') {
                 if (chatRevisions.get(chatId) === event.revision) return
                 chatRevisions.set(chatId, event.revision)
+                retireStream(chatId, event.revision)
             }
             void syncChatFromServer(chaId, chatId)
         }
@@ -1407,7 +1429,10 @@ function reconcileJobsFromStatus(serverJobs: any[], changes: any[]): void {
         const { chaId, chatId, revision } = change
         if (typeof chaId !== 'string' || typeof chatId !== 'string' || typeof revision !== 'string') continue
         revisions.set(chatId, revision)
-        if (hasChatBaseline && chatRevisions.get(chatId) !== revision) reloads.set(chatId, chaId)
+        if (hasChatBaseline && chatRevisions.get(chatId) !== revision) {
+            retireStream(chatId, revision)
+            reloads.set(chatId, chaId)
+        }
     }
     hasChatBaseline = true
     chatRevisions.clear()
@@ -1435,10 +1460,7 @@ function reconcileJobsFromStatus(serverJobs: any[], changes: any[]): void {
     coreJobs.set(activeByChat)
     rememberJobs()
     for (const info of activeByChat.values()) {
-        ensureEditBaseline(info.chaId, info.chatId)
-        if (info.mode === 'reroll') {
-            trimRerollPreview(info.chaId, info.chatId, info.jobId)
-        }
+        noteChatHydrated(info.chaId, info.chatId, prev.get(info.chatId)?.jobId !== info.jobId)
     }
 }
 
@@ -1765,9 +1787,7 @@ export async function send(
         return next
     })
     rememberJobs()
-    if (mode === 'reroll') {
-        trimRerollPreview(chaId, chatId, jobId)
-    }
+    noteChatHydrated(chaId, chatId)
     return { jobId }
 }
 

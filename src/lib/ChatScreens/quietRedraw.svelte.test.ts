@@ -7,12 +7,16 @@ let drawn = '<b>regex</b>'
 let hold: Promise<void> | null = null
 vi.mock('src/ts/core/pluginUiClient', async () => {
     const { writable } = await import('svelte/store')
-    return { displayRecovered: writable(0), chatDisplayLookup: () => undefined }
+    return { displayRecovered: writable(0), chatDisplayLookup: () => undefined, serverChatDisplayActive: () => true }
 })
 vi.mock('src/ts/stores.svelte', () => ({ DBState: { db: {} } }))
 vi.mock('src/ts/translator/translator', () => ({}))
 vi.mock('src/ts/parser/parser.svelte', () => ({
-    ParseMarkdown: async () => { await hold; return drawn },
+    ParseMarkdown: async (text: string, _char: unknown, _mode: string, _idx: number, _cbs: unknown, display: any) => {
+        if (display?.lookup) return '<em>' + await display.lookup(text) + '</em>'
+        await hold
+        return drawn
+    },
     addMetadataToElement: (s: string) => s,
     trimMarkdown: (s: string) => s,
     resolveInlayPlaceholders: vi.fn(),
@@ -20,7 +24,9 @@ vi.mock('src/ts/parser/parser.svelte', () => ({
 vi.mock('src/ts/util', () => ({ sleep: vi.fn() }))
 vi.mock('src/ts/alert', () => ({ alertError: vi.fn() }))
 vi.mock('src/ts/process/modules', () => ({}))
-vi.mock('src/ts/storage/database.svelte', () => ({}))
+vi.mock('src/ts/storage/database.svelte', () => ({
+    getCurrentCharacter: () => ({ chatPage: 0, chats: [{ streamComplete: true, message: [{ role: 'char' }] }] }),
+}))
 vi.mock('src/ts/globalApi.svelte', () => ({}))
 vi.mock('src/ts/process/generationState', () => ({ doingChat: {} }))
 
@@ -54,6 +60,26 @@ test('a returned connection leaves equal messages alone and swaps changed ones w
         await settle()
         expect(target.textContent).toBe('regex and plugin')
     } finally {
+        await unmount(view)
+    }
+})
+
+test.each([true, false])('the latest reply renders locally until display answers (streaming %s)', async isStreaming => {
+    const target = document.createElement('div')
+    let release = () => {}
+    hold = new Promise(resolve => { release = resolve })
+    drawn = '<b>drawn</b>'
+    const view = mount(ChatBody, { target, props: { character: 'c', msgDisplay: 'reply', role: 'char', idx: 0,
+        isStreaming, translated: false, translating: false, retranslate: false, modelShortName: '' } })
+    try {
+        await settle()
+        expect(target.querySelector('em')?.textContent).toBe('reply')
+        release()
+        await settle()
+        expect(target.textContent).toBe('drawn')
+    } finally {
+        release()
+        hold = null
         await unmount(view)
     }
 })

@@ -320,6 +320,114 @@ function openMockSse() {
     return { response: new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }), push, close }
 }
 
+async function startPreviewClient() {
+    const sse = openMockSse()
+    mocks.fetch.mockImplementation(async (url: string) => url === '/api/core/events' ? sse.response
+        : Response.json({ connected: true, jobs: [], chatChanges: [] }))
+    startCoreClient()
+    await vi.waitFor(() => expect(mocks.fetch.mock.calls.some(c => c[0] === '/api/core/events')).toBe(true))
+    return sse
+}
+
+test.each([
+    ['send', false, ['hi', 'old', 'reply']],
+    ['reroll', false, ['hi', 'reply']],
+    ['continue', true, ['hi', 'old', 'reply']],
+    ['continue', false, ['hi', 'reply']],
+] as const)('a complete %s preview survives hydration (separate=%s) without sending it as an edit', async (mode, separate, expected) => {
+    const chats = mocks.db.characters[0].chats
+    const previous = chats[0]
+    const sse = await startPreviewClient()
+    try {
+        chats[0] = { id: 'chat', _placeholder: true, message: [] } as any
+        sse.push({ type: 'job', ...job, mode, state: 'started', stage: 3 })
+        sse.push({ type: 'stream', ...job, text: 'rep', separateContinuation: separate })
+        sse.push({ type: 'stream', ...job, from: 3, append: 'ly', complete: true, separateContinuation: separate })
+        // A later stage event fences both stream events.
+        sse.push({ type: 'job', ...job, mode, state: 'started', stage: 4 })
+        await vi.waitFor(() => expect(get(coreJobs).get('chat')?.stage).toBe(4))
+        const hydrate = mocks.setHydratedHandler.mock.calls.find(c => c[0])![0]
+        for (let i = 0; i < 2; i++) {
+            chats[0] = { id: 'chat', message: [
+                { role: 'user', data: 'hi', chatId: 'a' }, { role: 'char', data: 'old', chatId: 'b' },
+            ] } as any
+            hydrate('char', 'chat')
+            expect(chats[0].message.map(m => m.data)).toEqual(expected)
+            expect(chats[0]).toMatchObject({ isStreaming: true, streamComplete: true })
+            expect(isCoreChatSaveBlocked('chat')).toBe(true)
+        }
+        chats[0].message[0].data = 'edited'
+        mocks.reload.mockImplementation(async () => chats[0] = { id: 'chat', message: [
+            { role: 'user', data: 'edited' }, { role: 'char', data: 'final' },
+        ] })
+        sse.push({ type: 'chat-updated', ...job, origin: 'core', revision: 'saved' })
+        await vi.waitFor(() => expect(chats[0].message.map(m => m.data)).toEqual(['edited', 'final']))
+        const edits = mocks.fetch.mock.calls.filter(c => c[0] === '/api/core/chat-edit')
+        expect(edits).toHaveLength(1)
+        expect(JSON.parse(edits[0][1].body).ops).toEqual([
+            { kind: 'message', id: 'a', index: 0, role: 'user', data: 'hi', patch: [{ op: 'replace', path: '/data', value: 'edited' }] },
+        ])
+        sse.push({ type: 'job', ...job, mode, state: 'done', revision: 'saved' })
+        await vi.waitFor(() => expect(isCoreChatSaveBlocked('chat')).toBe(false))
+        expect(mocks.reload).toHaveBeenCalledOnce()
+    } finally {
+        chats[0] = previous
+    }
+})
+
+test('a stream arriving before its job waits for that job and is applied once', async () => {
+    const sse = await startPreviewClient()
+    const messages = mocks.db.characters[0].chats[0].message
+    sse.push({ type: 'stream', ...job, text: 'reply', complete: true })
+    sse.push({ type: 'job', ...job, state: 'started', mode: 'send' })
+    sse.push({ type: 'job', ...job, state: 'started', mode: 'send', stage: 4 })
+    await vi.waitFor(() => expect(get(coreJobs).get('chat')?.stage).toBe(4))
+    expect(messages.map(m => m.data)).toEqual(['reply'])
+})
+
+test('status catching up to the input revision keeps the preview, a later save retires it', async () => {
+    const chats = mocks.db.characters[0].chats
+    const original = chats[0]
+    const sse = await startPreviewClient()
+    const running = { ...job, mode: 'send', state: 'started' }
+    try {
+        sse.push({ type: 'job', ...running, revision: 'input' })
+        sse.push({ type: 'stream', ...job, text: 'preview', complete: true })
+        await vi.waitFor(() => expect(chats[0].message.at(-1)?.data).toBe('preview'))
+        const saved = [{ role: 'user', data: 'question' }]
+        mocks.reload.mockImplementation(async () => chats[0] = { id: 'chat', message: [...saved] })
+        await poll([running], 'input')
+        await vi.waitFor(() => expect(chats[0].message.map(m => m.data)).toEqual(['question', 'preview']))
+        saved.push({ role: 'char', data: 'final' })
+        await poll([running], 'output')
+        await vi.waitFor(() => expect(chats[0].message.map(m => m.data)).toEqual(['question', 'final']))
+    } finally {
+        chats[0] = original
+    }
+})
+
+test('a stream received during input sync is restored after the older copy lands', async () => {
+    const chats = mocks.db.characters[0].chats
+    const previous = chats[0]
+    const sse = await startPreviewClient()
+    let release = () => {}
+    mocks.reload.mockImplementation(async () => {
+        await new Promise<void>(resolve => { release = resolve })
+        return chats[0] = { id: 'chat', message: [{ role: 'user', data: 'question' }] }
+    })
+    try {
+        sse.push({ type: 'job', ...job, state: 'started', mode: 'send' })
+        sse.push({ type: 'chat-updated', ...job, revision: 'input' })
+        await vi.waitFor(() => expect(mocks.reload).toHaveBeenCalledOnce())
+        sse.push({ type: 'stream', ...job, text: 'reply', complete: true })
+        await vi.waitFor(() => expect(chats[0].message.at(-1)?.data).toBe('reply'))
+        release()
+        await vi.waitFor(() => expect(chats[0].message.map(m => m.data)).toEqual(['question', 'reply']))
+    } finally {
+        chats[0] = previous
+    }
+})
+
 test.each([true, false])('continuation stream and deltas respect the server target (separate=%s)', async separate => {
     const sse = openMockSse()
     const messages = mocks.db.characters[0].chats[0].message
