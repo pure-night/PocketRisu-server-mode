@@ -18,6 +18,7 @@ const CORE_WS_PATH = '/api/core/ws';
 // mirrored to the core and the plugins' screen changes come back.
 const PLUGIN_UI_WS_PATH = '/api/plugin-ui/ws';
 const PLUGIN_UI_TICKET_TTL_MS = 30_000;
+const PLUGIN_UI_PING = JSON.stringify({ type: 'pui', op: 'ping' });
 const ROOT_DB_KEY = 'database/database.bin';
 const AUTH_TIMEOUT_MS = 10_000;
 const HEARTBEAT_INTERVAL_MS = 20_000;
@@ -2127,7 +2128,8 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 if (ws.readyState !== ws.OPEN) return;
                 if (!alive) { ws.terminate(); return; }
                 alive = false;
-                try { ws.ping(); } catch {}
+                // A page cannot see a WebSocket ping, so it gets a message too.
+                try { ws.ping(); ws.send(PLUGIN_UI_PING); } catch {}
             }, HEARTBEAT_INTERVAL_MS);
             ws.on('pong', () => { alive = true; });
             ws.on('message', (raw) => {
@@ -2139,6 +2141,10 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     return;
                 }
                 if (!msg || typeof msg !== 'object' || msg.type !== 'pui') return;
+                if (msg.op === 'ping') {
+                    try { ws.send(PLUGIN_UI_PING); } catch {}
+                    return;
+                }
                 if (PLUGIN_UI_INPUT_OPS.has(msg.op) && msg.evType !== 'scroll') noteUse();
                 sendToCore(msg);
             });

@@ -5,7 +5,7 @@
     import { sleep } from "src/ts/util"
     import { alertError } from "../../ts/alert"
     import { tick, untrack } from 'svelte'
-    import { chatDisplayLookup } from 'src/ts/core/pluginUiClient'
+    import { chatDisplayLookup, displayRecovered } from 'src/ts/core/pluginUiClient'
     import { addMetadataToElement, getDistance, ParseMarkdown, postTranslationParse, resolveInlayPlaceholders, trimMarkdown, type CbsConditions, type simpleCharacterArgument } from "../../ts/parser/parser.svelte"
     import { getLLMCache, translateHTML } from "../../ts/translator/translator"
     import { getModuleAssets, getModules } from "src/ts/process/modules";
@@ -482,17 +482,39 @@
 
     let markParsingResult = $derived.by(() => markParsing(msgDisplay, character, idx, renderRevision))
 
+    const finishImages = async () => {
+        await checkImg()
+        await tick() // Wait for Svelte to re-render the {:then} block into DOM
+        if (bodyRoot) resolveInlayPlaceholders(bodyRoot)
+    }
+
     $effect(() => {
         if(shouldRenderRawStreaming){
             return
         }
         markParsingResult
         void checkImg()
-        markParsingResult.then(async () => {
-            await checkImg()
-            await tick() // Wait for Svelte to re-render the {:then} block into DOM
-            if (bodyRoot) resolveInlayPlaceholders(bodyRoot)
-        })
+        markParsingResult.then(finishImages)
+    })
+
+    // The plugins can be reached again: draw once more out of sight and touch
+    // the message only if it really came out different.
+    let redrawn = $state.raw<{ of: Promise<string>, html: string } | null>(null)
+    const redrawQuietly = async () => {
+        const of = markParsingResult
+        const shown = redrawn?.of === of ? redrawn.html : await of
+        if (markParsingResult !== of) return
+        const html = await markParsing(msgDisplay, character, idx, renderRevision)
+        if (markParsingResult !== of || html === shown || !hasRenderableResult(html)) return
+        redrawn = { of, html }
+        await tick()
+        await finishImages()
+    }
+    let seenRecovery = get(displayRecovered)
+    $effect(() => {
+        if ($displayRecovered === seenRecovery) return
+        seenRecovery = $displayRecovered
+        if (!shouldRenderRawStreaming) untrack(() => void redrawQuietly())
     })
 </script>
 
@@ -502,6 +524,6 @@
     {#await markParsingResult}
         {@html addMetadataToElement(trimMarkdown(lastParsed), modelShortName)}
     {:then md}
-        {@html addMetadataToElement(trimMarkdown(md), modelShortName)}
+        {@html addMetadataToElement(trimMarkdown(redrawn?.of === markParsingResult ? redrawn.html : md), modelShortName)}
     {/await}
 {/if}

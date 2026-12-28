@@ -5,7 +5,7 @@
 // applies whatever the plugins changed. Message display hooks of the plugins
 // are run by the core.
 
-import { get } from 'svelte/store'
+import { get, writable } from 'svelte/store'
 import { DomMirror, type DomBatch } from 'src/ts/plugins/apiV3/domSync'
 import { applyProviderSnapshot } from 'src/ts/plugins/pluginProviders.svelte'
 import { isNodeServer } from 'src/ts/platform'
@@ -16,13 +16,20 @@ import { ReceivedTexts, SentTexts } from './sharedTexts'
 import type { DisplayTarget } from './chatDisplay.svelte'
 import { language } from 'src/lang'
 import { downloadFile, forageStorage } from 'src/ts/globalApi.svelte'
-import { additionalChatMenu, additionalFloatingActionButtons, additionalHamburgerMenu, additionalSettingsMenu, alertStore, chatDeselected, chatPanelStore, DBState, ReloadGUIPointer, selectedCharID, type ChatPanelDef, type MenuDef } from 'src/ts/stores.svelte'
+import { additionalChatMenu, additionalFloatingActionButtons, additionalHamburgerMenu, additionalSettingsMenu, alertStore, chatDeselected, chatPanelStore, DBState, selectedCharID, type ChatPanelDef, type MenuDef } from 'src/ts/stores.svelte'
 import { alertConfirm, alertError, alertNormal } from 'src/ts/alert'
 
 const EVENT_TYPES = ['pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'] as const
 const RECONNECT_MS = 2000
 const DISPLAY_TIMEOUT_MS = 8000
 const CONNECT_WAIT_MS = 5000
+// A request sent just before the page froze or the network changed may never
+// be answered, so neither step of connecting waits longer than this.
+const CONNECT_STEP_MS = 15_000
+// The server sends something at least every 20 seconds.
+const SILENT_AFTER_MS = 45_000
+const SILENT_ON_RETURN_MS = 25_000
+const PROBE_WAIT_MS = 3000
 
 let enabledPromise: Promise<boolean | null> | null = null
 let ws: WebSocket | null = null
@@ -39,13 +46,21 @@ const sentTexts = new SentTexts()
 const receivedTexts = new ReceivedTexts()
 let displayMissed = false
 let openWaiters: ((open: boolean) => void)[] = []
+// Set once waiting for this connection was in vain, so that the next message,
+// or the next step of the same one, does not wait again.
+let waitFailed = false
+let lastHeardAt = 0
+let probe: Promise<void> | null = null
+let endProbe: (() => void) | null = null
+// Goes up when messages drawn without the plugins can be drawn with them.
+export const displayRecovered = writable(0)
 // Another tab or device has the connection until this one is looked at again.
 let replaced = false
 
 function recoverMissedDisplay() {
     if (!displayMissed) return
     displayMissed = false
-    ReloadGUIPointer.update((v) => v + 1)
+    displayRecovered.update((v) => v + 1)
 }
 
 async function authHeaders(): Promise<Record<string, string>> {
@@ -424,7 +439,7 @@ function handleMessage(raw: string) {
         if (msg.missing === true && send({ op: p.target ? 'display-cache' : 'display', reqId: msg.reqId, data: p.input, session, target: p.target })) return
         pendingDisplay.delete(msg.reqId)
         clearTimeout(p.timer)
-        p.resolve(msg.unchanged === true || msg.missing === true ? p.input : result ?? null)
+        p.resolve(msg.unchanged === true ? p.input : msg.missing === true ? missed(p.input, p.target) : result ?? null)
     }
 }
 
@@ -449,13 +464,31 @@ async function connect() {
     }
 }
 
+async function requestTicket(): Promise<string> {
+    const abort = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const ask = async () => {
+        const res = await fetch('/api/plugin-ui/ticket', { method: 'POST', headers: await authHeaders(), signal: abort.signal })
+        if (!res.ok) throw new Error(`ticket ${res.status}`)
+        return (await res.json())?.ticket ?? ''
+    }
+    try {
+        return await Promise.race([ask(), new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+                reject(new Error('ticket timed out'))
+                abort.abort()
+            }, CONNECT_STEP_MS)
+        })])
+    } finally {
+        clearTimeout(timer)
+    }
+}
+
 async function openSocket() {
     if (ws && ws.readyState === WebSocket.CONNECTING) return
     let ticket = ''
     try {
-        const res = await fetch('/api/plugin-ui/ticket', { method: 'POST', headers: await authHeaders() })
-        if (!res.ok) throw new Error(`ticket ${res.status}`)
-        ticket = (await res.json())?.ticket ?? ''
+        ticket = await requestTicket()
     } catch (err) {
         console.warn('[pluginUi] ticket failed', err)
         scheduleReconnect()
@@ -464,8 +497,16 @@ async function openSocket() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const socket = new WebSocket(`${proto}//${location.host}/api/plugin-ui/ws?ticket=${encodeURIComponent(ticket)}`)
     ws = socket
+    const openTimer = setTimeout(() => {
+        if (ws !== socket) return
+        dropSocket(socket)
+        scheduleReconnect()
+    }, CONNECT_STEP_MS)
     socket.addEventListener('open', () => {
+        clearTimeout(openTimer)
         if (ws !== socket || !mirror) return
+        lastHeardAt = Date.now()
+        waitFailed = false
         // A new core session reopens the windows it still has open.
         sendScreen()
         // The core starts this connection knowing no images; the reopened
@@ -475,24 +516,15 @@ async function openSocket() {
         settleWaiters(true)
     })
     socket.addEventListener('message', (ev) => {
-        if (ws === socket && typeof ev.data === 'string') handleMessage(ev.data)
+        if (ws !== socket) return
+        lastHeardAt = Date.now()
+        endProbe?.()
+        if (typeof ev.data === 'string') handleMessage(ev.data)
     })
     socket.addEventListener('close', (ev) => {
+        clearTimeout(openTimer)
         if (ws !== socket) return
-        ws = null
-        clearKeyTarget()
-        rootKeyEvents.clear()
-        pendingMoves.clear()
-        for (const frame of frames.values()) cancelFrameEdit(frame)
-        clearFileRequests()
-        applyProviderSnapshot([])
-        applyMenus({}, [])
-        if (pendingDisplay.size > 0) displayMissed = true
-        for (const [id, p] of pendingDisplay) {
-            clearTimeout(p.timer)
-            p.resolve(p.input)
-            pendingDisplay.delete(id)
-        }
+        forgetSocket()
         // 4010: another tab or device took over. Reconnecting right away
         // would take it back and the two would keep swapping; this one
         // comes back when it is looked at again.
@@ -506,6 +538,55 @@ async function openSocket() {
     socket.addEventListener('error', () => {})
 }
 
+function forgetSocket() {
+    ws = null
+    endProbe?.()
+    clearKeyTarget()
+    rootKeyEvents.clear()
+    pendingMoves.clear()
+    for (const frame of frames.values()) cancelFrameEdit(frame)
+    clearFileRequests()
+    applyProviderSnapshot([])
+    applyMenus({}, [])
+    if (pendingDisplay.size > 0) displayMissed = true
+    for (const [id, p] of pendingDisplay) {
+        clearTimeout(p.timer)
+        p.resolve(missed(p.input, p.target))
+        pendingDisplay.delete(id)
+    }
+}
+
+// The browser can take minutes to report the end of a connection that died
+// silently, so it is given up here without waiting for the close event.
+function dropSocket(socket: WebSocket) {
+    if (ws !== socket) return
+    forgetSocket()
+    try { socket.close() } catch {}
+}
+
+function checkConnection(silentFor: number) {
+    if (!isOpen() || probe || Date.now() - lastHeardAt < silentFor) return
+    const socket = ws!
+    probe = new Promise((resolve) => {
+        const timer = setTimeout(() => {
+            // Before the drop, which would end the probe as answered.
+            finish()
+            if (ws !== socket) return
+            waitFailed = true
+            dropSocket(socket)
+            void connect()
+        }, PROBE_WAIT_MS)
+        const finish = () => {
+            clearTimeout(timer)
+            probe = null
+            endProbe = null
+            resolve()
+        }
+        endProbe = finish
+    })
+    send({ op: 'ping' })
+}
+
 function settleWaiters(open: boolean) {
     const waiters = openWaiters
     openWaiters = []
@@ -514,10 +595,11 @@ function settleWaiters(open: boolean) {
 
 function waitOpen(): Promise<boolean> {
     if (isOpen()) return Promise.resolve(true)
-    if (replaced) return Promise.resolve(false)
+    if (replaced || waitFailed) return Promise.resolve(false)
     return new Promise((resolve) => {
         const timer = setTimeout(() => {
             openWaiters = openWaiters.filter((w) => w !== done)
+            waitFailed = true
             resolve(false)
         }, CONNECT_WAIT_MS)
         const done = (open: boolean) => {
@@ -554,10 +636,17 @@ export function chatDisplayLookup(chaId: string, index: number) {
     return { lookup: (input: string) => requestDisplay(input, target) }
 }
 
+// A lookup that got no answer found no finished picture: the page draws the
+// message itself. Returning the text would pass it off as already drawn.
+function missed(data: string, target?: DisplayTarget): string | null {
+    return target ? null : data
+}
+
 async function requestDisplay(data: string, target?: DisplayTarget): Promise<string | null> {
+    if (probe) await probe
     if (!(await waitOpen())) {
         displayMissed = true
-        return data
+        return missed(data, target)
     }
     const ctx = currentCtx()
     if (target && (ctx?.chaId !== target.chaId || ctx.chatId !== target.chatId)) return data
@@ -566,7 +655,8 @@ async function requestDisplay(data: string, target?: DisplayTarget): Promise<str
         const timer = setTimeout(() => {
             pendingDisplay.delete(reqId)
             displayMissed = true
-            resolve(data)
+            checkConnection(DISPLAY_TIMEOUT_MS)
+            resolve(missed(data, target))
         }, DISPLAY_TIMEOUT_MS)
         pendingDisplay.set(reqId, { resolve, timer, input: data, target })
         // The core must know which chat this is before plugins draw it.
@@ -578,7 +668,7 @@ async function requestDisplay(data: string, target?: DisplayTarget): Promise<str
             clearTimeout(timer)
             pendingDisplay.delete(reqId)
             displayMissed = true
-            resolve(data)
+            resolve(missed(data, target))
         }
     })
 }
@@ -627,8 +717,11 @@ export function startPluginUiClient() {
     })
     setInterval(() => sendCtx(), 500)
     const resume = () => {
-        if (document.visibilityState === 'visible' && !isOpen()) void connect()
+        if (document.visibilityState !== 'visible') return
+        if (isOpen()) checkConnection(SILENT_ON_RETURN_MS)
+        else void connect()
     }
+    setInterval(() => checkConnection(SILENT_AFTER_MS), 5000)
     document.addEventListener('visibilitychange', resume)
     window.addEventListener('focus', resume)
     window.addEventListener('pointerdown', resume, { capture: true, passive: true })

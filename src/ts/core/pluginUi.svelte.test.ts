@@ -4,7 +4,7 @@ import type { ChatPanelDef, MenuDef } from '../stores.svelte'
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from '../model/types'
 import { getModelInfo, getModelList } from '../model/modellist'
 import { customProviderStore, customV3ProviderMetaStore, localProviderNames } from '../plugins/pluginProviders.svelte'
-import { chatDisplayLookup, displayViaCore, isServerPluginUiEnabled, startPluginUiClient } from './pluginUiClient'
+import { chatDisplayLookup, displayRecovered, displayViaCore, isServerPluginUiEnabled, startPluginUiClient } from './pluginUiClient'
 import {
     getPluginShadowDocument, handlePluginUiMessage, phoneElementCommand, providerListChanged, pluginFrameShown, pluginFrameRemoved,
     setPluginUiDisplayLookup, setServerChatScreen,
@@ -53,6 +53,9 @@ class PhoneSocket extends EventTarget {
     }
     send(raw: string) {
         outgoing.push(JSON.parse(raw))
+    }
+    close() {
+        this.readyState = 3
     }
     receive(message: object) {
         this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({ type: 'pui', ...message }) }))
@@ -717,32 +720,99 @@ test('mirrored frame keeps sandbox without allow-forms and forwards click detail
 })
 
 test('editDisplay timeout falls back to raw text and triggers a display-only redraw upon reconnect', async () => {
-    const before = get(reloadGui)
+    const before = get(displayRecovered)
+    const reloads = get(reloadGui)
     const pending = displayViaCore('raw text')
     // Exceed 8s display timeout without core answering.
     await vi.advanceTimersByTimeAsync(8500)
     expect(await pending).toBe('raw text')
-    // Reconnect/resync bumps ReloadGUIPointer once to recover missed editDisplay.
     socket.receive({ op: 'resync' })
-    expect(get(reloadGui)).toBe(before + 1)
+    expect(get(displayRecovered)).toBe(before + 1)
     // A second resync without another miss does not needlessly redraw.
     socket.receive({ op: 'resync' })
-    expect(get(reloadGui)).toBe(before + 1)
+    expect(get(displayRecovered)).toBe(before + 1)
+    // The reload counter would blank every message first.
+    expect(get(reloadGui)).toBe(reloads)
 })
 
 test('a page whose connection another one took draws raw text at once, and again when it is back', async () => {
-    const before = get(reloadGui)
+    const before = get(displayRecovered)
     const old = socket
     old.readyState = 3
     const waiting = displayViaCore('already waiting')
     old.dispatchEvent(Object.assign(new Event('close'), { code: 4010 }))
     expect(await waiting).toBe('already waiting')
     expect(await displayViaCore('raw text')).toBe('raw text')
-    expect(get(reloadGui)).toBe(before)
+    expect(get(displayRecovered)).toBe(before)
 
     window.dispatchEvent(new Event('focus'))
     await vi.advanceTimersByTimeAsync(0)
     expect(socket).not.toBe(old)
     socket.dispatchEvent(new Event('open'))
-    expect(get(reloadGui)).toBe(before + 1)
+    expect(get(displayRecovered)).toBe(before + 1)
+})
+
+test('a message lookup without a connection reports no picture, so the page draws it, and only the first one waits', async () => {
+    selected.set(0)
+    const old = socket
+    old.readyState = 3
+    const fetchMock = vi.mocked(fetch)
+    fetchMock.mockImplementation(() => new Promise(() => {}))
+    old.dispatchEvent(new Event('close'))
+    const lookup = chatDisplayLookup('c', 0)!.lookup('answer')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(await lookup).toBeNull()
+    let plugins: string | undefined
+    void displayViaCore('answer').then(text => { plugins = text })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(plugins).toBe('answer')
+})
+
+test('a ticket request that is never answered is given up and asked again', async () => {
+    const before = get(displayRecovered)
+    const old = socket
+    const fetchMock = vi.mocked(fetch)
+    const asked = fetchMock.mock.calls.length
+    fetchMock.mockImplementation(async () => Response.json({ ticket: 'test', enabled: true }))
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(fetchMock.mock.calls.length).toBe(asked + 1)
+    expect(socket).not.toBe(old)
+    socket.dispatchEvent(new Event('open'))
+    expect(get(displayRecovered)).toBe(before + 1)
+})
+
+test('a socket that never opens is replaced', async () => {
+    const connected = socket
+    connected.readyState = 3
+    connected.dispatchEvent(new Event('close'))
+    await vi.advanceTimersByTimeAsync(2000)
+    const stuck = socket
+    expect(stuck).not.toBe(connected)
+    stuck.readyState = 0
+    await vi.advanceTimersByTimeAsync(17_000)
+    expect(socket).not.toBe(stuck)
+    expect(stuck.readyState).toBe(3)
+    // Late news from the abandoned one changes nothing.
+    const next = socket
+    stuck.dispatchEvent(new Event('close'))
+    next.dispatchEvent(new Event('open'))
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(socket).toBe(next)
+})
+
+test('a connection that died silently is noticed, one that answers is kept', async () => {
+    const live = socket
+    outgoing.length = 0
+    const pinged = () => outgoing.some(msg => msg.op === 'ping')
+    for (let s = 0; s < 60 && !pinged(); s++) await vi.advanceTimersByTimeAsync(1000)
+    expect(outgoing.filter(msg => msg.op === 'ping')).toHaveLength(1)
+    live.receive({ op: 'ping' })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(socket).toBe(live)
+
+    await vi.advanceTimersByTimeAsync(20_000)
+    window.dispatchEvent(new Event('focus'))
+    await vi.advanceTimersByTimeAsync(3000)
+    expect(socket).not.toBe(live)
+    socket.dispatchEvent(new Event('open'))
 })
