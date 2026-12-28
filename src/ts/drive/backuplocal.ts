@@ -231,7 +231,7 @@ export async function SavePartialLocalBackup(){
 
     // Reassemble full chats from server for placeholders (runtime lazy load)
     alertWait(`Saving partial local backup... (Assembling chat data)`)
-    const dbCopy = structuredClone({ ...db, account: undefined })
+    const dbCopy = safeStructuredClone({ ...db, account: undefined })
     dbCopy.plugins = await Promise.all((dbCopy.plugins ?? []).map(withPluginCode))
     for (const module of dbCopy.modules ?? []) {
         if (!module?.assetManifest) continue

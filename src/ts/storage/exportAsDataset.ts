@@ -1,3 +1,4 @@
+import { fetchChatFromServer } from './chatStorage'
 import { getDatabase } from "./database.svelte";
 import { downloadFile } from "../globalApi.svelte";
 import { notifySuccess } from "../alert";
@@ -8,7 +9,9 @@ export async function exportAsDataset(){
 
     let dataset = []
     for(const char of db.characters){
-        for(const chat of char.chats){
+        for (const [index, entry] of char.chats.entries()) {
+            const chat = entry._placeholder ? await fetchChatFromServer(char.chaId, index, entry.id) : entry
+            if (!chat || chat._placeholder || !Array.isArray(chat.message)) throw Error('Chat data missing: ' + entry.id)
             
             dataset.push({
                 name: char.name,

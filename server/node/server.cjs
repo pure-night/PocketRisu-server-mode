@@ -5057,7 +5057,7 @@ app.post('/api/db/parts', async (req, res, next) => {
         }
         res.setHeader('Cache-Control', 'no-store');
         const parts = dbParts.readParts(await getClientDatabase() ?? {}, keys);
-        if (!parts) return res.sendStatus(409);
+        if (!parts) return res.status(409).json({ currentEtag: dbEtag });
         res.json(parts);
     } catch (error) {
         next(error);
@@ -5488,7 +5488,7 @@ app.post('/api/write', async (req, res, next) => {
                         res.status(400).send({ error: 'Invalid database payload' });
                         return;
                     }
-                    if (dbParts.hasParts(incomingDb)) {
+                    if (dbParts.incomplete(incomingDb, await loadDbCacheIfMissing() ? dbCache[DB_HEX_KEY] : null)) {
                         return res.status(409).json({ code: 'INCOMPLETE_DB', currentEtag: dbEtag });
                     }
                     const archiveConflict = findArchiveConflicts(dbCache[DB_HEX_KEY], incomingDb, null);
@@ -5923,7 +5923,7 @@ app.post('/api/patch', async (req, res, next) => {
             // assets. 409 so the client rebases; a full write with the same
             // shape is stopped at /api/write.
             if (decodedKey === 'database/database.bin') {
-                if (dbParts.hasParts(next)) {
+                if (dbParts.incomplete(next, dbCache[filePath])) {
                     return res.status(409).json({ code: 'INCOMPLETE_DB', currentEtag: dbEtag });
                 }
                 const manifestLosses = findAssetManifestLossOwners(dbCache[filePath], next);

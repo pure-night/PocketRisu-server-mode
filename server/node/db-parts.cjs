@@ -4,6 +4,12 @@ const { createHash } = require('node:crypto');
 const { calculateHash } = require('./utils.cjs');
 
 const fields = {
+    characters: [
+        'desc', 'globalLore', 'customscript', 'triggerscript', 'firstMessage', 'alternateGreetings',
+        'notes', 'exampleMessage', 'creatorNotes', 'systemPrompt', 'postHistoryInstructions',
+        'personality', 'scenario', 'replaceGlobalNote', 'backgroundHTML', 'backgroundCSS',
+        'additionalText', 'virtualscript', 'defaultVariables', 'customModuleToggle',
+    ],
     modules: ['lorebook', 'regex', 'trigger', 'cjs', 'backgroundEmbedding', 'customModuleToggle'],
 };
 
@@ -24,6 +30,7 @@ function project(kind, owner) {
     for (const key of fields[kind]) {
         const value = owner[key];
         if (!(typeof value === 'string' && value.length || Array.isArray(value) && value.length)) continue;
+        if (kind === 'characters' && typeof value === 'string' && value.length < 256) continue;
         // The boot migration must still see older or malformed books.
         if (key === 'lorebook' && (!Array.isArray(value) || value.some(entry => !(entry?.bookVersion >= 2)))) continue;
         view[key] = reference(value);
@@ -32,10 +39,22 @@ function project(kind, owner) {
     return view;
 }
 
+// A patch clones the whole touched list. Remember where the last sync
+// found a value so opening one card need not hash every cloned card.
+const locations = new Map();
 function projectDatabase(db) {
+    locations.clear();
     const view = { ...db };
     for (const kind of Object.keys(fields)) {
-        if (Array.isArray(db[kind])) view[kind] = db[kind].map(owner => project(kind, owner));
+        if (!Array.isArray(db[kind])) continue;
+        view[kind] = db[kind].map((owner, index) => {
+            const row = project(kind, owner);
+            for (const key of fields[kind]) {
+                const digest = row?.[key]?.__risuPart;
+                if (digest) locations.set(digest, { kind, index, key });
+            }
+            return row;
+        });
     }
     return view;
 }
@@ -45,6 +64,18 @@ function projectDatabase(db) {
 function readParts(db, keys) {
     const wanted = new Set(keys);
     const result = {};
+    for (const digest of wanted) {
+        const location = locations.get(digest);
+        if (!location) continue;
+        const { kind, index, key } = location;
+        const owner = db[kind]?.[index];
+        if (project(kind, owner)?.[key]?.__risuPart === digest) {
+            result[digest] = owner[key];
+            wanted.delete(digest);
+        }
+    }
+    if (!wanted.size) return result;
+    // Reordered since sync, or this process just restarted.
     for (const kind of Object.keys(fields)) {
         for (const owner of db[kind] ?? []) {
             const view = project(kind, owner);
@@ -57,9 +88,25 @@ function readParts(db, keys) {
     return wanted.size ? null : result;
 }
 
-function hasParts(db) {
-    return Object.keys(fields).some(kind => Array.isArray(db[kind]) && db[kind].some(owner =>
-        owner && (owner.__risuPart !== undefined || fields[kind].some(key => owner[key]?.__risuPart !== undefined))));
+// Also reject a list-only replacement which dropped the references themselves.
+// Clearing a body uses an explicit empty value. Deleting an owner is allowed.
+function incomplete(db, previous) {
+    for (const kind of Object.keys(fields)) {
+        const list = db[kind];
+        if (!Array.isArray(list) || list === previous?.[kind]) continue;
+        const id = kind === 'characters' ? 'chaId' : 'id';
+        const before = new Map((previous?.[kind] ?? []).map(row => [row?.[id], row]));
+        for (const row of list) {
+            if (!row) continue;
+            if (row.__risuPart !== undefined || row._stub === true || row._placeholder === true) return true;
+            const old = row[id] && before.get(row[id]);
+            for (const key of fields[kind]) {
+                if (row[key]?.__risuPart !== undefined) return true;
+                if (old?.[key]?.length && !Object.hasOwn(row, key) && project(kind, old)[key]?.__risuPart) return true;
+            }
+        }
+    }
+    return false;
 }
 
-module.exports = { projectDatabase, readParts, hasParts };
+module.exports = { projectDatabase, readParts, incomplete };

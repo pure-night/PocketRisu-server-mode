@@ -170,12 +170,13 @@ describe('POST /api/db/sync', () => {
     })
 
     it('only projects negotiated sync, resolves exact parts and refuses to persist them', async () => {
-        const db = { characters: [], modules: [{ id: 'm', name: 'M', cjs: 'body' }] }
+        const db = { characters: [{ chaId: 'c1', chats: [], desc: 'text'.repeat(100) }], modules: [{ id: 'm', name: 'M', cjs: 'body' }] }
         await write(db)
         const original = await read()
         const res = await sync(undefined, { 'x-db-parts': '1', 'if-none-match': original.etag! })
         expect(res.status).toBe(200)
         const projected = unpack(assembleDatabase(new Uint8Array(await res.arrayBuffer()), null, null).data.slice(magicHeader.length))
+        expect(projected.characters[0].desc.__risuPart).toHaveLength(64)
         const key = projected.modules[0].cjs.__risuPart
         expect(key).toHaveLength(64)
         const part = () => fetch(base + '/api/db/parts', {
@@ -188,15 +189,25 @@ describe('POST /api/db/sync', () => {
         })
         expect(bad.status).toBe(409)
         expect((await bad.json()).code).toBe('INCOMPLETE_DB')
+        const stripped = { ...db, modules: [{ id: 'm', name: 'M' }] }
+        const missing = await fetch(base + '/api/write', {
+            method: 'POST', headers: headers({ 'content-type': 'application/octet-stream' }), body: encodeRisuSaveLegacy(stripped) as any,
+        })
+        expect(missing.status).toBe(409)
         const { calculateHash } = (await import('./utils.cjs')).default
         const patch = await fetch(base + '/api/patch', {
             method: 'POST', headers: headers({ 'content-type': 'application/json' }),
             body: JSON.stringify({ expectedHash: calculateHash(unpack(original.data.slice(magicHeader.length))).toString(16),
-                patch: [{ op: 'replace', path: '/modules', value: projected.modules }] }),
+                patch: [{ op: 'replace', path: '/characters/0', value: projected.characters[0] }] }),
         })
         expect(patch.status).toBe(409)
         expect((await patch.json()).code).toBe('INCOMPLETE_DB')
         expect((await read()).data.equals(original.data)).toBe(true)
+        await write({ ...db, modules: [{ id: 'another', name: 'M2', cjs: 'other body' }, ...db.modules] })
+        expect(await (await part()).json()).toEqual({ [key]: 'body' })
+        await stopServer()
+        await startServer()
+        expect(await (await part()).json()).toEqual({ [key]: 'body' })
         await write({ ...db, modules: [] })
         expect((await part()).status).toBe(409)
     })

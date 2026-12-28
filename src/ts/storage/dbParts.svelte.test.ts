@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { createRequire } from 'node:module'
 import { applyPatch } from 'fast-json-patch'
-import { compactDatabase, deferred, installParts, loadParts, releaseParts } from './dbParts.svelte'
+import { compactDatabase, deferred, installParts, loadParts, releaseParts, retainPluginParts } from './dbParts.svelte'
 import { mergeServerDbWithTrackedLocalChanges } from './rebaseMerge'
 
 vi.mock('./database.svelte', () => ({}))
@@ -23,6 +23,40 @@ function setup() {
     return { full, base, db, fetch }
 }
 afterEach(() => vi.unstubAllGlobals())
+
+test('character edit survives failure and retry, reorder sends complete bodies', async () => {
+    const full = { modules: [], characters: ['a', 'b'].map(chaId => ({
+        chaId, desc: chaId.repeat(400), globalLore: [{ content: chaId }], chats: [],
+    })) }
+    const base = projectDatabase(full)
+    const live = structuredClone(base)
+    installParts(live)
+    const db = $state(live)
+    const patcher = new RisuSavePatcher()
+    await patcher.init(base)
+    const snapshot = patcher.snapshot()
+    expect(calculateHash(base)).toBe(calculateHash(full))
+    vi.stubGlobal('fetch', vi.fn(async (_url, init) => Response.json(readParts(full, JSON.parse(init.body).keys))))
+    await loadParts([db.characters[1]])
+    db.characters[1].desc = 'changed'
+    const first = await patcher.set(db, save)
+    expect(first.patch).toEqual([{ op: 'replace', path: '/characters/1/desc', value: 'changed' }])
+    patcher.restore(snapshot)
+    releaseParts(db.characters, new Set())
+    expect(await patcher.set(db, save)).toEqual(first)
+    db.characters.reverse()
+    const structural = await patcher.set(db, save)
+    expect(structural.patch[0].value).toEqual([{ ...full.characters[1], desc: 'changed' }, full.characters[0]])
+})
+
+test('interrupted batch refuses a wrong body before installing any field', async () => {
+    const { db, fetch, base } = setup()
+    fetch.mockResolvedValueOnce(Response.json(Object.fromEntries(base.modules.map((m: any) => [m.lorebook.__risuPart, ['wrong']]))))
+    await expect(loadParts(db.modules)).rejects.toThrow('mismatch')
+    expect(compactDatabase(db)).toEqual(base)
+    await loadParts(db.modules)
+    expect(db.modules[0].lorebook[0].content).toBe('a')
+})
 
 test('same hash, no body read for metadata, real values for snapshots and edited patches', async () => {
     const { full, base, db, fetch } = setup()
@@ -55,6 +89,20 @@ test('failure, invalid data and eviction never produce an empty field', async ()
     await loadParts(db.modules)
     expect(fetch).toHaveBeenCalledTimes(4)
     expect(compactDatabase(db)).toEqual(base)
+})
+
+test('a live V2 reference stays attached after a selection change', async () => {
+    const { db } = setup()
+    retainPluginParts(true)
+    try {
+        await loadParts(db.modules)
+        const lore = db.modules[0].lorebook
+        releaseParts(db.modules, new Set())
+        lore[0].content = 'late edit'
+        expect(compactDatabase(db).modules[0].lorebook[0].content).toBe('late edit')
+    } finally {
+        retainPluginParts(false)
+    }
 })
 
 test('structural replacement sends complete rows and keeps the compact baseline', async () => {

@@ -1428,6 +1428,11 @@ export class RisuSavePatcher {
                 await loadParts(data.modules)
             }
         }
+        const previous = this.lastSyncedDb.characters
+        if (Array.isArray(data.characters) && (previous.length !== data.characters.length ||
+            data.characters.some((c: any, i: number) => c?.chaId !== previous[i]?.chaId))) {
+            await loadParts(data.characters)
+        }
         const patch: any[] = []
         this.lastChangedCharacterIds = []
 
@@ -1629,7 +1634,8 @@ export class RisuSavePatcher {
             // Structural change → replace entire characters array (safe for deletions/additions)
             const lastCharById = new Map(lastCharacters.filter((c: any) => c?.chaId).map((c: any) => [c.chaId, c]))
             const normChars = normalizeJSON(curCharacters.map((c: any) => withStubs(c, lastCharById.get(c?.chaId))))
-            patch.push({ op: 'replace', path: '/characters', value: normChars })
+            const complete = data.characters.map((c: any) => withStubs(c, lastCharById.get(c?.chaId)))
+            patch.push({ op: 'replace', path: '/characters', value: normalizeJSON(complete) })
             // Update all character hashes
             const previousCharHashes = new Map<string, number>()
             for (const lastId of lastIds) {
@@ -1706,7 +1712,8 @@ export class RisuSavePatcher {
         if (Object.hasOwn(baseline, 'botPresets')) this.lastSyncedDb.botPresets = baseline.botPresets
         if (Object.hasOwn(baseline, 'modules')) this.lastSyncedDb.modules = baseline.modules
 
-        if (patch.some(op => op.value && typeof op.value === 'object' && JSON.stringify(op.value).includes('"__risuPart":'))) {
+        if (patch.some(op => op.path.endsWith('/__risuPart') ||
+            (op.value && typeof op.value === 'object' && JSON.stringify(op.value).includes('"__risuPart":')))) {
             throw Error('Incomplete database patch')
         }
         return {

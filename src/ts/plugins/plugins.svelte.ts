@@ -1,5 +1,6 @@
 import { get } from "svelte/store";
 import { language } from "../../lang";
+import { retainPluginParts } from '../storage/dbParts.svelte'
 import { getCurrentCharacter, getDatabase, setDatabase, setDatabaseLite } from "../storage/database.svelte";
 import { alertConfirm, alertError, alertPluginConfirm } from "../alert";
 import { selectSingleFile, sleep } from "../util";
@@ -507,6 +508,7 @@ export async function loadPlugins() {
     const pluginV2 = enabledPlugins.filter((a: RisuPlugin) => a.version === 2 || a.version === '2.1')
     const pluginV3 = enabledPlugins.filter((a: RisuPlugin) => a.version === '3.0')
     if (isCoreRuntime()) pluginStorageStore.beginCoreStorageTracking(pluginV2.length > 0)
+    else retainPluginParts(pluginV2.length > 0)
     await loadPluginCodes(db.plugins)
 
     // Plugin values live on the server, never in db.pluginCustomStorage. V3

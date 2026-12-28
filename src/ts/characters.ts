@@ -3,6 +3,7 @@ import { saveImage, setDatabase, type character, type Chat, defaultSdDataFunc, t
 import { ensureChatHydrated } from "./storage/chatStorage";
 import { alertAddCharacter, alertConfirm, alertError, alertSelect, alertStore, alertWait, notifySuccess, notifyInfo } from "./alert";
 import { archiveCharacter } from "./characterArchive";
+import { openingParts, readPartsNow } from './storage/dbParts.svelte'
 import { claimLoadingOverlay, chatDeselected } from "./stores.svelte";
 import { language } from "../lang";
 import { checkNullish, findCharacterbyId, findCharacterIndexbyId, getUserName, selectMultipleFile, selectSingleFile } from "./util";
@@ -811,6 +812,8 @@ export function changeChar(index: number, arg:{
       return
     }
     const char = getDatabase().characters[index]
+    // Do not change the selection or run migrations on a failed read.
+    readPartsNow(openingParts(getDatabase(), char))
     reseter();
     chatDeselected.set(false)
     characterFormatUpdate(index, {

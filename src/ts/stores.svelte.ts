@@ -6,6 +6,7 @@ import type { character, Database } from "./storage/database.svelte";
 import { type simpleCharacterArgument } from "./parser/parser.svelte";
 import type { alertData } from "./alert";
 import { moduleUpdate } from "./process/modules";
+import { compactOwner, releaseParts } from './storage/dbParts.svelte'
 import { deepTouch } from "./gui/deepTouch.svelte";
 import { resetScriptCache } from "./process/scripts";
 import type { hubType } from "./characterCards";
@@ -288,8 +289,6 @@ ReloadGUIPointer.subscribe(() => {
     resetScriptCache()
 })
 
-import { compactOwner } from './storage/dbParts.svelte'
-
 $effect.root(() => {
     selectedCharID.subscribe((v) => {
         selIdState.selId = v
@@ -310,6 +309,8 @@ $effect.root(() => {
         }
     })
     $effect(() => {
+        const characters = DBState.db.characters ?? []
+        releaseParts(characters, new Set([characters[selIdState.selId]]))
         try { deepTouch(DBState.db.modules?.map(m => compactOwner(m, true))) } catch (e) {
             console.warn('[ModuleUpdate] deepTouch(modules) failed:', e)
             return

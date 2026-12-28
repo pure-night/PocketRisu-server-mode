@@ -1,4 +1,4 @@
-import { deferred, installParts, loadParts } from './storage/dbParts.svelte'
+import { deferred, installParts, loadParts, openingParts } from './storage/dbParts.svelte'
 import { migrateLegacyTrash } from "./characterArchive";
 import { changeFullscreen, checkNullish } from "./util"
 import { v4 as uuidv4 } from 'uuid';
@@ -194,9 +194,8 @@ export async function loadData() {
                     const target = resolveActiveChat(db.characters, saved)
                     if (target && get(selectedCharID) === -1) {
                         target.char.chatPage = target.chatIdx
-                        const linked = new Set([...(target.char.modules ?? []), ...(target.char.chats[target.chatIdx].modules ?? [])])
-                        await loadParts(db.modules.filter(m => linked.has(m.id) || linked.has(m.namespace)))
-                        changeChar(target.charIdx)
+                        await loadParts(openingParts(db, target.char))
+                        if (get(selectedCharID) === -1 && db.characters[target.charIdx] === target.char) changeChar(target.charIdx)
                     }
                 } else if (db.nodeOnlyRestoreLastChat) {
                     const lastChaId = localStorage.getItem('risu-last-active-character')
@@ -365,9 +364,9 @@ async function checkNewFormat(): Promise<void> {
         v.type ??= 'character';
         v.chatPage ??= 0;
         v.chats ??= [];
-        v.customscript ??= [];
-        v.firstMessage ??= '';
-        v.globalLore ??= [];
+        if (!deferred(v, 'customscript')) v.customscript ??= [];
+        if (!deferred(v, 'firstMessage')) v.firstMessage ??= '';
+        if (!deferred(v, 'globalLore')) v.globalLore ??= [];
         v.name ??= '';
         v.viewScreen ??= 'none';
         v.emotionImages = v.emotionImages ?? [];
@@ -376,11 +375,11 @@ async function checkNewFormat(): Promise<void> {
             v.bias ??= [];
             v.characterVersion ??= '';
             v.creator ??= '';
-            v.desc ??= '';
+            if (!deferred(v, 'desc')) v.desc ??= '';
             v.utilityBot ??= false;
             v.tags ??= [];
-            v.systemPrompt ??= '';
-            v.scenario ??= '';
+            if (!deferred(v, 'systemPrompt')) v.systemPrompt ??= '';
+            if (!deferred(v, 'scenario')) v.scenario ??= '';
         }
         return v;
     }).filter((v) => {

@@ -13,7 +13,7 @@ import { isNodeServer } from "./platform";
 import { recordDbTransferSize } from "./transferSize";
 import { newSaveTiming, recordSaveSample, type SaveOutcome, type SaveTiming } from "./storage/saveMetrics";
 import { loadPlugins } from "./plugins/plugins.svelte";
-import { compactDatabase, compactOwner, installParts, hasDeferred } from './storage/dbParts.svelte'
+import { compactDatabase, compactOwner, installParts, needsPartRebase, PartConflict, loadParts } from './storage/dbParts.svelte'
 import { storePluginCode } from "./plugins/pluginCode";
 import { alertClear, alertConfirm, alertConfirmMulti, alertError, alertMd, alertNormalWait, alertSelect, alertTOS, alertWait, waitAlert, notifySuccess, notifyError, notifyInfo } from "./alert";
 import { hasher } from "./parser/parser.svelte";
@@ -1459,7 +1459,7 @@ export async function saveDb() {
                 localEtag !== ev.etagBefore ||
                 ev.patch.some((op) => !op || typeof op !== 'object' || typeof op.path !== 'string' || op.path === '') ||
                 pluginsDiffer() ||
-                (ev.patch.some(op => op.path.startsWith('/modules')) && hasDeferred(DBState.db.modules))
+                ev.patch.some(op => needsPartRebase(DBState.db, op.path))
             ) {
                 await rebaseFromRemoteEvent(ev.etag ?? null)
                 return
@@ -1770,7 +1770,14 @@ export async function saveDb() {
             unconfirmedAttempt = { patcher, snapshot }
             syncedBaselineDb = snapshot.baselineDb
             lap()
-            const patchData = await patcher.set(db, safeStructuredClone(toSave))
+            let patchData: Awaited<ReturnType<RisuSavePatcher['set']>>
+            try {
+                patchData = await patcher.set(db, safeStructuredClone(toSave))
+            } catch (error) {
+                if (!(error instanceof PartConflict)) throw error
+                await rebaseTrackedLocalChangesOnLatestServerDb(null, db, toSave, syncedArchivedIds, syncedBaselineDb)
+                return 'retry'
+            }
             timing.patchSetMs = lap()
             attemptedChangedCharIds = patcher.changedCharacterIdsOfLastSet()
             attemptedIdsAmbiguous = hasAmbiguousCharacterIds(db.characters ?? [])
@@ -2053,6 +2060,7 @@ export async function saveDb() {
             // needs the whole payload, and a fresh init (then set, which adds
             // the root __directory) cannot carry stale preset/module blocks.
             lap()
+            await loadParts([...(db.modules ?? []), ...db.characters])
             const fullEncoder = new RisuSaveEncoder()
             await fullEncoder.init(db, { compression: false })
             await fullEncoder.set(db, safeStructuredClone(toSave))
