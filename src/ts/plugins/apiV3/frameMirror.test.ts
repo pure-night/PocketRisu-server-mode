@@ -4,6 +4,20 @@ import { frameMirrorScript } from './frameMirror'
 
 type GuestWin = Window & typeof globalThis
 
+// The test DOM has neither of these.
+class TestDataTransfer {
+    files: File[] = []
+    items = { add: (f: File) => { this.files.push(f) } }
+    get types() { return this.files.length ? ['Files'] : [] }
+}
+const dragEventOf = (win: GuestWin) => class extends win.MouseEvent {
+    dataTransfer: unknown
+    constructor(type: string, init: any) {
+        super(type, init)
+        this.dataTransfer = init.dataTransfer
+    }
+}
+
 const cleanups: (() => void)[] = []
 afterEach(() => {
     while (cleanups.length) cleanups.pop()!()
@@ -57,7 +71,9 @@ async function mountGuest(html: string) {
         Blob: win.Blob,
         File: win.File,
         FileReader: win.FileReader,
-        DataTransfer: win.DataTransfer,
+        DataTransfer: TestDataTransfer,
+        DragEvent: dragEventOf(win),
+        ArrayBuffer,
         setTimeout: (fn: () => void, ms?: number) => {
             const id = setTimeout(fn, ms)
             timeouts.push(id)
@@ -108,8 +124,28 @@ async function mountGuest(html: string) {
             return id
         },
         sendEv: (ev: Record<string, unknown>) => sendIn({ kind: 'ev', ...ev }),
+        sendIn,
     }
 }
+
+test('dropped files reach a drop area that took dragover, and no other element', async () => {
+    const g = await mountGuest('<div id="zone"></div><div id="plain"></div>')
+    const zone = g.doc.getElementById('zone')!
+    const plain = g.doc.getElementById('plain')!
+    const seen: string[] = []
+    zone.addEventListener('dragover', (e) => e.preventDefault())
+    for (const el of [zone, plain]) {
+        for (const type of ['dragenter', 'dragleave', 'drop']) {
+            el.addEventListener(type, (e) => seen.push(`${el.id} ${type} ${Array.from((e as DragEvent).dataTransfer!.files, f => f.name)}`))
+        }
+    }
+    const files = [{ name: 'a.risum', type: '', lastModified: 5, data: new ArrayBuffer(3) }]
+    g.sendEv({ evType: 'dragenter', target: g.idOf('zone'), fileTypes: [''] })
+    g.sendIn({ kind: 'files', reqId: 'drop-1', files, drop: { target: g.idOf('zone'), x: 1, y: 2 } })
+    g.sendIn({ kind: 'files', reqId: 'drop-2', files, drop: { target: g.idOf('plain') } })
+    g.sendIn({ kind: 'files', reqId: 'drop-3', files, drop: { target: 'gone' } })
+    expect(seen).toEqual(['zone dragenter ', 'zone drop a.risum', 'plain dragleave a.risum'])
+})
 
 describe('frameMirror form submission fallback', () => {
     test('submits once with submitter, prevents unhandled navigation, dedupes submit, and respects click cancel / disabled / type=button', async () => {

@@ -651,7 +651,7 @@ function receivePickedFiles(msg: any) {
             }
             return { name: f.name, type: f.type, lastModified: f.lastModified, data: data.buffer }
         })
-        frame.iframe.contentWindow?.postMessage({ type: 'PUI_FRAME_IN', kind: 'files', reqId: msg.reqId, files: out }, '*', out.map((f) => f.data))
+        frame.iframe.contentWindow?.postMessage({ type: 'PUI_FRAME_IN', kind: 'files', reqId: msg.reqId, files: out, drop: msg.drop }, '*', out.map((f) => f.data))
     }
 }
 

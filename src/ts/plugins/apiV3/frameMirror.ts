@@ -460,7 +460,42 @@ function frameGuest(Mirror: any, initialDevice: any) {
             return origShowPicker.call(this)
         }
     }
+    const filesOf = (files: any[]) => {
+        const dt = new DataTransfer()
+        for (const f of files) {
+            const data = f.data instanceof ArrayBuffer ? f.data : new ArrayBuffer(0)
+            dt.items.add(new File([data], String(f.name ?? 'file'), { type: String(f.type ?? ''), lastModified: Number(f.lastModified) || Date.now() }))
+        }
+        return dt
+    }
+    const dragMouse = (d: any) => ({
+        clientX: Number(d.x) || 0,
+        clientY: Number(d.y) || 0,
+        screenX: Number(d.x) || 0,
+        screenY: Number(d.y) || 0,
+        altKey: !!d.altKey,
+        ctrlKey: !!d.ctrlKey,
+        shiftKey: !!d.shiftKey,
+        metaKey: !!d.metaKey,
+    })
+    // True when the plugin took the event, as a drop area does with preventDefault.
+    const dispatchDrag = (type: string, target: Element, d: any, dataTransfer: DataTransfer) => !target.dispatchEvent(new DragEvent(type, {
+        bubbles: true,
+        cancelable: type !== 'dragleave',
+        composed: true,
+        dataTransfer,
+        ...dragMouse(d),
+    }))
     const receiveFiles = (d: any) => {
+        if (d.drop) {
+            const target = mirror.nodeOf.get(d.drop.target) as Element | undefined
+            if (!live || !target || !Array.isArray(d.files)) return
+            const dt = filesOf(d.files)
+            // A browser drops only where dragover was taken.
+            if (dispatchDrag('dragover', target, d.drop, dt)) dispatchDrag('drop', target, d.drop, dt)
+            else dispatchDrag('dragleave', target, d.drop, dt)
+            return
+        }
         const input = pickers.get(d.reqId)
         pickers.delete(d.reqId)
         if (!input) return
@@ -468,12 +503,7 @@ function frameGuest(Mirror: any, initialDevice: any) {
             input.dispatchEvent(new Event('cancel', { bubbles: false }))
             return
         }
-        const dt = new DataTransfer()
-        for (const f of d.files) {
-            const data = f.data instanceof ArrayBuffer ? f.data : new ArrayBuffer(0)
-            dt.items.add(new File([data], String(f.name ?? 'file'), { type: String(f.type ?? ''), lastModified: Number(f.lastModified) || Date.now() }))
-        }
-        input.files = dt.files
+        input.files = filesOf(d.files).files
         input.dispatchEvent(new Event('input', { bubbles: true }))
         input.dispatchEvent(new Event('change', { bubbles: true }))
     }
@@ -811,6 +841,12 @@ function frameGuest(Mirror: any, initialDevice: any) {
             } catch {}
             return
         }
+        if (type.startsWith('drag')) {
+            // The files come with the drop; until then only their types are known.
+            const types = Array.isArray(d.fileTypes) ? d.fileTypes : []
+            dispatchDrag(type, target, d, filesOf(types.map((t: unknown) => ({ name: '', type: t }))))
+            return
+        }
         // A file input taps open the phone's picker.
         if (type === 'click' && target.type === 'file' && target.localName === 'input') {
             requestFiles(target)
@@ -877,6 +913,7 @@ function frameGuest(Mirror: any, initialDevice: any) {
             mirror.flush()
             replay(d)
         } else if (d.kind === 'files') {
+            mirror.flush()
             receiveFiles(d)
         } else if (d.kind === 'device') {
             device = d.device ?? null

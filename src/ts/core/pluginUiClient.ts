@@ -786,6 +786,9 @@ type PhoneFrame = {
     edit?: FrameEdit
     composing?: Element
     clickedCheckable: WeakSet<Element>
+    // Set while something inside the window itself is dragged, and the element files are held over.
+    ownDrag?: boolean
+    fileDragOver?: string
     // Scroll positions the core set here, and when the user last scrolled each element.
     fromCore: Map<Element, { top: number; left: number }>
     userScrolled: Map<Element, number>
@@ -794,6 +797,7 @@ type PhoneFrame = {
 const frames = new Map<string, PhoneFrame>()
 const FRAME_EVENTS = [...EVENT_TYPES, 'compositionstart', 'compositionend', 'focusout', 'input', 'change', 'keydown', 'keyup', 'submit', 'cancel'] as const
 const FRAME_MOVES = ['pointermove', 'mousemove'] as const
+const FRAME_DRAGS = ['dragstart', 'dragend', 'dragenter', 'dragover', 'dragleave', 'drop'] as const
 const FRAME_TOUCHES = ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const
 let alertOpen = false
 let alertWatched = false
@@ -846,6 +850,9 @@ function openFrame(name: string) {
         }
         for (const type of FRAME_MOVES) {
             doc.addEventListener(type, (e) => onFrameMove(frame, e), { capture: true, passive: true })
+        }
+        for (const type of FRAME_DRAGS) {
+            doc.addEventListener(type, (e) => onFrameDrag(frame, e as DragEvent), { capture: true })
         }
         for (const type of FRAME_TOUCHES) {
             doc.addEventListener(type, (e) => onFrameTouch(frame, e as TouchEvent), { capture: true, passive: true })
@@ -1139,8 +1146,10 @@ function bufferFrameEdit(frame: PhoneFrame, e: Event, field: any): boolean {
 function onFrameEvent(frame: PhoneFrame, e: Event) {
     const t = eventTarget(e)
     if (frames.get(frame.name) !== frame || bufferFrameEdit(frame, e, t)) return
-    if (e.type === 'pointerdown') frame.pressed++
-    else if (e.type === 'pointerup' || e.type === 'pointercancel') {
+    if (e.type === 'pointerdown') {
+        frame.pressed++
+        frame.ownDrag = false
+    } else if (e.type === 'pointerup' || e.type === 'pointercancel') {
         flushQueuedMove(`${frame.name}:pointermove`)
         frame.pressed = Math.max(0, frame.pressed - 1)
     } else if (e.type === 'mouseup') {
@@ -1297,6 +1306,58 @@ function onFrameMove(frame: PhoneFrame, e: Event) {
     queueMove(`${frame.name}:${e.type}`, () => send(payload))
 }
 
+// Files dragged in from outside. The hover events let the plugin mark its drop
+// area; the files themselves follow the drop the way picked files do. Drags
+// that start inside the window stay here, as before.
+function onFrameDrag(frame: PhoneFrame, e: DragEvent) {
+    if (e.type === 'dragstart' || e.type === 'dragend') {
+        frame.ownDrag = e.type === 'dragstart'
+        return
+    }
+    const data = e.dataTransfer
+    if (frame.ownDrag || !data || !Array.from(data.types ?? []).includes('Files')) return
+    // Without this the browser would open the file in place of the window.
+    if (e.type !== 'dragleave') e.preventDefault()
+    if (e.type === 'dragover') data.dropEffect = 'copy'
+    if (frames.get(frame.name) !== frame || !frame.mirror) return
+    const target = frameIdOf(frame, eventTarget(e) as Node)
+    const at = {
+        target,
+        x: e.clientX ?? 0,
+        y: e.clientY ?? 0,
+        altKey: !!e.altKey,
+        ctrlKey: !!e.ctrlKey,
+        shiftKey: !!e.shiftKey,
+        metaKey: !!e.metaKey,
+    }
+    const items = Array.from(data.items ?? []).filter((i) => i.kind === 'file')
+    if (e.type !== 'drop') {
+        // dragover repeats all the time, also while the pointer rests.
+        if (e.type === 'dragover' && frame.fileDragOver === target) return
+        frame.fileDragOver = e.type === 'dragover' ? target : undefined
+        send({ op: 'fev', frame: frame.name, evType: e.type, ...at, fileTypes: items.map((i) => i.type) })
+        return
+    }
+    frame.fileDragOver = undefined
+    flushFrameEdit(frame)
+    // The items are readable only during the event. A folder has no content to send.
+    const files = items.filter((i) => !i.webkitGetAsEntry?.()?.isDirectory).map((i) => i.getAsFile()).filter((f): f is File => !!f)
+    // Take back the hover when no drop will follow.
+    const leave = () => send({ op: 'fev', frame: frame.name, evType: 'dragleave', ...at, fileTypes: [] })
+    if (!files.length || tooManyBytes(files)) {
+        leave()
+        return
+    }
+    const transfer = { frame: frame.name }
+    const reqId = `drop-${++dropSeq}`
+    fileTransfers.add(transfer)
+    void sendPickedFiles(transfer, reqId, files, at).catch(() => {
+        if (!fileTransfers.has(transfer)) return
+        send({ op: 'file-pick', frame: frame.name, reqId, files: null })
+        leave()
+    }).finally(() => fileTransfers.delete(transfer))
+}
+
 function onFrameTouch(frame: PhoneFrame, e: TouchEvent) {
     if (!frame.mirror) return
     if (e.type === 'touchstart') flushFrameEdit(frame)
@@ -1375,6 +1436,13 @@ function sendDevice(force = false) {
 
 const MAX_PICK_BYTES = 500 * 1024 * 1024
 const PICK_CHUNK_BYTES = 2 * 1024 * 1024
+let dropSeq = 0
+
+function tooManyBytes(files: File[]) {
+    if (files.reduce((n, f) => n + f.size, 0) <= MAX_PICK_BYTES) return false
+    alertError(`파일이 너무 큽니다 (최대 ${MAX_PICK_BYTES / 1024 / 1024}MB)`)
+    return true
+}
 
 const isIOS = () => /iPhone|iPad|iPod/i.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
 
@@ -1397,7 +1465,8 @@ function clearFileRequests(frame?: string) {
 }
 
 // Files go in pieces, so one message stays small whatever the file size.
-async function sendPickedFiles(transfer: { frame: string }, reqId: unknown, chosen: File[]) {
+// `drop` says where dropped files landed; picked files go to their input.
+async function sendPickedFiles(transfer: { frame: string }, reqId: unknown, chosen: File[], drop?: object) {
     const frameName = transfer.frame
     const base = { frame: frameName, reqId }
     if (!send({ op: 'file-pick-start', ...base, files: chosen.map((f) => ({ name: f.name, type: f.type, lastModified: f.lastModified, size: f.size })) })) return
@@ -1412,7 +1481,7 @@ async function sendPickedFiles(transfer: { frame: string }, reqId: unknown, chos
             if (!send({ op: 'file-pick-chunk', ...base, file: i, data: toBase64(bytes) })) return
         }
     }
-    send({ op: 'file-pick-end', ...base })
+    send({ op: 'file-pick-end', ...base, drop })
 }
 
 // A picker opens only from the user's own tap. Elsewhere the tap that made
@@ -1451,11 +1520,7 @@ function showFilePicker(frameName: string, req: any) {
         if (activePicker !== picker) return
         const chosen = Array.from(input.files ?? [])
         if (!chosen.length) return finish(null)
-        const total = chosen.reduce((n, f) => n + f.size, 0)
-        if (total > MAX_PICK_BYTES) {
-            alertError(`파일이 너무 큽니다 (최대 ${MAX_PICK_BYTES / 1024 / 1024}MB)`)
-            return finish(null)
-        }
+        if (tooManyBytes(chosen)) return finish(null)
         finish(chosen)
     })
 

@@ -579,6 +579,55 @@ test('a file picker belongs to its frame and late native results cannot reach a 
     }
 })
 
+test('files dropped on a plugin window go to the plugin with the place they landed', async () => {
+    const frame = 'drop'
+    socket.receive({ op: 'frame-open', frame })
+    const iframe = document.querySelector('iframe')!
+    await vi.advanceTimersByTimeAsync(0)
+    iframe.dispatchEvent(new Event('load'))
+    socket.receive({ op: 'frame', frame, json: JSON.stringify({ kind: 'batch', batch: { seq: 1, ack: 0, snap: true, ch: [{ i: 'body', c: [
+        { i: 'zone', n: 'div', a: { id: 'zone' } },
+    ] }] } }) })
+    const zone = iframe.contentDocument!.getElementById('zone')!
+    const file = { name: 'a.risum', type: '', size: 3, lastModified: 5, slice: () => ({ arrayBuffer: async () => new Uint8Array([1, 2, 3]).buffer }) }
+    const item = (f: object, isDirectory = false) => ({ kind: 'file', type: '', getAsFile: () => f, webkitGetAsEntry: () => ({ isDirectory }) })
+    const drag = (type: string, types = ['Files'], items: object[] = [item(file)]) => {
+        const e = new Event(type, { bubbles: true, cancelable: true, composed: true })
+        Object.defineProperty(e, 'dataTransfer', { value: { types, items, dropEffect: 'none' } })
+        zone.dispatchEvent(e)
+        return e
+    }
+    const start = outgoing.length
+    const sent = () => outgoing.slice(start).filter(m => m.frame === frame).map(m => m.op === 'fev' ? m.evType : m.op)
+    try {
+        // A drag of the window's own things is left alone.
+        expect(drag('dragover', ['text/plain']).defaultPrevented).toBe(false)
+        drag('dragstart')
+        expect(drag('drop').defaultPrevented).toBe(false)
+        drag('dragend')
+        expect(sent()).toEqual([])
+
+        drag('dragenter')
+        expect(drag('dragover').defaultPrevented).toBe(true)
+        expect(drag('dragover').defaultPrevented).toBe(true)
+        expect(drag('drop').defaultPrevented).toBe(true)
+        await vi.advanceTimersByTimeAsync(0)
+        expect(sent()).toEqual(['dragenter', 'dragover', 'file-pick-start', 'file-pick-chunk', 'file-pick-end'])
+        const [first, chunk, end] = outgoing.slice(-3)
+        expect(first).toMatchObject({ files: [{ name: 'a.risum', size: 3 }] })
+        expect(chunk).toMatchObject({ reqId: first.reqId, file: 0, data: btoa('\x01\x02\x03') })
+        expect(end).toMatchObject({ reqId: first.reqId, drop: { target: 'zone' } })
+
+        // Nothing to send: only the hover is taken back.
+        drag('drop', ['Files'], [item(file, true)])
+        drag('drop', ['Files'], [item({ ...file, size: 600 * 1024 * 1024 })])
+        await vi.advanceTimersByTimeAsync(0)
+        expect(sent().slice(5)).toEqual(['dragleave', 'dragleave'])
+    } finally {
+        socket.receive({ op: 'frame-close', frame })
+    }
+})
+
 test('frame form submit, label-child checkbox, key modifiers, touch flush, and download scheme guard work safely', async () => {
     const frame = 'controls'
     const deliver = (data: object) => socket.receive({ op: 'frame', frame, json: JSON.stringify(data) })
