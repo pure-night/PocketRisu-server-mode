@@ -82,6 +82,20 @@ describe('NodeStorage.loadDatabase', () => {
         expect(paths(fetchMock)).toEqual(['/api/db/sync', '/api/db/sync'])
     })
 
+    test('a projected copy has its own cache tag and a rollback downloads full records', async () => {
+        const state = { db: 'full', etag: 'e1', sync: () => new Response(encodeDbSync(Buffer.from('parts'), null),
+            { headers: { 'x-db-etag': 'e1', 'x-db-parts': '1' } }) }
+        const compact = storageFor(server(state))
+        expect(text(await compact.loadDatabase())).toBe('parts')
+        await vi.runAllTimersAsync()
+        expect(stored.info.etag).toBe('parts1:e1')
+        const again = storageFor(server({ ...state, sync: () => new Response(null, { status: 304, headers: { 'x-db-parts': '1' } }) }))
+        expect(text(await again.loadDatabase())).toBe('parts')
+        expect(again._lastDbEtag).toBe('e1')
+        const old = storageFor(server({ db: 'full', etag: 'e1' }))
+        expect(text(await old.loadDatabase())).toBe('full')
+    })
+
     test('takes the new database over the copy once it changed', async () => {
         const state = { db: 'first', etag: 'e1' }
         await storageFor(server(state)).loadDatabase()

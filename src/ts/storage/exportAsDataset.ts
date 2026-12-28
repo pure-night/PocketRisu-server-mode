@@ -10,7 +10,8 @@ export async function exportAsDataset(){
     let dataset = []
     for(const char of db.characters){
         for (const [index, entry] of char.chats.entries()) {
-            const chat = entry._placeholder ? await fetchChatFromServer(char.chaId, index, entry.id) : entry
+            const chat = entry._placeholder || !Array.isArray(entry.message)
+                ? await fetchChatFromServer(char.chaId, index, entry.id) : entry
             if (!chat || chat._placeholder || !Array.isArray(chat.message)) throw Error('Chat data missing: ' + entry.id)
             
             dataset.push({

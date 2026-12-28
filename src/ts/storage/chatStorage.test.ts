@@ -5,7 +5,7 @@ import { applyPatch, type Operation } from 'fast-json-patch'
 // unrelated $effect chains that fail in a stripped-down test environment.
 // Mirror the production isChatStub semantics including the hybrid guard so
 // the chat-data-loss tests below exercise the real intent.
-const storage = vi.hoisted(() => ({ fetchChatContentDelta: vi.fn() }))
+const storage = vi.hoisted(() => ({ fetchChatContentDelta: vi.fn(), fetchChatContent: vi.fn() }))
 vi.mock('../globalApi.svelte', () => ({ forageStorage: { realStorage: storage } }))
 vi.mock('./database.svelte', () => ({
     isChatStub: (chat: any) => chat
@@ -16,6 +16,20 @@ vi.mock('./database.svelte', () => ({
 const { applyWithChatStubs, chatToStub, stubToPlaceholder, convertStubsToPlaceholders, classifyChat, ensureChatHydrated } = await import('./chatStorage')
 type Chat = any
 type ChatStub = any
+
+test('backup and export cannot substitute an empty or unrelated chat for a missing one', async () => {
+    const { fetchChatFromServer } = await import('./chatStorage')
+    const read = (id = 'chat') => fetchChatFromServer('char', 0, id)
+    expect(await read('')).toBeNull()
+    expect(storage.fetchChatContent).not.toHaveBeenCalled()
+    for (const invalid of [{ id: 'other', message: [] }, { id: 'chat' }, { id: 'chat', _placeholder: true, message: [] }]) {
+        storage.fetchChatContent.mockResolvedValueOnce(invalid)
+        expect(await read()).toBeNull()
+    }
+    const full = { id: 'chat', message: [] }
+    storage.fetchChatContent.mockResolvedValueOnce(full)
+    expect(await read()).toEqual(full)
+})
 
 // Round-trip tests for stub ↔ placeholder conversions. The server merge layer
 // relies on key presence ('in' semantics) to distinguish "user cleared this

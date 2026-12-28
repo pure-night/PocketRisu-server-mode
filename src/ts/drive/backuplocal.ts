@@ -253,7 +253,7 @@ export async function SavePartialLocalBackup(){
     for (const char of dbCopy.characters) {
         for (let i = 0; i < char.chats.length; i++) {
             const chat = char.chats[i]
-            if (chat._placeholder && chat.id) {
+            if (chat._placeholder || !Array.isArray(chat.message)) {
                 const full = await fetchChatFromServer(char.chaId, i, chat.id)
                 if (full) {
                     char.chats[i] = full as Chat

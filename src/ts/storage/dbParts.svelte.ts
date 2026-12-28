@@ -17,10 +17,13 @@ export function retainPluginParts(enabled: boolean) {
 
 const editing = new WeakSet<object>()
 const active = new WeakSet<object>()
-export function editParts(owner: object, active: boolean) {
+export function editParts(owner: object, enabled: boolean) {
     for (const part of parts(owner)) {
-        if (active) editing.add(part)
-        else editing.delete(part)
+        if (enabled) editing.add(part)
+        else {
+            editing.delete(part)
+            if (!active.has(part)) untrack(() => part.release())
+        }
     }
 }
 
@@ -31,18 +34,29 @@ export function isPart(value: any): value is Ref {
         && Number.isInteger(value.hash)
 }
 
+// A raw sync row has not gone through installParts. Unlike a live getter,
+// it would serialize its references verbatim.
+export function assertCompleteOwner(owner: any) {
+    if (isPart(owner) || Object.values(owner ?? {}).some(isPart)) throw Error('Incomplete database record')
+}
+
+function digest(json: string) {
+    const hash = new Sha256()
+    hash.update(json)
+    return Buffer.from(hash.digestSync()).toString('hex')
+}
+
 function verify(ref: Ref, value: any) {
     if (!Array.isArray(value) && typeof value !== 'string') throw Error('Missing database part')
     const json = JSON.stringify(value)
-    const hash = new Sha256()
-    hash.update(json)
-    if (Buffer.from(hash.digestSync()).toString('hex') !== ref.__risuPart) throw Error('Database part mismatch')
+    if (digest(json) !== ref.__risuPart) throw Error('Database part mismatch')
     return json
 }
 
 function slot(ref: Ref, owner: any) {
     let held: { value: any } | undefined
     let original: string
+    let edited = false
     let revision = $state(0)
     function install(value: any, json: string) {
         const cell = $state({ value })
@@ -73,9 +87,15 @@ function slot(ref: Ref, owner: any) {
         ref, get, set, install,
         loaded: () => !!held,
         track() { void revision; return held?.value },
-        compact: () => clean() ? ref : held.value,
+        compact() {
+            if (clean()) return ref
+            // Once sent, the server may no longer have the original. A
+            // subsequent undo is a real edit, even if it matches that ref.
+            edited = true
+            return held.value
+        },
         release() {
-            if (held && !livePlugin && clean()) {
+            if (held && !edited && !livePlugin && clean()) {
                 held = undefined
                 original = undefined
                 queueMicrotask(() => revision++)
@@ -89,14 +109,17 @@ function field(owner: any, key: string) {
 }
 
 export function installParts(db: any) {
+    let projected = false
     for (const kind of kinds) for (const owner of db[kind] ?? []) {
         for (const key of Object.keys(owner ?? {})) {
             if (field(owner, key) || !isPart(owner[key])) continue
+            projected = true
             const part = slot(owner[key], owner)
             slots.set(part.get, part)
             Object.defineProperty(owner, key, { get: part.get, set: part.set, enumerable: true, configurable: true })
         }
     }
+    return projected
 }
 
 // A nested patch against an unloaded array has no local pre-image.
@@ -178,8 +201,16 @@ export function compactOwner(owner: any, track = false, baseline?: any) {
     const result: any = {}
     for (const key of Object.keys(owner)) {
         const part = field(owner, key)
-        if (!part || (baseline && !isPart(baseline[key]))) result[key] = owner[key]
-        else result[key] = track ? part.track() : part.compact()
+        const before = baseline?.[key]
+        if (part && (!baseline || part.ref.__risuPart === before?.__risuPart)) {
+            result[key] = track ? part.track() : part.compact()
+        } else {
+            const value = owner[key]
+            // A snapshot round trip loses the getter. An unchanged copy
+            // must not win over another device's edit on rebase.
+            result[key] = isPart(before) && (typeof value === 'string' || Array.isArray(value))
+                && digest(JSON.stringify(value)) === before.__risuPart ? before : value
+        }
     }
     return result
 }
@@ -192,4 +223,18 @@ export function compactDatabase(db: any, baseline?: any) {
         result[kind] = db[kind].map((owner: any) => compactOwner(owner, false, byId.get(owner?.[id])))
     }
     return result
+}
+
+// A structural save may get a 409 while fetching bodies, before the
+// patcher can report edits outside the selected character.
+export function changedPartCharacters(db: any, compact: any, baseline: any): string[] {
+    const before = new Map<string, any>(baseline?.characters?.map((c: any) => [c?.chaId, c]))
+    const ids: string[] = []
+    for (const [i, char] of (compact.characters ?? []).entries()) {
+        const old = before.get(char?.chaId)
+        if (!old) continue
+        if (Object.keys(old).some(key => (isPart(old[key]) || deferred(db.characters[i], key))
+            && JSON.stringify(old[key]) !== JSON.stringify(char[key]))) ids.push(char.chaId)
+    }
+    return ids
 }

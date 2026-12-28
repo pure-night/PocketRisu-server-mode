@@ -189,11 +189,32 @@ describe('POST /api/db/sync', () => {
         })
         expect(bad.status).toBe(409)
         expect((await bad.json()).code).toBe('INCOMPLETE_DB')
+        const name = Buffer.from('database.risudat')
+        const bytes = encodeRisuSaveLegacy(projected)
+        const header = Buffer.alloc(8 + name.length)
+        header.writeUInt32LE(name.length)
+        name.copy(header, 4)
+        header.writeUInt32LE(bytes.length, 4 + name.length)
+        const restore = await fetch(base + '/api/backup/import', {
+            method: 'POST', headers: headers({ 'content-type': 'application/x-risu-backup' }),
+            body: Buffer.concat([header, bytes]) as any,
+        })
+        expect(restore.ok).toBe(false)
+        expect(await restore.text()).toContain('BACKUP_DATABASE_UNREADABLE')
+        expect((await read()).data.equals(original.data)).toBe(true)
         const stripped = { ...db, modules: [{ id: 'm', name: 'M' }] }
         const missing = await fetch(base + '/api/write', {
             method: 'POST', headers: headers({ 'content-type': 'application/octet-stream' }), body: encodeRisuSaveLegacy(stripped) as any,
         })
         expect(missing.status).toBe(409)
+        for (const partial of [{ ...db, modules: null }, { ...db, characters: [null] },
+            { ...db, modules: [{ ...db.modules[0], cjs: null }] }]) {
+            const result = await fetch(base + '/api/write', {
+                method: 'POST', headers: headers({ 'content-type': 'application/octet-stream' }),
+                body: encodeRisuSaveLegacy(partial) as any,
+            })
+            expect(result.status).toBe(409)
+        }
         const { calculateHash } = (await import('./utils.cjs')).default
         const patch = await fetch(base + '/api/patch', {
             method: 'POST', headers: headers({ 'content-type': 'application/json' }),

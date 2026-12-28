@@ -3461,6 +3461,9 @@ async function assertBackupDatabaseDecodable(raw) {
             'BACKUP_DATABASE_UNREADABLE'
         );
     }
+    if (dbParts.incomplete(decoded)) {
+        throw backupImportError('Incomplete backup database', 'BACKUP_DATABASE_UNREADABLE');
+    }
 }
 
 // ─── Shared backup import logic ─────────────────────────────────────────────
@@ -5074,7 +5077,7 @@ app.post('/api/db/sync', async (req, res, next) => {
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('x-db-etag', dbEtag);
         const compact = req.headers['x-db-parts'] === '1' && !coreHost?.isCoreRequest(req)
-            && String(process.env.RISU_CORE_LAUNCH).toLowerCase() !== 'off';
+            && String(process.env.RISU_CORE_LAUNCH).trim().toLowerCase() !== 'off';
         if (compact) res.setHeader('x-db-parts', '1');
         if (req.headers['if-none-match'] === (compact ? 'parts1:' + dbEtag : dbEtag)) return res.status(304).end();
         res.setHeader('Content-Type', 'application/octet-stream');

@@ -93,16 +93,25 @@ function readParts(db, keys) {
 function incomplete(db, previous) {
     for (const kind of Object.keys(fields)) {
         const list = db[kind];
-        if (!Array.isArray(list) || list === previous?.[kind]) continue;
+        if (list === previous?.[kind]) continue;
+        if (!Array.isArray(list)) {
+            if (previous?.[kind]?.length) return true;
+            continue;
+        }
         const id = kind === 'characters' ? 'chaId' : 'id';
         const before = new Map((previous?.[kind] ?? []).map(row => [row?.[id], row]));
         for (const row of list) {
-            if (!row) continue;
+            if (!row || typeof row !== 'object' || Array.isArray(row)) return true;
             if (row.__risuPart !== undefined || row._stub === true || row._placeholder === true) return true;
             const old = row[id] && before.get(row[id]);
             for (const key of fields[kind]) {
                 if (row[key]?.__risuPart !== undefined) return true;
-                if (old?.[key]?.length && !Object.hasOwn(row, key) && project(kind, old)[key]?.__risuPart) return true;
+                const prior = old?.[key];
+                if (!prior?.length) continue;
+                // characterFormatUpdate migrates this field to the chat note.
+                if (key === 'postHistoryInstructions' && row[key] === null) continue;
+                const wrongType = Array.isArray(prior) ? !Array.isArray(row[key]) : typeof row[key] !== 'string';
+                if (wrongType && project(kind, old)[key]?.__risuPart) return true;
             }
         }
     }

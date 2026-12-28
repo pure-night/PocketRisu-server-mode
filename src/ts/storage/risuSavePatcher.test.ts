@@ -854,6 +854,14 @@ describe('fast-path — expectedHash stays protocol-consistent', () => {
 })
 
 describe('out-of-band asset manifest baseline updates', () => {
+    test('a late manifest event cannot recreate a deleted persona module', async () => {
+        const db = { characters: [], personas: [{ id: 'p' }] }
+        const patcher = new RisuSavePatcher()
+        await patcher.init(db)
+        expect(patcher.updateAssetManifestBaseline('persona-module', 'p', { id: 'late' })).toBe(false)
+        expect(patcher.baselineDb()).toEqual(db)
+    })
+
     test('accepted module manifest edit becomes the next patch pre-image without a replace op', async () => {
         const before = {
             characters: [],

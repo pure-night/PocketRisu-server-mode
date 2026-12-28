@@ -435,7 +435,7 @@ export async function exportCharacterPackage(
         // Hydrate placeholder chats from server before any scan/export
         for (let i = 0; i < char.chats.length; i++) {
             const chat = char.chats[i]
-            if (chat._placeholder && chat.id) {
+            if (chat._placeholder || !Array.isArray(chat.message)) {
                 const full = await fetchChatFromServer(char.chaId, i, chat.id)
                 if (full) {
                     char.chats[i] = full as Chat

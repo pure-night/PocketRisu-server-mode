@@ -536,6 +536,14 @@ function formatTavernChat(chat:string, charName:string){
     return chat.replace(/<([Uu]ser)>|\{\{([Uu]ser)\}\}/g, getUserName()).replace(/((\{\{)|<)([Cc]har)(=.+)?((\}\})|>)/g, charName)
 }
 
+function migratePostHistory(cha: character) {
+    const chat = cha.chats[cha.chatPage]
+    if (chat && !chat._placeholder && cha.postHistoryInstructions) {
+        chat.note = ((chat.note ?? '') + "\n" + cha.postHistoryInstructions).trim()
+        cha.postHistoryInstructions = null
+    }
+}
+
 export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
     updateInteraction?:boolean,
 } = {}){
@@ -589,11 +597,7 @@ export function characterFormatUpdate(indexOrCharacter:number|character, arg:{
         INTONATION_SCALE: 1,
         VOLUME_SCALE: 1
     }
-    if(cha.postHistoryInstructions){
-        cha.chats[cha.chatPage].note += "\n" + cha.postHistoryInstructions
-        cha.chats[cha.chatPage].note = cha.chats[cha.chatPage].note.trim()
-        cha.postHistoryInstructions = null
-    }
+    migratePostHistory(cha)
     cha.additionalText ??= ''
     cha.depth_prompt ??= {
         depth: 0,
@@ -848,6 +852,7 @@ export function changeChar(index: number, arg:{
                     const currentChar = getDatabase().characters[capturedIndex]
                     const activeChatId = currentChar?.chats?.[currentChar.chatPage]?.id
                     if(hydrated && get(selectedCharID) === capturedIndex && activeChatId === capturedChatId) {
+                        if (currentChar === char) migratePostHistory(currentChar)
                         loadTogglesFromChat(hydrated)
                     }
                 }).catch((e) => {

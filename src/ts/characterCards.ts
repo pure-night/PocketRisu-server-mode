@@ -1,4 +1,5 @@
 import { writable, type Writable } from "svelte/store"
+import { assertCompleteOwner } from './storage/dbParts.svelte'
 import { alertCardExport, alertConfirm, alertError, alertInput, alertNormal, alertStore, alertTOS, alertWait, notifySuccess, notifyError } from "./alert"
 import { defaultSdDataFunc, type character, setDatabase, type customscript, type loreSettings, type loreBook, type triggerscript, importPreset, getDatabase, setDatabaseLite, appVer, newChatModelDefaults } from "./storage/database.svelte"
 import { checkNullish, decryptBuffer, isKnownUri, selectFileByDom, sleep } from "./util"
@@ -1263,6 +1264,7 @@ export async function exportCharacterCard(char:character, type:'png'|'json'|'cha
         }
     })
     try{
+        assertCompleteOwner(char)
         char = await hydrateCharacterAssets(safeStructuredClone({ ...char, chats: [] }))
         let img = await readCardExportImage(char.image)
         char.image = ''

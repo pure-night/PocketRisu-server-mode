@@ -15,7 +15,19 @@ import {
     convertCharacterToPersona,
     convertPersonaToCharacter,
 } from './interchangeability'
-import { createBlankChar } from './characters'
+import { characterFormatUpdate, createBlankChar } from './characters'
+
+it('keeps post-history instructions until the destination chat is loaded', () => {
+    const char = createBlankChar()
+    char.postHistoryInstructions = 'keep this'
+    char.chats[0]._placeholder = true
+    characterFormatUpdate(char)
+    expect(char.postHistoryInstructions).toBe('keep this')
+    char.chats[0] = { ...char.chats[0], _placeholder: false, note: 'original' }
+    characterFormatUpdate(char)
+    expect(char.chats[0].note).toBe('original\nkeep this')
+    expect(char.postHistoryInstructions).toBeNull()
+})
 
 // Data-safety guard for the charx interchangeability layer (#22):
 // char <-> module <-> persona conversions must not silently lose user data.

@@ -68,18 +68,22 @@ export async function loadData() {
                     gotStorage = encodeRisuSaveLegacy({})
                     await forageStorage.setItem('database/database.bin', gotStorage)
                 }
+                let projected = false
                 try {
                     const decoded = await decodeRisuSave(gotStorage)
                     // setPatchSyncBaseline owns its defensive clone. Cloning at
                     // both call sites briefly held two full DB copies at boot.
                     setPatchSyncBaseline(decoded)
-                    installParts(decoded)
+                    projected = installParts(decoded)
                     setDatabase(decoded)
                     // /api/read serves the chat-stripped blob — the same shape a
                     // full write sends — so its length is a first estimate of the
                     // transfer size until the first save measures the real payload.
                     if (!createdFreshDatabase) recordDbTransferSize(gotStorage.byteLength, 'boot')
                 } catch (error) {
+                    // A missing part is not a corrupt save. Never replace
+                    // today's database with a backup after a network error.
+                    if (projected) throw error
                     console.error(error)
                     const backups = await getDbBackups()
                     let backupLoaded = false

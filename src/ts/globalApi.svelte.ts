@@ -13,7 +13,7 @@ import { isNodeServer } from "./platform";
 import { recordDbTransferSize } from "./transferSize";
 import { newSaveTiming, recordSaveSample, type SaveOutcome, type SaveTiming } from "./storage/saveMetrics";
 import { loadPlugins } from "./plugins/plugins.svelte";
-import { compactDatabase, compactOwner, installParts, needsPartRebase, PartConflict, loadParts } from './storage/dbParts.svelte'
+import { changedPartCharacters, compactDatabase, compactOwner, installParts, needsPartRebase, PartConflict, loadParts } from './storage/dbParts.svelte'
 import { storePluginCode } from "./plugins/pluginCode";
 import { alertClear, alertConfirm, alertConfirmMulti, alertError, alertMd, alertNormalWait, alertSelect, alertTOS, alertWait, waitAlert, notifySuccess, notifyError, notifyInfo } from "./alert";
 import { hasher } from "./parser/parser.svelte";
@@ -1310,14 +1310,15 @@ export async function saveDb() {
         // their own.
         const mergeLatest = () => {
             const generating = generatingCharacters(db)
+            const local = compactDatabase(db, syncedBaselineDb)
             toSave = withTrackedCharacters({
                 ...toSave,
                 botPreset: toSave.botPreset || changeTracker.botPreset,
                 modules: toSave.modules || changeTracker.modules,
                 plugins: toSave.plugins || changeTracker.plugins,
-            }, [...generating.keys(), ...changeTracker.character])
+            }, [...generating.keys(), ...changeTracker.character, ...changedPartCharacters(db, local, syncedBaselineDb)])
             const merged = mergeServerDbWithTrackedLocalChanges(
-                latestDb, compactDatabase(db, syncedBaselineDb), toSave, safeStructuredClone, convertStubsToPlaceholders, syncedArchivedIds, syncedBaselineDb, normalizeJSON,
+                latestDb, local, toSave, safeStructuredClone, convertStubsToPlaceholders, syncedArchivedIds, syncedBaselineDb, normalizeJSON,
                 changeTracker.chat,
             )
             return { ...merged, generatingSkippedKeys: merged.skippedArchivedCharIds.flatMap((chaId) => generating.get(chaId) ?? []) }
@@ -1615,11 +1616,9 @@ export async function saveDb() {
                     const idx = personas.findIndex((p: any) =>
                         p?.id === ownerId || p?.personaId === ownerId || p?.embeddedModule?.assetManifest?.ownerId === ownerId
                     )
-                    if (idx >= 0) {
-                        personas[idx].embeddedModule = {
-                            ...(personas[idx].embeddedModule ?? {}),
-                            assetManifest: enriched,
-                        }
+                    const module = personas[idx]?.embeddedModule
+                    if (module) {
+                        module.assetManifest = enriched
                         updatedLive = true
                     }
                 }
@@ -1762,6 +1761,10 @@ export async function saveDb() {
         // when it differs from this. null (non-patch mode) = local wins.
         let syncedBaselineDb: Database | null = null
 
+        if (supportsPatchSync && options?.forceFullWrite) {
+            syncedArchivedIds = patcher.baselineArchivedCharacterIds()
+            syncedBaselineDb = patcher.baselineDb()
+        }
         if (supportsPatchSync && !options?.forceFullWrite) {
             syncedArchivedIds = patcher.baselineArchivedCharacterIds()
             // Taken before set() moves the baseline; restored if this attempt
@@ -2060,7 +2063,13 @@ export async function saveDb() {
             // needs the whole payload, and a fresh init (then set, which adds
             // the root __directory) cannot carry stale preset/module blocks.
             lap()
-            await loadParts([...(db.modules ?? []), ...db.characters])
+            try {
+                await loadParts([...(db.modules ?? []), ...db.characters])
+            } catch (error) {
+                if (!(error instanceof PartConflict)) throw error
+                await rebaseTrackedLocalChangesOnLatestServerDb(null, db, withTrackedCharacters(toSave, attemptedChangedCharIds), syncedArchivedIds, syncedBaselineDb)
+                return 'retry'
+            }
             const fullEncoder = new RisuSaveEncoder()
             await fullEncoder.init(db, { compression: false })
             await fullEncoder.set(db, safeStructuredClone(toSave))
@@ -2097,7 +2106,9 @@ export async function saveDb() {
             // share the same baseline (including setDatabase defaults).
             if (supportsPatchSync) {
                 const decodedDb = await decodeRisuSave(dbData)
-                await patcher.init(decodedDb)
+                // Keep only references whose contents match the actual bytes
+                // written, even if an edit happened while awaiting the write.
+                await patcher.init(compactDatabase(decodedDb, compactDatabase(db)))
                 await resyncBaselineAfterFullWrite()
             }
         }

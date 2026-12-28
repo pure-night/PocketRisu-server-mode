@@ -4,7 +4,7 @@ import * as fflate from "fflate";
 import { createBotPresetTemplate, getDatabase, type Database } from "./database.svelte";
 import { forageStorage } from "../globalApi.svelte";
 import { chatToStub } from "./chatStorage";
-import { compactDatabase, isPart, loadParts } from './dbParts.svelte'
+import { assertCompleteOwner, compactDatabase, isPart, loadParts } from './dbParts.svelte'
 import { isCoreRuntime } from "../core/coreFlag";
 
 const packr = new Packr({
@@ -39,7 +39,13 @@ async function checkCompressionStreams(){
     }
 }
 
+function checkBodies(data: any) {
+    if (Array.isArray(data?.characters)) data.characters.forEach(assertCompleteOwner)
+    if (Array.isArray(data?.modules)) data.modules.forEach(assertCompleteOwner)
+}
+
 export function encodeRisuSaveLegacy(data:any, compression:'noCompression'|'compression' = 'noCompression'){
+    checkBodies(data)
     let encoded:Uint8Array = packr.encode(data)
     if(compression === 'compression'){
         encoded = fflate.compressSync(encoded)
@@ -57,6 +63,7 @@ export function encodeRisuSaveLegacy(data:any, compression:'noCompression'|'comp
 }
 
 export async function encodeRisuSaveCompressionStream(data:any) {
+    checkBodies(data)
     await checkCompressionStreams()
     let encoded:Uint8Array = packr.encode(data)
     const cs = new CompressionStream('gzip');
@@ -127,6 +134,7 @@ export class RisuSaveEncoder {
         compression?: boolean,
         skipRemoteSavingOnCharacters?: boolean
     } = {}){
+        checkBodies(data)
         const {
             compression = false,
             skipRemoteSavingOnCharacters = true
@@ -202,6 +210,7 @@ export class RisuSaveEncoder {
     }
 
     async set(data:Database, toSave:toSaveType){
+        checkBodies(data)
         let obj:Record<any,any> = {}
         let keys = Object.keys(data)
         for(const key of keys){
@@ -1235,7 +1244,7 @@ export class RisuSavePatcher {
         const personas = Array.isArray(this.lastSyncedDb.personas) ? this.lastSyncedDb.personas : []
         const index = personas.findIndex((owner: any) =>
             owner?.id === ownerId || owner?.personaId === ownerId || owner?.embeddedModule?.assetManifest?.ownerId === ownerId)
-        if (index < 0) return false
+        if (!personas[index]?.embeddedModule) return false
         const nextOwner = {
             ...personas[index],
             embeddedModule: {

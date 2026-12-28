@@ -199,8 +199,11 @@ export function setChatHydratedHandler(fn: ((chaId: string, chatId: string) => v
 // ── Server fetch/save ───────────────────────────────────────────────────────
 
 export async function fetchChatFromServer(chaId: string, chatIndex: number, chatId: string): Promise<Chat | null> {
+    if (!chaId || !chatId) return null
     const storage = forageStorage.realStorage
-    return storage.fetchChatContent(chaId, chatIndex, chatId)
+    const chat = await storage.fetchChatContent(chaId, chatIndex, chatId)
+    if (chat?.id !== chatId || chat._placeholder || !Array.isArray(chat.message)) return null
+    return chat
 }
 
 // Opening and saving go through delta sync (chatDeltaSync.ts): only what

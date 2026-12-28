@@ -1,7 +1,7 @@
 import { afterEach, expect, test, vi } from 'vitest'
 import { createRequire } from 'node:module'
 import { applyPatch } from 'fast-json-patch'
-import { compactDatabase, deferred, installParts, loadParts, releaseParts, retainPluginParts } from './dbParts.svelte'
+import { changedPartCharacters, compactDatabase, deferred, installParts, loadParts, releaseParts, retainPluginParts } from './dbParts.svelte'
 import { mergeServerDbWithTrackedLocalChanges } from './rebaseMerge'
 
 vi.mock('./database.svelte', () => ({}))
@@ -39,6 +39,7 @@ test('character edit survives failure and retry, reorder sends complete bodies',
     vi.stubGlobal('fetch', vi.fn(async (_url, init) => Response.json(readParts(full, JSON.parse(init.body).keys))))
     await loadParts([db.characters[1]])
     db.characters[1].desc = 'changed'
+    expect(changedPartCharacters(db, compactDatabase(db, base), base)).toEqual(['b'])
     const first = await patcher.set(db, save)
     expect(first.patch).toEqual([{ op: 'replace', path: '/characters/1/desc', value: 'changed' }])
     patcher.restore(snapshot)
@@ -123,4 +124,58 @@ test('rebase keeps another device’s module edit alongside a local rename', () 
     const latest = projectDatabase(remote)
     const { mergedDb } = mergeServerDbWithTrackedLocalChanges(latest, compactDatabase(db), save, v => $state.snapshot(v) as typeof v, c => c, new Set(), base)
     expect(mergedDb.modules[0]).toEqual({ ...latest.modules[0], name: 'local' })
+})
+
+test('undo after a successful save survives eviction even if the server discarded the original', async () => {
+    const { db, base, fetch, full } = setup()
+    const patcher = new RisuSavePatcher()
+    await patcher.init(base)
+    await loadParts(db.modules)
+    const lore = db.modules[0].lorebook
+    lore[0].content = 'sent'
+    applyPatch(full, (await patcher.set(db, save)).patch)
+    lore[0].content = 'a'
+    releaseParts(db.modules, new Set())
+    await loadParts(db.modules)
+    expect(fetch).toHaveBeenCalledTimes(2) // only the other module was evicted
+    applyPatch(full, (await patcher.set(db, save)).patch)
+    expect(full.modules[0].lorebook[0].content).toBe('a')
+})
+
+test('editing a detached snapshot cannot revert a newer remote body', async () => {
+    const { db, base, full } = setup()
+    await loadParts(db.modules)
+    const local = $state.snapshot(db)
+    local.modules[0].name = 'rename'
+    const remote = structuredClone(full)
+    remote.modules[0].lorebook[0].content = 'other device'
+    const latest = projectDatabase(remote)
+    const compact = compactDatabase(local, base)
+    const { mergedDb } = mergeServerDbWithTrackedLocalChanges(latest, compact, save, structuredClone, c => c, new Set(), base)
+    expect(mergedDb.modules[0]).toEqual({ ...latest.modules[0], name: 'rename' })
+    local.modules[0].lorebook[0].content = 'local change'
+    expect(compactDatabase(local, base).modules[0].lorebook[0].content).toBe('local change')
+})
+
+test('raw references cannot be encoded as saves or backups', async () => {
+    const { base, db, full } = setup()
+    const { RisuSaveEncoder, encodeRisuSaveLegacy, decodeRisuSave } = await import('./risuSave')
+    await expect(new RisuSaveEncoder().init(base)).rejects.toThrow('Incomplete')
+    expect(() => encodeRisuSaveLegacy(base)).toThrow('Incomplete')
+    await loadParts(db.modules)
+    expect(await decodeRisuSave(encodeRisuSaveLegacy(db))).toEqual(full)
+})
+
+test('a failed synchronous copy aborts without changing the draft or exposing references', async () => {
+    const { db, base, full } = setup()
+    vi.stubGlobal('XMLHttpRequest', class {
+        status = 409
+        open() {}
+        setRequestHeader() {}
+        send() {}
+    })
+    expect(() => JSON.stringify(db)).toThrow('409')
+    expect(compactDatabase(db)).toEqual(base)
+    await loadParts(db.modules)
+    expect(JSON.parse(JSON.stringify(db))).toEqual(full)
 })

@@ -24,7 +24,7 @@
         id: v4(),
     })
     let mode = $state(0)
-    let editModuleIndex = $state(-1)
+    let openRequest = 0
     let converting = $state(false)
 
     function isGlobal(rmodule: RisuModule) {
@@ -48,20 +48,29 @@
     async function openEditor(index: number) {
         const rmodule = DBState.db.modules[index]
         if (!rmodule || rmodule.mcp) return
-        editParts(rmodule, true)
+        const request = ++openRequest
         try { await loadParts([rmodule]) } catch (error) {
-            editParts(rmodule, false)
-            alertError(error)
+            if (request === openRequest) alertError(error)
             return
         }
-        if (DBState.db.modules[index] !== rmodule) {
-            editParts(rmodule, false)
-            return
-        }
+        if (request !== openRequest || mode !== 0 || DBState.db.modules[index] !== rmodule) return
         tempModule = rmodule
-        editModuleIndex = index
         mode = 2
     }
+
+    // A rebase replaces the live row. Follow its id so later edits never
+    // go to a detached copy, even when the other device moved the module.
+    $effect(() => {
+        if (mode !== 2) return
+        const current = DBState.db.modules.find(m => m.id === tempModule.id)
+        if (!current) {
+            mode = 0
+            return
+        }
+        if (current !== tempModule) tempModule = current
+        editParts(current, true)
+        return () => editParts(current, false)
+    })
 
     async function exportModuleAt(index: number) {
         const rmodule = DBState.db.modules[index]
@@ -79,7 +88,7 @@
         const rmodule = DBState.db.modules[index]
         if (!rmodule) return
         const d = await alertConfirm(`${language.removeConfirm}` + rmodule.name)
-        if (!d) return
+        if (!d || DBState.db.modules[index] !== rmodule) return
         if (isGlobal(rmodule)) {
             DBState.db.enabledModules.splice(DBState.db.enabledModules.indexOf(rmodule.id), 1)
             DBState.db.enabledModules = DBState.db.enabledModules
@@ -100,7 +109,7 @@
     }
 
     onDestroy(() => {
-        editParts(tempModule, false)
+        openRequest++
         refreshModules()
     })
 </script>
@@ -168,8 +177,6 @@
     <ModuleMenu bind:currentModule={tempModule}/>
     {#if tempModule.name !== ''}
         <ShButton variant="primary" className="mt-6 w-full" onclick={() => {
-            if (DBState.db.modules[editModuleIndex] !== tempModule) return
-            editParts(tempModule, false)
             notifySuccess(language.moduleUpdated)
             mode = 0
         }}>{language.editModule}</ShButton>

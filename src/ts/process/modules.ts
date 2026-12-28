@@ -1,4 +1,4 @@
-import { releaseParts, readPartsNow } from '../storage/dbParts.svelte'
+import { assertCompleteOwner, releaseParts, readPartsNow } from '../storage/dbParts.svelte'
 import { language } from "src/lang"
 import { alertClear, alertConfirm, alertError, alertModuleSelect, alertNormal, alertStore, alertWait, notifySuccess } from "../alert"
 import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type customscript, type loreBook, type triggerscript } from "../storage/database.svelte"
@@ -50,6 +50,7 @@ export async function hydrateModuleAssets(module: RisuModule): Promise<RisuModul
 export async function exportModule(module:RisuModule, arg:{
     alertEnd?:boolean
 } = {}){
+    assertCompleteOwner(module)
     module = await hydrateModuleAssets(module)
     const alertEnd = arg.alertEnd ?? true
 
@@ -76,6 +77,7 @@ export async function exportModuleLegacy(module:RisuModule, arg:{
     alertEnd?:boolean
     saveData?:boolean
 } = {}){
+    assertCompleteOwner(module)
     module = await hydrateModuleAssets(module)
     const alertEnd = arg.alertEnd ?? true
     const saveData = arg.saveData ?? true

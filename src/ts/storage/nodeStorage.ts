@@ -1792,7 +1792,9 @@ export class NodeStorage{
         if (da.status === 404) return null
         if (da.status < 200 || da.status >= 300) throw new Error(`fetchChatContent error: ${da.status}`)
         const buffer = new Uint8Array(await da.arrayBuffer())
-        return normalizeChat(await decodeRisuSave(buffer))
+        const chat = await decodeRisuSave(buffer)
+        // normalizeChat would turn a missing body into an empty conversation.
+        return Array.isArray(chat?.message) ? normalizeChat(chat) : null
     }
 
     /**
