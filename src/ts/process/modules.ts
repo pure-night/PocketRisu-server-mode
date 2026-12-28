@@ -640,8 +640,9 @@ export async function applyModule() {
 let lastModuleIds:string = ''
 
 export function moduleUpdate(){
-
-
+    // A module can change or go away while the enabled ids stay the same, so the
+    // cached list would keep serving a deleted module's toggles, lorebook and scripts.
+    refreshModules()
     const m = getModules()
 
     const ids = m.map((m) => m.id).join('-')
