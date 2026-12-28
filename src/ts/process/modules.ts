@@ -1,3 +1,4 @@
+import { releaseParts } from '../storage/dbParts.svelte'
 import { language } from "src/lang"
 import { alertClear, alertConfirm, alertError, alertModuleSelect, alertNormal, alertStore, alertWait, notifySuccess } from "../alert"
 import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, setDatabase, type customscript, type loreBook, type triggerscript } from "../storage/database.svelte"
@@ -644,6 +645,8 @@ export function moduleUpdate(){
     // cached list would keep serving a deleted module's toggles, lorebook and scripts.
     refreshModules()
     const m = getModules()
+    const db = getDatabase()
+    releaseParts(db.modules ?? [], new Set(m))
 
     const ids = m.map((m) => m.id).join('-')
     

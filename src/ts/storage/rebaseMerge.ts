@@ -274,7 +274,30 @@ export function mergeServerDbWithTrackedLocalChanges(
         mergedDb.botPresetsId = localDb.botPresetsId
     }
     if (toSave.modules) {
-        mergedDb.modules = clone(localDb.modules)
+        // Taking the whole local list would resurrect stale references
+        // after another writer updated an unrelated module. Merge by id.
+        const server = mergedDb.modules ?? []
+        const local = localDb.modules ?? []
+        const base = baselineDb?.modules ?? []
+        const ids = [server, local, base].map(list => list.map(m => m?.id))
+        if (!baselineDb || ids.some(list => list.some(id => !id) || new Set(list).size !== list.length)) {
+            mergedDb.modules = clone(localDb.modules)
+        } else {
+            const before = new Map(base.map(m => [m.id, m]))
+            const kept = new Map(server.map(m => [m.id, m]))
+            for (const id of before.keys()) if (!ids[1].includes(id)) kept.delete(id)
+            for (const module of local) {
+                const old = before.get(module.id)
+                const remote = kept.get(module.id)
+                if (!old) kept.set(module.id, module)
+                else if (remote) {
+                    for (const key of new Set([...Object.keys(module), ...Object.keys(old)])) {
+                        if (changedKey(module, old, key, normalizeValue)) copyKey(remote, module, key)
+                    }
+                }
+            }
+            mergedDb.modules = mergeOrder(ids[0], ids[1], ids[2], kept).map(id => kept.get(id))
+        }
     }
     if (toSave.plugins) {
         mergedDb.plugins = (baselineDb && mergePlugins(mergedDb.plugins ?? [], localDb.plugins ?? [], baselineDb.plugins ?? [], normalizeValue)) ?? clone(localDb.plugins)

@@ -1,4 +1,5 @@
 <script lang="ts">
+    import { loadParts, editParts } from 'src/ts/storage/dbParts.svelte'
     import { language } from "src/lang";
     import SettingPage from "src/lib/UI/GUI/SettingPage.svelte";
 
@@ -44,9 +45,19 @@
         DBState.db.enabledModules = DBState.db.enabledModules
     }
 
-    function openEditor(index: number) {
+    async function openEditor(index: number) {
         const rmodule = DBState.db.modules[index]
         if (!rmodule || rmodule.mcp) return
+        editParts(rmodule, true)
+        try { await loadParts([rmodule]) } catch (error) {
+            editParts(rmodule, false)
+            alertError(error)
+            return
+        }
+        if (DBState.db.modules[index] !== rmodule) {
+            editParts(rmodule, false)
+            return
+        }
         tempModule = rmodule
         editModuleIndex = index
         mode = 2
@@ -80,12 +91,16 @@
     /** Rebuilds `db.modules` from the folder list's reported order/membership. Ids are untouched. */
     function applyPlacements(placements: FolderedItemPlacement[]) {
         const modules = DBState.db.modules
-        const next = placements.map(({ index, folderId }) => ({ ...modules[index], folderId }))
-        if (next.length !== modules.length) return
+        if (placements.length !== modules.length) return
+        const next = placements.map(({ index, folderId }) => {
+            modules[index].folderId = folderId
+            return modules[index]
+        })
         DBState.db.modules = next
     }
 
     onDestroy(() => {
+        editParts(tempModule, false)
         refreshModules()
     })
 </script>
@@ -153,7 +168,8 @@
     <ModuleMenu bind:currentModule={tempModule}/>
     {#if tempModule.name !== ''}
         <ShButton variant="primary" className="mt-6 w-full" onclick={() => {
-            DBState.db.modules[editModuleIndex] = tempModule
+            if (DBState.db.modules[editModuleIndex] !== tempModule) return
+            editParts(tempModule, false)
             notifySuccess(language.moduleUpdated)
             mode = 0
         }}>{language.editModule}</ShButton>

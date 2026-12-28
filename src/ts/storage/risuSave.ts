@@ -4,6 +4,7 @@ import * as fflate from "fflate";
 import { createBotPresetTemplate, getDatabase, type Database } from "./database.svelte";
 import { forageStorage } from "../globalApi.svelte";
 import { chatToStub } from "./chatStorage";
+import { compactDatabase, isPart, loadParts } from './dbParts.svelte'
 import { isCoreRuntime } from "../core/coreFlag";
 
 const packr = new Packr({
@@ -712,6 +713,7 @@ const SEED_NULL = 37;
 
 export function calculateHash(node: any): number {
     if (node === null || node === undefined) return SEED_NULL;
+    if (isPart(node)) return node.hash
     switch (typeof node) {
         case 'object':
             if (Array.isArray(node)) {
@@ -1418,6 +1420,14 @@ export class RisuSavePatcher {
     async set(data: any, toSave: toSaveType): Promise<{ patch: any[]; expectedHash: string }> {
         const { compare } = await import('fast-json-patch')
         const expectedHash: string = this.hash();
+        // Replacing a list requires complete rows. Batch the reads before
+        // taking the snapshot so no edit made during the await is lost.
+        if (toSave.modules && Array.isArray(data.modules)) {
+            const before = this.lastSyncedDb.modules ?? []
+            if (before.length !== data.modules.length || data.modules.some((m: any, i: number) => !m?.id || m.id !== before[i]?.id)) {
+                await loadParts(data.modules)
+            }
+        }
         const patch: any[] = []
         this.lastChangedCharacterIds = []
 
@@ -1433,7 +1443,7 @@ export class RisuSavePatcher {
             botPresets: curBotPresets,
             modules: curModules,
             ...curRoot
-        } = data
+        } = compactDatabase(data, this.lastSyncedDb)
 
         // Per-KEY cheap pre-check over the root. While typing into a root field
         // (e.g. personaPrompt) the root changes on every save, so a whole-root
@@ -1542,7 +1552,8 @@ export class RisuSavePatcher {
                 // Initialize missing arrays before subsequent indexed edits.
                 const normModules = normalizeJSON(curModulesArr) ?? []
                 const op = Object.hasOwn(this.lastSyncedDb, 'modules') ? 'replace' : 'add'
-                patch.push({ op, path: '/modules', value: normModules })
+                // The server and older readers only understand complete rows.
+                patch.push({ op, path: '/modules', value: normalizeJSON(data.modules ?? []) })
                 this.hashBlocks['modules'] = calculateHash(normModules);
                 this.lastSyncedDb.modules = normModules;
                 this.lastModuleJsons = new JsonSizeMap();
@@ -1695,6 +1706,9 @@ export class RisuSavePatcher {
         if (Object.hasOwn(baseline, 'botPresets')) this.lastSyncedDb.botPresets = baseline.botPresets
         if (Object.hasOwn(baseline, 'modules')) this.lastSyncedDb.modules = baseline.modules
 
+        if (patch.some(op => op.value && typeof op.value === 'object' && JSON.stringify(op.value).includes('"__risuPart":'))) {
+            throw Error('Incomplete database patch')
+        }
         return {
             patch,
             expectedHash

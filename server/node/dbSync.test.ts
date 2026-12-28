@@ -6,7 +6,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Packr } from 'msgpackr'
+import { Packr, unpack } from 'msgpackr'
 import { assembleDatabase } from '../../src/ts/storage/dbCopy'
 
 const packr = new Packr({ useRecords: false })
@@ -167,6 +167,38 @@ describe('POST /api/db/sync', () => {
         const second = await read()
         expect(Buffer.from(assembleDatabase(changedBody, copy, copy.data).data).equals(second.data)).toBe(true)
         expect(changed.headers.get('x-db-etag')).toBe(second.etag)
+    })
+
+    it('only projects negotiated sync, resolves exact parts and refuses to persist them', async () => {
+        const db = { characters: [], modules: [{ id: 'm', name: 'M', cjs: 'body' }] }
+        await write(db)
+        const original = await read()
+        const res = await sync(undefined, { 'x-db-parts': '1', 'if-none-match': original.etag! })
+        expect(res.status).toBe(200)
+        const projected = unpack(assembleDatabase(new Uint8Array(await res.arrayBuffer()), null, null).data.slice(magicHeader.length))
+        const key = projected.modules[0].cjs.__risuPart
+        expect(key).toHaveLength(64)
+        const part = () => fetch(base + '/api/db/parts', {
+            method: 'POST', headers: headers({ 'content-type': 'application/json' }), body: JSON.stringify({ keys: [key] }),
+        })
+        expect(await (await part()).json()).toEqual({ [key]: 'body' })
+        expect((await sync(undefined, { 'if-none-match': 'parts1:' + original.etag })).status).toBe(200)
+        const bad = await fetch(base + '/api/write', {
+            method: 'POST', headers: headers({ 'content-type': 'application/octet-stream' }), body: encodeRisuSaveLegacy(projected) as any,
+        })
+        expect(bad.status).toBe(409)
+        expect((await bad.json()).code).toBe('INCOMPLETE_DB')
+        const { calculateHash } = (await import('./utils.cjs')).default
+        const patch = await fetch(base + '/api/patch', {
+            method: 'POST', headers: headers({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ expectedHash: calculateHash(unpack(original.data.slice(magicHeader.length))).toString(16),
+                patch: [{ op: 'replace', path: '/modules', value: projected.modules }] }),
+        })
+        expect(patch.status).toBe(409)
+        expect((await patch.json()).code).toBe('INCOMPLETE_DB')
+        expect((await read()).data.equals(original.data)).toBe(true)
+        await write({ ...db, modules: [] })
+        expect((await part()).status).toBe(409)
     })
 
     it('needs a login', async () => {

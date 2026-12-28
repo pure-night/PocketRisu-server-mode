@@ -288,6 +288,8 @@ ReloadGUIPointer.subscribe(() => {
     resetScriptCache()
 })
 
+import { compactOwner } from './storage/dbParts.svelte'
+
 $effect.root(() => {
     selectedCharID.subscribe((v) => {
         selIdState.selId = v
@@ -308,7 +310,7 @@ $effect.root(() => {
         }
     })
     $effect(() => {
-        try { deepTouch(DBState.db.modules) } catch (e) {
+        try { deepTouch(DBState.db.modules?.map(m => compactOwner(m, true))) } catch (e) {
             console.warn('[ModuleUpdate] deepTouch(modules) failed:', e)
             return
         }

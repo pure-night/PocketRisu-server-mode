@@ -935,6 +935,7 @@ export class NodeStorage{
     private async syncDatabase(copy: DbCopyInfo | null, options?: { saveDeadline?: boolean }): Promise<Buffer | null> {
         const copyData = copy ? indexedDbCopy.data(copy).catch(() => null) : null
         const headers: Record<string, string> = { 'content-type': 'application/octet-stream' }
+        headers['x-db-parts'] = '1'
         if (copy) headers['if-none-match'] = copy.etag
         const hashes = copy?.hashes ?? new Uint8Array()
         const init: RequestInit = { method: 'POST', headers, body: hashes as BodyInit }
@@ -945,13 +946,15 @@ export class NodeStorage{
         if (da.status === 304 && copy) {
             const data = await copyData
             if (!data) return null
-            this._lastDbEtag = copy.etag
+            this._lastDbEtag = copy.etag.replace(/^parts1:/, '')
             return Buffer.from(data.buffer, data.byteOffset, data.byteLength)
         }
         if (da.status !== 200 || !etag) return null
         const body = new Uint8Array(await da.arrayBuffer())
         const { data, ...pieces } = assembleDatabase(body, copy, await copyData)
-        const info: DbCopyInfo = { etag, ...pieces, size: data.byteLength }
+        // An older build must never get a 304 for a projected copy.
+        const copyTag = da.headers.get('x-db-parts') === '1' ? 'parts1:' + etag : etag
+        const info: DbCopyInfo = { etag: copyTag, ...pieces, size: data.byteLength }
         setTimeout(() => {
             // The login may have been rejected since.
             if (!this.authChecked) return

@@ -5046,6 +5046,24 @@ async function getClientDatabase() {
 // The same database.bin /api/read serves, minus the pieces the client still
 // has from an earlier load. The body lists the hashes of those pieces; see
 // db-sync.cjs for the format.
+const dbParts = require('./db-parts.cjs');
+
+app.post('/api/db/parts', async (req, res, next) => {
+    if (!await checkBackupDownloadAuth(req, res)) return;
+    try {
+        const keys = req.body?.keys;
+        if (!Array.isArray(keys) || !keys.every(key => typeof key === 'string' && /^[a-f0-9]{64}$/.test(key))) {
+            return res.sendStatus(400);
+        }
+        res.setHeader('Cache-Control', 'no-store');
+        const parts = dbParts.readParts(await getClientDatabase() ?? {}, keys);
+        if (!parts) return res.sendStatus(409);
+        res.json(parts);
+    } catch (error) {
+        next(error);
+    }
+});
+
 app.post('/api/db/sync', async (req, res, next) => {
     if (!await checkAuth(req, res)) return;
     try {
@@ -5055,9 +5073,12 @@ app.post('/api/db/sync', async (req, res, next) => {
         dbEtag = computeDatabaseEtag(clientDb);
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('x-db-etag', dbEtag);
-        if (req.headers['if-none-match'] === dbEtag) return res.status(304).end();
+        const compact = req.headers['x-db-parts'] === '1' && !coreHost?.isCoreRequest(req)
+            && String(process.env.RISU_CORE_LAUNCH).toLowerCase() !== 'off';
+        if (compact) res.setHeader('x-db-parts', '1');
+        if (req.headers['if-none-match'] === (compact ? 'parts1:' + dbEtag : dbEtag)) return res.status(304).end();
         res.setHeader('Content-Type', 'application/octet-stream');
-        const value = Buffer.from(encodeRisuSaveLegacy(clientDb));
+        const value = Buffer.from(encodeRisuSaveLegacy(compact ? dbParts.projectDatabase(clientDb) : clientDb));
         res.send(encodeDbSync(value, Buffer.isBuffer(req.body) ? req.body : null));
     } catch (error) {
         logger.error('[DbSync] Failed to read database.bin', error);
@@ -5466,6 +5487,9 @@ app.post('/api/write', async (req, res, next) => {
                     if (!incomingDb || typeof incomingDb !== 'object' || Array.isArray(incomingDb)) {
                         res.status(400).send({ error: 'Invalid database payload' });
                         return;
+                    }
+                    if (dbParts.hasParts(incomingDb)) {
+                        return res.status(409).json({ code: 'INCOMPLETE_DB', currentEtag: dbEtag });
                     }
                     const archiveConflict = findArchiveConflicts(dbCache[DB_HEX_KEY], incomingDb, null);
                     if (archiveConflict) {
@@ -5899,6 +5923,9 @@ app.post('/api/patch', async (req, res, next) => {
             // assets. 409 so the client rebases; a full write with the same
             // shape is stopped at /api/write.
             if (decodedKey === 'database/database.bin') {
+                if (dbParts.hasParts(next)) {
+                    return res.status(409).json({ code: 'INCOMPLETE_DB', currentEtag: dbEtag });
+                }
                 const manifestLosses = findAssetManifestLossOwners(dbCache[filePath], next);
                 if (manifestLosses.length > 0) {
                     const sample = manifestLosses.slice(0, 5).map(l => `${l.kind}:${l.ownerId}`).join(', ');

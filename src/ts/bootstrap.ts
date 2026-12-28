@@ -1,3 +1,4 @@
+import { deferred, installParts, loadParts } from './storage/dbParts.svelte'
 import { migrateLegacyTrash } from "./characterArchive";
 import { changeFullscreen, checkNullish } from "./util"
 import { v4 as uuidv4 } from 'uuid';
@@ -72,6 +73,7 @@ export async function loadData() {
                     // setPatchSyncBaseline owns its defensive clone. Cloning at
                     // both call sites briefly held two full DB copies at boot.
                     setPatchSyncBaseline(decoded)
+                    installParts(decoded)
                     setDatabase(decoded)
                     // /api/read serves the chat-stripped blob — the same shape a
                     // full write sends — so its length is a first estimate of the
@@ -192,6 +194,8 @@ export async function loadData() {
                     const target = resolveActiveChat(db.characters, saved)
                     if (target && get(selectedCharID) === -1) {
                         target.char.chatPage = target.chatIdx
+                        const linked = new Set([...(target.char.modules ?? []), ...(target.char.chats[target.chatIdx].modules ?? [])])
+                        await loadParts(db.modules.filter(m => linked.has(m.id) || linked.has(m.namespace)))
                         changeChar(target.charIdx)
                     }
                 } else if (db.nodeOnlyRestoreLastChat) {
@@ -389,7 +393,7 @@ async function checkNewFormat(): Promise<void> {
     }
 
     db.modules = await Promise.all((db.modules ?? []).map(async (v) => {
-        if (v?.lorebook) {
+        if (v && !deferred(v, 'lorebook') && v.lorebook) {
             if (!Array.isArray(v.lorebook)) {
                 console.error('Critical: Invalid lorebook format detected in module');
                 console.error('Module data:', JSON.stringify(v, null, 2));

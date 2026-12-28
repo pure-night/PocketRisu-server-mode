@@ -13,6 +13,7 @@ import { isNodeServer } from "./platform";
 import { recordDbTransferSize } from "./transferSize";
 import { newSaveTiming, recordSaveSample, type SaveOutcome, type SaveTiming } from "./storage/saveMetrics";
 import { loadPlugins } from "./plugins/plugins.svelte";
+import { compactDatabase, compactOwner, installParts, hasDeferred } from './storage/dbParts.svelte'
 import { storePluginCode } from "./plugins/pluginCode";
 import { alertClear, alertConfirm, alertConfirmMulti, alertError, alertMd, alertNormalWait, alertSelect, alertTOS, alertWait, waitAlert, notifySuccess, notifyError, notifyInfo } from "./alert";
 import { hasher } from "./parser/parser.svelte";
@@ -1016,7 +1017,7 @@ export async function saveDb() {
             saveTimeoutExecute()
         })
         $effect(() => {
-            try { deepTouch(DBState.db.modules) } catch (e) {
+            try { deepTouch(DBState.db.modules?.map(m => compactOwner(m, true))) } catch (e) {
                 console.warn('[Save] deepTouch(modules) failed:', e)
                 return
             }
@@ -1316,7 +1317,7 @@ export async function saveDb() {
                 plugins: toSave.plugins || changeTracker.plugins,
             }, [...generating.keys(), ...changeTracker.character])
             const merged = mergeServerDbWithTrackedLocalChanges(
-                latestDb, db, toSave, safeStructuredClone, convertStubsToPlaceholders, syncedArchivedIds, syncedBaselineDb, normalizeJSON,
+                latestDb, compactDatabase(db, syncedBaselineDb), toSave, safeStructuredClone, convertStubsToPlaceholders, syncedArchivedIds, syncedBaselineDb, normalizeJSON,
                 changeTracker.chat,
             )
             return { ...merged, generatingSkippedKeys: merged.skippedArchivedCharIds.flatMap((chaId) => generating.get(chaId) ?? []) }
@@ -1364,6 +1365,7 @@ export async function saveDb() {
             throw error
         }
         const { mergedDb, skippedArchivedCharIds } = merged
+        installParts(mergedDb)
         const selectedChaId = getCurrentCharacter()?.chaId
         if (options?.suppressDirtyEffects) {
             applyingRemoteEvent = true
@@ -1456,7 +1458,8 @@ export async function saveDb() {
                 !ev.etagBefore ||
                 localEtag !== ev.etagBefore ||
                 ev.patch.some((op) => !op || typeof op !== 'object' || typeof op.path !== 'string' || op.path === '') ||
-                pluginsDiffer()
+                pluginsDiffer() ||
+                (ev.patch.some(op => op.path.startsWith('/modules')) && hasDeferred(DBState.db.modules))
             ) {
                 await rebaseFromRemoteEvent(ev.etag ?? null)
                 return
