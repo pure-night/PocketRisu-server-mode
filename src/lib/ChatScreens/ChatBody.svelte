@@ -1,3 +1,8 @@
+<script module lang="ts">
+    // The chat whose preview is on screen until its saved reply is drawn.
+    const previewedChat = { id: '' }
+</script>
+
 <script lang="ts">
     import isEqual from "lodash/isEqual"
     import { DBState } from 'src/ts/stores.svelte'
@@ -488,8 +493,18 @@
         if (lastParsed || role !== 'char' || idx < 0 || !serverChatDisplayActive()) return
         const char = getCurrentCharacter()
         const chat = char?.chats?.[char.chatPage]
-        if (!chat || (isStreaming && !chat.streamComplete) || !getMessageMeta(idx).isLatestCharMessage) return
-        return ParseMarkdown(msgDisplay, character, 'notrim', idx, getCbsCondition(), { lookup: async input => input })
+        if (!chat || !getMessageMeta(idx).isLatestCharMessage) return
+        // The reply was already on screen: its saved copy must not blink.
+        const shown = isStreaming || previewedChat.id === chat.id
+        if (isStreaming) previewedChat.id = chat.id
+        else {
+            const drawn = () => { if (previewedChat.id === chat.id) previewedChat.id = '' }
+            void markParsingResult.then(drawn, drawn)
+        }
+        if (isStreaming && !chat.streamComplete) return
+        const [text, cbs] = [msgDisplay, getCbsCondition()]
+        // Opening a chat, the core usually answers sooner: don't flash the undecorated text.
+        return Promise.resolve(shown ? undefined : sleep(500)).then(() => ParseMarkdown(text, character, 'notrim', idx, cbs, { lookup: async input => input }))
     }
 
     const finishImages = async () => {
