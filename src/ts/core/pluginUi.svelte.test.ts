@@ -760,7 +760,7 @@ test('a message lookup without a connection reports no picture, so the page draw
     fetchMock.mockImplementation(() => new Promise(() => {}))
     old.dispatchEvent(new Event('close'))
     const lookup = chatDisplayLookup('c', 0)!.lookup('answer')
-    await vi.advanceTimersByTimeAsync(5000)
+    await vi.advanceTimersByTimeAsync(3000)
     expect(await lookup).toBeNull()
     let plugins: string | undefined
     void displayViaCore('answer').then(text => { plugins = text })
@@ -774,7 +774,7 @@ test('a ticket request that is never answered is given up and asked again', asyn
     const fetchMock = vi.mocked(fetch)
     const asked = fetchMock.mock.calls.length
     fetchMock.mockImplementation(async () => Response.json({ ticket: 'test', enabled: true }))
-    await vi.advanceTimersByTimeAsync(20_000)
+    await vi.advanceTimersByTimeAsync(12_000)
     expect(fetchMock.mock.calls.length).toBe(asked + 1)
     expect(socket).not.toBe(old)
     socket.dispatchEvent(new Event('open'))
@@ -789,7 +789,7 @@ test('a socket that never opens is replaced', async () => {
     const stuck = socket
     expect(stuck).not.toBe(connected)
     stuck.readyState = 0
-    await vi.advanceTimersByTimeAsync(17_000)
+    await vi.advanceTimersByTimeAsync(13_000)
     expect(socket).not.toBe(stuck)
     expect(stuck.readyState).toBe(3)
     // Late news from the abandoned one changes nothing.

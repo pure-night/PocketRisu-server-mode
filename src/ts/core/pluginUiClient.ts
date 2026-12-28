@@ -22,10 +22,10 @@ import { alertConfirm, alertError, alertNormal } from 'src/ts/alert'
 const EVENT_TYPES = ['pointerdown', 'pointerup', 'pointercancel', 'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'] as const
 const RECONNECT_MS = 2000
 const DISPLAY_TIMEOUT_MS = 8000
-const CONNECT_WAIT_MS = 5000
+const CONNECT_WAIT_MS = 3000
 // A request sent just before the page froze or the network changed may never
 // be answered, so neither step of connecting waits longer than this.
-const CONNECT_STEP_MS = 15_000
+const CONNECT_STEP_MS = 10_000
 // The server sends something at least every 20 seconds.
 const SILENT_AFTER_MS = 45_000
 const SILENT_ON_RETURN_MS = 25_000
