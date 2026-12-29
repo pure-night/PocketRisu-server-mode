@@ -169,6 +169,21 @@ describe('POST /api/db/sync', () => {
         expect(changed.headers.get('x-db-etag')).toBe(second.etag)
     })
 
+    it('accepts a dropped field only from an exact removal or a writer with whole records', async () => {
+        const { incomplete, projectDatabase } = (await import('./db-parts.cjs')).default as any
+        const before = { characters: [], modules: [{ id: 'a', regex: [{ in: 'x' }] }, { id: 'b', regex: [{ in: 'y' }] }] }
+        const next = { ...before, modules: [{ id: 'a' }, before.modules[1]] }
+        const remove = (path: string) => ({ patch: [{ op: 'remove', path }] })
+        expect(incomplete(next, before)).toBe(true)
+        expect(incomplete(next, before, remove('/modules/1/regex'))).toBe(true)
+        expect(incomplete(next, before, remove('/modules/0/regex'))).toBe(false)
+        expect(incomplete(next, before, { wholeRecords: true })).toBe(false)
+        const whole = { wholeRecords: true }
+        expect(incomplete(projectDatabase(before), before, whole)).toBe(true)
+        expect(incomplete({ ...before, modules: undefined }, before, whole)).toBe(true)
+        expect(incomplete({ ...before, modules: [{ id: 'a', regex: null }] }, before, whole)).toBe(true)
+    })
+
     it('only projects negotiated sync, resolves exact parts and refuses to persist them', async () => {
         const db = { characters: [{ chaId: 'c1', chats: [], desc: 'text'.repeat(100) }], modules: [{ id: 'm', name: 'M', cjs: 'body' }] }
         await write(db)
@@ -224,6 +239,13 @@ describe('POST /api/db/sync', () => {
         expect(patch.status).toBe(409)
         expect((await patch.json()).code).toBe('INCOMPLETE_DB')
         expect((await read()).data.equals(original.data)).toBe(true)
+        const sendPatch = async (ops: unknown[]) => fetch(base + '/api/patch', {
+            method: 'POST', headers: headers({ 'content-type': 'application/json' }),
+            body: JSON.stringify({ expectedHash: calculateHash(unpack((await read()).data.slice(magicHeader.length))).toString(16), patch: ops }),
+        })
+        expect((await sendPatch([{ op: 'replace', path: '/modules/0', value: { id: 'm', name: 'M' } }])).status).toBe(409)
+        expect((await sendPatch([{ op: 'remove', path: '/modules/0/cjs' }])).status).toBe(200)
+        expect(unpack((await read()).data.slice(magicHeader.length)).modules).toEqual([{ id: 'm', name: 'M' }])
         await write({ ...db, modules: [{ id: 'another', name: 'M2', cjs: 'other body' }, ...db.modules] })
         expect(await (await part()).json()).toEqual({ [key]: 'body' })
         await stopServer()

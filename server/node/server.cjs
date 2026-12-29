@@ -5926,7 +5926,7 @@ app.post('/api/patch', async (req, res, next) => {
             // assets. 409 so the client rebases; a full write with the same
             // shape is stopped at /api/write.
             if (decodedKey === 'database/database.bin') {
-                if (dbParts.incomplete(next, dbCache[filePath])) {
+                if (dbParts.incomplete(next, dbCache[filePath], { patch, wholeRecords: !!coreHost?.isCoreRequest(req) })) {
                     return res.status(409).json({ code: 'INCOMPLETE_DB', currentEtag: dbEtag });
                 }
                 const manifestLosses = findAssetManifestLossOwners(dbCache[filePath], next);

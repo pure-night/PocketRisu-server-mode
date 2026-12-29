@@ -90,7 +90,10 @@ function readParts(db, keys) {
 
 // Also reject a list-only replacement which dropped the references themselves.
 // Clearing a body uses an explicit empty value. Deleting an owner is allowed.
-function incomplete(db, previous) {
+// A missing field is a real deletion when the patch removes exactly that field,
+// or when the writer always holds whole records (the core, for its plugins).
+function incomplete(db, previous, { patch, wholeRecords = false } = {}) {
+    const removed = new Set(patch?.filter(op => op?.op === 'remove').map(op => op.path));
     for (const kind of Object.keys(fields)) {
         const list = db[kind];
         if (list === previous?.[kind]) continue;
@@ -100,7 +103,7 @@ function incomplete(db, previous) {
         }
         const id = kind === 'characters' ? 'chaId' : 'id';
         const before = new Map((previous?.[kind] ?? []).map(row => [row?.[id], row]));
-        for (const row of list) {
+        for (const [index, row] of list.entries()) {
             if (!row || typeof row !== 'object' || Array.isArray(row)) return true;
             if (row.__risuPart !== undefined || row._stub === true || row._placeholder === true) return true;
             const old = row[id] && before.get(row[id]);
@@ -108,6 +111,7 @@ function incomplete(db, previous) {
                 if (row[key]?.__risuPart !== undefined) return true;
                 const prior = old?.[key];
                 if (!prior?.length) continue;
+                if (row[key] === undefined && (wholeRecords || removed.has(`/${kind}/${index}/${key}`))) continue;
                 // characterFormatUpdate migrates this field to the chat note.
                 if (key === 'postHistoryInstructions' && row[key] === null) continue;
                 const wrongType = Array.isArray(prior) ? !Array.isArray(row[key]) : typeof row[key] !== 'string';
