@@ -2,7 +2,7 @@ import { expect, test, vi } from 'vitest'
 import { mount, tick, unmount } from 'svelte'
 import { displayRecovered } from 'src/ts/core/pluginUiClient'
 import ChatBody from './ChatBody.svelte'
-import { noteScriptPress, takeScriptPress } from './scriptPress'
+import { followAfterPress, holdScrollAfterPress, releaseScrollHold } from './scriptPress'
 
 let drawn = '<b>regex</b>'
 let hold: Promise<void> | null = null
@@ -139,9 +139,9 @@ test('the saved copy of a previewed reply shows at once', async () => {
     }
 })
 
-test('a redraw keeps the drawn message until the new one is ready, but not another text', async () => {
+test('a redraw keeps the drawn message until the new one is ready', async () => {
     const target = document.createElement('div')
-    const shown = { text: '', html: '' }
+    const shown = { html: '' }
     const props = { character: 'c', msgDisplay: 'reply', role: 'char', idx: 0, shown,
         translated: false, translating: false, retranslate: false, modelShortName: '' }
     let release = () => {}
@@ -152,31 +152,54 @@ test('a redraw keeps the drawn message until the new one is ready, but not anoth
     hold = new Promise(resolve => { release = resolve })
     wait = new Promise(() => {})
     drawn = '<b>after</b>'
-    const second = mount(ChatBody, { target, props })
-    await settle()
-    expect(target.innerHTML).toContain('<b>before</b>')
-    release()
-    await settle()
-    expect(target.textContent).toBe('after')
-    await unmount(second)
-    hold = new Promise(resolve => { release = resolve })
-    const other = mount(ChatBody, { target, props: { ...props, msgDisplay: 'edited' } })
+    const second = mount(ChatBody, { target, props: { ...props, msgDisplay: 'rewritten' } })
     try {
         await settle()
-        expect(target.textContent).toBe('')
+        expect(target.innerHTML).toContain('<b>before</b>')
+        release()
+        await settle()
+        expect(target.textContent).toBe('after')
+        expect(shown.html).toBe('<b>after</b>')
     } finally {
         release()
         hold = null
         wait = undefined
-        await unmount(other)
+        await unmount(second)
     }
 })
 
-test('only the first message after a press in that chat takes the press', () => {
-    noteScriptPress('a')
-    expect(takeScriptPress('b')).toBe(false)
-    expect(takeScriptPress('a')).toBe(true)
-    expect(takeScriptPress('a')).toBe(false)
-    noteScriptPress(undefined)
-    expect(takeScriptPress(null)).toBe(false)
+test('a press keeps the page in place until the user moves it, and follows a message the script wrote', () => {
+    let resized = () => {}
+    vi.stubGlobal('ResizeObserver', class { constructor(run: () => void) { resized = run } observe() {} disconnect() { resized = () => {} } })
+    const screen = document.createElement('div')
+    screen.className = 'default-chat-screen'
+    screen.innerHTML = '<div><p></p><button></button></div>'
+    document.body.append(screen)
+    screen.scrollTo = ((o: { top: number }) => { screen.scrollTop = o.top }) as any
+    const button = screen.querySelector('button')!, message = screen.querySelector('p')!
+    try {
+        screen.scrollTop = -60
+        holdScrollAfterPress('a', button)
+        expect(screen.style.overflowAnchor).toBe('none')
+        screen.scrollTop = -900
+        resized()
+        expect(screen.scrollTop).toBe(-60)
+
+        followAfterPress('b', message)
+        expect(screen.scrollTop).toBe(-60)
+        message.getBoundingClientRect = () => ({ top: 500 }) as DOMRect
+        followAfterPress('a', message)
+        expect(screen.scrollTop).toBe(0)
+
+        screen.dispatchEvent(new Event('wheel'))
+        screen.scrollTop = -300
+        screen.dispatchEvent(new Event('scroll'))
+        resized()
+        expect(screen.scrollTop).toBe(-300)
+        expect(screen.style.overflowAnchor).toBe('')
+    } finally {
+        releaseScrollHold()
+        screen.remove()
+        vi.unstubAllGlobals()
+    }
 })

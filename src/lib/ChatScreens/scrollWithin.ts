@@ -2,11 +2,14 @@
 // bloated (e.g. by sidebar layout leakage) it gets scrolled too, pushing
 // the viewport off body and revealing gray space below. Use this helper
 // to scroll only the given container instead of climbing to the root.
+import { releaseScrollHold } from './scriptPress'
+
 export function scrollWithinContainer(
     el: HTMLElement,
     container: HTMLElement,
     options: { block: 'start' | 'end'; behavior: ScrollBehavior }
 ) {
+    releaseScrollHold()
     const elRect = el.getBoundingClientRect()
     const containerRect = container.getBoundingClientRect()
     const offset = options.block === 'start'

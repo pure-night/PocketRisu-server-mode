@@ -1,17 +1,56 @@
-// A script button (risu-btn / risu-trigger) can add the user's message. The
-// message list then moves to it, wherever the page was scrolled.
-const WAIT_MS = 60_000 // the script may ask something first
+// A script button (risu-btn / risu-trigger) can add or rewrite messages and
+// change variables, which redraws the chat. Messages shrink and grow while they
+// are drawn again and the browser then moves the page. From the press on, keep
+// the page where it was, or at the user's message if the script wrote one.
+const HOLD_MS = 30_000
 
-let pressed = { chatId: '', at: 0 }
+let hold: { chatId: string, follow: (element: HTMLElement) => void, release: () => void } | null = null
 
-export function noteScriptPress(chatId: string | undefined) {
-    pressed = { chatId: chatId ?? '', at: Date.now() }
+export function holdScrollAfterPress(chatId: string | undefined, button: Element) {
+    hold?.release()
+    const screen = button.closest<HTMLElement>('.default-chat-screen')
+    if (!chatId || !screen) return
+    // Distance from the bottom: the screen is a reversed column.
+    let wanted = () => pressedAt
+    const pressedAt = screen.scrollTop
+    const anchor = screen.style.overflowAnchor
+    screen.style.overflowAnchor = 'none'
+
+    const apply = () => {
+        const top = wanted()
+        if (Math.abs(screen.scrollTop - top) > 1) screen.scrollTo({ top, behavior: 'instant' })
+    }
+    const sizes = new ResizeObserver(apply)
+    for (const child of screen.children) sizes.observe(child)
+    screen.addEventListener('scroll', apply)
+    const gestures = ['pointerdown', 'touchstart', 'wheel', 'keydown'] as const
+    const release = () => {
+        clearTimeout(timer)
+        sizes.disconnect()
+        screen.removeEventListener('scroll', apply)
+        for (const name of gestures) screen.removeEventListener(name, release)
+        screen.style.overflowAnchor = anchor
+        if (hold === current) hold = null
+    }
+    for (const name of gestures) screen.addEventListener(name, release, { passive: true })
+    const timer = setTimeout(release, HOLD_MS)
+    const current = hold = {
+        chatId, release,
+        follow: (element: HTMLElement) => {
+            wanted = () => element.isConnected
+                ? Math.min(0, screen.scrollTop + element.getBoundingClientRect().top - screen.getBoundingClientRect().top)
+                : 0
+            apply()
+        },
+    }
 }
 
-/** True once for the first message added to this chat after a press. */
-export function takeScriptPress(chatId: string | null) {
-    if (!chatId || pressed.chatId !== chatId) return false
-    const recent = Date.now() - pressed.at < WAIT_MS
-    pressed = { chatId: '', at: 0 }
-    return recent
+/** The script wrote the user's message: move to it. */
+export function followAfterPress(chatId: string | null, element: HTMLElement | null | undefined) {
+    if (hold && element && hold.chatId === chatId) hold.follow(element)
+}
+
+/** Something else decides the position now. */
+export function releaseScrollHold() {
+    hold?.release()
 }

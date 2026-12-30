@@ -1,6 +1,6 @@
 <script lang="ts">
     import type { character, Message, StreamingDisplayOptimizationMode } from 'src/ts/storage/database.svelte';
-    import { mount, onDestroy, tick, unmount } from 'svelte';
+    import { mount, onDestroy, unmount } from 'svelte';
     import Chat from './Chat.svelte';
     import { getCharImage } from 'src/ts/characters';
     import { createSimpleCharacter, DBState, selectedCharID, ReloadChatPointer } from 'src/ts/stores.svelte';
@@ -8,7 +8,7 @@
     import { serverChatDisplayActive } from 'src/ts/core/pluginUiClient';
     import { get } from 'svelte/store';
     import { scrollWithinContainer } from './scrollWithin';
-    import { takeScriptPress } from './scriptPress';
+    import { followAfterPress, releaseScrollHold } from './scriptPress';
     
     const getCurrentChatRoomId = () => {
         const charId = get(selectedCharID);
@@ -67,6 +67,9 @@
     // update (its {{getvar}} etc. then stay stale until a reload).
     const pendingMounts: Map<number, { target: HTMLElement, props: Record<string, any> }> = new Map();
     let mountQueued = false;
+    // What each message last showed. A rewritten message is mounted anew and
+    // starts from it instead of a blank.
+    const shownBodies: Map<number, { id: string, html: string }> = new Map();
     function flushPendingMounts(){
         mountQueued = false;
         const jobs = [...pendingMounts];
@@ -165,6 +168,11 @@
             const currentHash = hashCode(hashd);
             currentHashes.add(currentHash);
             if(!hashes.has(currentHash)){
+                let shownBody = shownBodies.get(i);
+                if(!shownBody?.id || isStreaming || shownBody.id !== message.chatId){
+                    shownBody = { id: isStreaming ? '' : message.chatId ?? '', html: '' };
+                    shownBodies.set(i, shownBody);
+                }
                 const b = document.createElement('div');
                 b.setAttribute('x-hashed', currentHash.toString());
                 b.classList.add('chat-message-container');
@@ -190,6 +198,7 @@
                         isOptimizedStreamingMessage: activeStreamingMessage,
                         streamingOptimizationMode: performanceMode,
                         rawStreamingText: message.data,
+                        shownBody,
                     },
                 })
                 const nextElement = nextHash === 0 ? null : chatBody.querySelector(`[x-hashed="${nextHash}"]`);
@@ -239,6 +248,9 @@
         });
 
         hashes = currentHashes;
+        for(const i of shownBodies.keys()){
+            if(i > loadStart || i < loadEnd) shownBodies.delete(i);
+        }
         if(pendingMounts.size && !mountQueued){
             mountQueued = true;
             queueMicrotask(flushPendingMounts);
@@ -280,6 +292,7 @@
     }
 
     let previousLength = 0;
+    let previousLast = '';
     let previousChatRoomId: string | null = null;
 
     $effect(() => {
@@ -293,9 +306,7 @@
         // Only auto-scroll if it's the same chat and new messages were added
         if(isSameChat && messages.length > previousLength){
             const lastMsg = messages[messages.length - 1];
-            if(lastMsg?.role === 'user' && takeScriptPress(currentChatRoomId)){
-                void tick().then(() => requestAnimationFrame(scrollLatestIntoChatScreen));
-            }
+            if(lastMsg?.role === 'char') releaseScrollHold();
             if(lastMsg && lastMsg.role === 'char' && DBState.db.autoScrollToNewMessage){
                 if(wasAtBottom || DBState.db.alwaysScrollToNewMessage){
                     setTimeout(() => {
@@ -306,6 +317,12 @@
                 }
             }
         }
+        const last = messages[messages.length - 1];
+        const lastKey = last?.role === 'user' ? `${messages.length}|${last.data}` : '';
+        if(isSameChat && lastKey && lastKey !== previousLast){
+            followAfterPress(currentChatRoomId, chatBody?.firstElementChild as HTMLElement | null);
+        }
+        previousLast = lastKey;
         previousLength = messages.length;
         previousChatRoomId = currentChatRoomId;
     })

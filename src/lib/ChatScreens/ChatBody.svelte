@@ -43,9 +43,9 @@
         modelShortName: string
         renderRawStreaming?: boolean
         rawStreamingText?: string
-        /** What the previous copy of this body showed. A redraw starts from it:
-         *  a blank body would shrink the chat and move the scroll position. */
-        shown?: { text: string, html: string }
+        /** What the previous copy of this message showed. A redraw starts from
+         *  it: a blank body would shrink the chat and move the scroll position. */
+        shown?: { html: string }
     }
 
     let {
@@ -67,7 +67,7 @@
     }: Props =  $props()
 
     // svelte-ignore non_reactive_update
-    let lastParsed = untrack(() => shown && shown.html && shown.text === msgDisplay ? shown.html : '')
+    let lastParsed = untrack(() => isStreaming ? '' : shown?.html ?? '')
     let lastCharArg:string|simpleCharacterArgument = null
     let lastChatId = -10
     let deferredServerAutoTranslate = false
@@ -387,8 +387,7 @@
             //since trimMarkdown is fast, we don't need to cache it
             if(hasRenderableResult(lastParsedQueue)){
                 lastParsed = lastParsedQueue
-                if(shown && lastParsed !== translationLoadingHTML){
-                    shown.text = data
+                if(shown && !isStreaming && lastParsed !== translationLoadingHTML){
                     shown.html = lastParsed
                 }
             }
