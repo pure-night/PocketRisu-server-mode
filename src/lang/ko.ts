@@ -2236,6 +2236,9 @@ export const languageKorean = {
   remoteAccess: "원격 접속",
   remoteAccessDesc:
     "원격 접속 링크를 사용하여 다른 기기에서 이 포켓리스 서버에 접속할 수 있습니다.",
+  remoteAccessQuickTunnelOff:
+    "Quick Tunnel은 SSE를 지원하지 않아 비활성화되었습니다. 아래 가이드에 안내된 방법으로 접속해 주세요.",
+  remoteAccessGuide: "원격 접속 가이드",
   remoteAccessOpen: "원격 접속 열기",
   remoteAccessClose: "원격 접속 닫기",
   remoteAccessCloseConfirm: "원격 접속을 닫을까요? 링크가 만료됩니다.",

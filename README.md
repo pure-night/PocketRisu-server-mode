@@ -29,7 +29,7 @@ It was built from PocketRisu keeping four things:
 ## Cautions
 
 - There may still be many bugs.
-- Quick Tunnel (Settings > Remote Access > "Open Remote Access") is not recommended for remote access. Use one of the methods in the [remote access guide](docs/en/remote.md).
+- Quick Tunnel (Settings > Remote Access > "Open Remote Access") is disabled because it does not support SSE. Use one of the methods in the [remote access guide](docs/en/remote.md).
 - Plugin v2 is not recommended.
 - Real-time games among plugins are not recommended. They may not work properly.
 - Termux (Android) is not supported.

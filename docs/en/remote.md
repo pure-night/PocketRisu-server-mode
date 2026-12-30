@@ -10,7 +10,7 @@ There are three ways to access PocketRisu Server Mode running on your PC from an
 - [2. Reverse proxy](#2-reverse-proxy) — nginx, Nginx Proxy Manager, etc. For your own domain.
 - [3. Cloudflare Tunnel](#3-cloudflare-tunnel) — Named tunnel on a Cloudflare account. For your own domain without opening ports.
 
-> Quick Tunnel (Settings > Remote Access > "Open Remote Access") is not recommended.
+> Quick Tunnel (Settings > Remote Access > "Open Remote Access") is disabled because it does not support SSE.
 
 
 ---

@@ -39,7 +39,7 @@ If there is no Chromium, Chrome, or Edge, Google's Chrome Headless Shell is down
 
 ## Remote access
 
-Use Tailscale, a reverse proxy, or a Cloudflare named tunnel. Quick Tunnel is not recommended. See the [remote access guide](remote.md).
+Use Tailscale, a reverse proxy, or a Cloudflare named tunnel. Quick Tunnel is disabled because it does not support SSE. See the [remote access guide](remote.md).
 
 
 ## Differences from PocketRisu

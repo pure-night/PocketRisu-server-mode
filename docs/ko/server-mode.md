@@ -39,7 +39,7 @@ Chromium, Chrome, Edge가 없으면 Google의 Chrome Headless Shell을 설치 �
 
 ## 원격 접속
 
-Tailscale, 리버스 프록시 또는 Cloudflare의 이름 있는 터널로 접속합니다. Quick Tunnel은 권장하지 않습니다. [원격 접속 가이드](remote.md)를 참고하세요.
+Tailscale, 리버스 프록시 또는 Cloudflare의 이름 있는 터널로 접속합니다. Quick Tunnel은 SSE를 지원하지 않아 비활성화되었습니다. [원격 접속 가이드](remote.md)를 참고하세요.
 
 
 ## 원본 PocketRisu와 다른 점

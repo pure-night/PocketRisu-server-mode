@@ -10,7 +10,7 @@ PC에서 실행 중인 PocketRisu 서버 모드에 다른 기기(스마트폰, �
 - [2. 리버스 프록시](#2-리버스-프록시) — nginx, Nginx Proxy Manager 등. 내 도메인으로 접속할 때.
 - [3. Cloudflare 터널](#3-cloudflare-터널) — Cloudflare 계정으로 만드는 이름 있는 터널. 포트를 열지 않고 내 도메인으로 접속할 때.
 
-> Quick Tunnel(설정 > 원격 접속 > "원격 접속 열기")은 권장하지 않습니다.
+> Quick Tunnel(설정 > 원격 접속 > "원격 접속 열기")은 SSE를 지원하지 않아 비활성화되었습니다.
 
 
 ---

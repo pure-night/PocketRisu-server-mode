@@ -2066,6 +2066,8 @@ export const languageEnglish = {
     // Remote Access (Cloudflare Quick Tunnel)
     remoteAccess: "Remote Access",
     remoteAccessDesc: "Use a remote access link to connect to this PocketRisu server from another device.",
+    remoteAccessQuickTunnelOff: "Quick Tunnel is disabled because it does not support SSE. Please connect using one of the methods in the guide below.",
+    remoteAccessGuide: "Remote Access Guide",
     remoteAccessOpen: "Open Remote Access",
     remoteAccessClose: "Close Remote Access",
     remoteAccessCloseConfirm: "Close remote access? The link will expire.",
