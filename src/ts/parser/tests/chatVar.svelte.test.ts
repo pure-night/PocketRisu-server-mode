@@ -3,6 +3,7 @@ import { writable } from 'svelte/store'
 import { beforeEach, expect, test, vi } from 'vitest'
 import { DBState } from '../../stores.svelte'
 import { getChatVar, getChatVarOf, getGlobalChatVar, setChatVar, setChatVarOf } from '../chatVar.svelte'
+import { toggleSource } from '../toggleSource'
 import { resetChatVariables } from './cbs/lib'
 
 //#region module mocks
@@ -145,4 +146,27 @@ test('returns "null" for undefined variables', () => {
       expect(getGlobalChatVar(`toggle_${key}`)).toBe('null')
     })
   )
+})
+
+test('a switch or select nobody touched reads as 0, a text toggle and an unknown one as null', () => {
+  const db = DBState.db as any
+  db.customPromptTemplateToggle = 'switch=Switch\npick=Pick=select=a,b\nname=Name=text\nlong=Long=textarea\nbox=Box=group\nin=Inside\nbox=Box=groupEnd'
+  toggleSource.modules = () => '\nmod=From a module\n'
+  db.characters[0].customModuleToggle = 'chara=From a character'
+  try {
+    for (const key of ['switch', 'pick', 'in', 'mod', 'chara']) expect(getGlobalChatVar(`toggle_${key}`), key).toBe('0')
+    for (const key of ['name', 'long', 'box', 'unknown']) expect(getGlobalChatVar(`toggle_${key}`), key).toBe('null')
+    // Same name outside the toggles, and values that were set.
+    expect(getGlobalChatVar('switch')).toBe('null')
+    db.globalChatVariables['toggle_switch'] = '1'
+    expect(getGlobalChatVar('toggle_switch')).toBe('1')
+    expect(Object.keys(db.globalChatVariables)).toEqual(['toggle_switch'])
+    // A module that was taken off no longer defines its toggles.
+    toggleSource.modules = () => ''
+    expect(getGlobalChatVar('toggle_mod')).toBe('null')
+  } finally {
+    toggleSource.modules = () => ''
+    delete db.customPromptTemplateToggle
+    delete db.characters[0].customModuleToggle
+  }
 })

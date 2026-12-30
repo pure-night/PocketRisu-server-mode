@@ -5,6 +5,7 @@ import { getCurrentCharacter, getCurrentChat, getDatabase, setCurrentCharacter, 
 import { AppendableBuffer, downloadFile, forageStorage, loadAssetManifestItems, LocalWriter, readImage, saveAsset, VirtualWriter } from "../globalApi.svelte"
 import { checkPersonaBinded, selectFileByDom, sleep } from "../util"
 import { v4 } from "uuid"
+import { toggleSource } from "../parser/toggleSource"
 import { convertExternalLorebook } from "./lorebook.svelte"
 import { compressImage } from '../media'
 import type { AssetManifestDescriptor } from '../storage/nodeStorage'
@@ -597,6 +598,7 @@ export function getModuleToggles() {
     }
     return costomModuleToggles
 }
+toggleSource.modules = getModuleToggles
 
 export function getModuleMcps() {
     const modules = getModules()

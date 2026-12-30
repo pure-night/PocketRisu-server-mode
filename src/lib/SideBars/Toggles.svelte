@@ -245,7 +245,7 @@
                     onCheckedChange={(checked) => {
                         const fullKey = `toggle_${toggle.key}`
                         // Turning off a switch the pin holds unset returns it
-                        // to unset, not '0' (CBS reads them differently).
+                        // to unset, not '0'.
                         const pin = isPinned ? currentChat?.savedToggleValues : undefined
                         if (!checked && pin && pin[fullKey] === undefined) {
                             delete DBState.db.globalChatVariables[fullKey]

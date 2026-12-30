@@ -999,7 +999,7 @@ export function getToggleKeys(db:Database = getDatabase(), char:character = getC
 
 // For comparing only: a select bound to an unset value writes its first
 // option ('0') as soon as it renders, so unset cannot be told apart from '0'
-// there. Never written back — CBS reads unset as 'null', not '0'.
+// there. Never written back.
 export function getToggleUnsetValues(template:string):Record<string, string>{
     const values:Record<string, string> = {}
     for(const toggle of parseToggleSyntax(template)){

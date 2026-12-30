@@ -1,7 +1,8 @@
 import { get } from 'svelte/store'
 import { DBState, selectedCharID } from '../stores.svelte'
 import type { Chat } from '../storage/database.svelte'
-import { parseKeyValue } from '../util'
+import { parseKeyValue, parseToggleSyntax } from '../util'
+import { toggleSource } from './toggleSource'
 
 export function getChatVar(key:string): string {
     const selectedChar = get(selectedCharID)
@@ -47,6 +48,25 @@ export function setChatVarOf(chat:Chat, key:string, value:string): boolean {
     return true
 }
 
+let zeroTemplate = ''
+let zeroKeys = new Set<string>()
+
+/** Whether this is a switch or select on screen, which looks off (or shows its
+ *  first option) until it is touched. Text toggles are not. */
+function isOffWhenUntouched(key:string): boolean {
+    const char = DBState.db.characters?.[get(selectedCharID)] as { customModuleToggle?: string } | undefined
+    const template = `${DBState.db.customPromptTemplateToggle ?? ''}\n${toggleSource.modules()}\n${char?.customModuleToggle ?? ''}`
+    if(template !== zeroTemplate){
+        zeroKeys = new Set(parseToggleSyntax(template)
+            .filter((toggle) => toggle.key && (toggle.type === undefined || toggle.type === 'select'))
+            .map((toggle) => `toggle_${toggle.key}`))
+        zeroTemplate = template
+    }
+    return zeroKeys.has(key)
+}
+
 export function getGlobalChatVar(key:string): string {
-    return DBState.db.globalChatVariables[key] ?? 'null'
+    const value = DBState.db.globalChatVariables[key]
+    if(value !== undefined && value !== null) return value
+    return key.startsWith('toggle_') && isOffWhenUntouched(key) ? '0' : 'null'
 }
