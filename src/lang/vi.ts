@@ -1448,7 +1448,7 @@ export const languageVietnamese = {
     remoteAccessTermuxWarning: "Cloudflare Quick Tunnel không hoạt động trên Termux. Hãy sử dụng Tailscale hoặc công cụ truy cập từ xa khác.",
 
     httpInsecureWarningTitle: "Đang kết nối qua HTTP",
-    httpInsecureWarningBody: "Một số tính năng như plugin có thể không hoạt động. Hãy dùng tính năng Truy cập từ xa để có kết nối HTTPS.",
+    httpInsecureWarningBody: "Một số tính năng như plugin có thể không hoạt động. Hãy kết nối qua HTTPS. Xem cách thực hiện trong hướng dẫn truy cập từ xa.",
     httpInsecureOpenRemoteAccess: "Mở cài đặt",
 
     selectBotHint: "Chọn một bot để bắt đầu trò chuyện",

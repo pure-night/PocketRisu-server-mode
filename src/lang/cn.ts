@@ -1448,7 +1448,7 @@ export const languageChinese = {
     remoteAccessTermuxWarning: "Cloudflare Quick Tunnel 在 Termux 上无法使用。请改用 Tailscale 或其他远程访问工具。",
 
     httpInsecureWarningTitle: "通过 HTTP 连接",
-    httpInsecureWarningBody: "插件等部分功能可能无法使用。请使用远程访问功能以建立 HTTPS 连接。",
+    httpInsecureWarningBody: "插件等部分功能可能无法使用。请通过 HTTPS 连接。方法请参阅远程访问指南。",
     httpInsecureOpenRemoteAccess: "打开设置",
 
     selectBotHint: "选择一个机器人开始聊天",

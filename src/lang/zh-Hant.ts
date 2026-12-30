@@ -1950,7 +1950,7 @@ export const languageChineseTraditional = {
 
     // 不安全（HTTP）連線警告
     "httpInsecureWarningTitle": "目前使用 HTTP 連線",
-    "httpInsecureWarningBody": "外掛等部分功能可能無法運作。請使用「遠端存取」功能建立 HTTPS 連線",
+    "httpInsecureWarningBody": "外掛等部分功能可能無法運作。請透過 HTTPS 連線。方法請參閱遠端存取指南。",
     "httpInsecureOpenRemoteAccess": "開啟設定",
     "transferSizeWarningTitle": "傳輸資料大小超過建議上限",
     "transferSizeWarningBody": "目前約為 {{size}}；透過遠端存取儲存時可能失敗。停用不再使用的角色可減少傳輸資料大小",

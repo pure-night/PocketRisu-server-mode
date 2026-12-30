@@ -1448,7 +1448,7 @@ export const languageGerman = {
     remoteAccessTermuxWarning: "Cloudflare Quick Tunnel funktioniert auf Termux nicht. Verwenden Sie stattdessen Tailscale oder ein anderes Tool für den Fernzugriff.",
 
     httpInsecureWarningTitle: "Über HTTP verbunden",
-    httpInsecureWarningBody: "Einige Funktionen wie Plugins funktionieren möglicherweise nicht. Verwenden Sie den Fernzugriff für eine HTTPS-Verbindung.",
+    httpInsecureWarningBody: "Einige Funktionen wie Plugins funktionieren möglicherweise nicht. Bitte verbinden Sie sich über HTTPS. Eine Anleitung finden Sie im Leitfaden zum Fernzugriff.",
     httpInsecureOpenRemoteAccess: "Einstellungen öffnen",
 
     selectBotHint: "Wählen Sie einen Bot zum Chatten",
