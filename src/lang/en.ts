@@ -2085,7 +2085,7 @@ export const languageEnglish = {
 
     // Insecure (HTTP) connection warning
     httpInsecureWarningTitle: "Connected over HTTP",
-    httpInsecureWarningBody: "Some features such as plugins may not work. Use the Remote Access feature for an HTTPS connection.",
+    httpInsecureWarningBody: "Some features such as plugins may not work. Please connect over HTTPS. See the Remote Access Guide for how.",
     httpInsecureOpenRemoteAccess: "Open settings",
     transferSizeWarningTitle: "Transfer data size exceeds the recommended limit",
     transferSizeWarningBody: "Currently about {{size}}; saving may fail over remote access. Deactivating characters you no longer use reduces the transfer data size.",

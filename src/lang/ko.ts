@@ -2260,7 +2260,7 @@ export const languageKorean = {
   // 비보안(HTTP) 접속 안내
   httpInsecureWarningTitle: "HTTP로 접속 중",
   httpInsecureWarningBody:
-    "플러그인 등 일부 기능이 동작하지 않을 수 있습니다. 원격 접속 기능을 사용하면 HTTPS로 연결할 수 있습니다.",
+    "플러그인 등 일부 기능이 동작하지 않을 수 있습니다. HTTPS로 접속해 주세요. 방법은 원격 접속 가이드에 있습니다.",
   httpInsecureOpenRemoteAccess: "설정 열기",
   transferSizeWarningTitle: "전송 데이터 용량이 권장 크기를 넘었습니다",
   transferSizeWarningBody:
