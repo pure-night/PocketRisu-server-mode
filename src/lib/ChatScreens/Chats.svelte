@@ -1,6 +1,6 @@
 <script lang="ts">
     import type { character, Message, StreamingDisplayOptimizationMode } from 'src/ts/storage/database.svelte';
-    import { mount, onDestroy, unmount } from 'svelte';
+    import { mount, onDestroy, tick, unmount } from 'svelte';
     import Chat from './Chat.svelte';
     import { getCharImage } from 'src/ts/characters';
     import { createSimpleCharacter, DBState, selectedCharID, ReloadChatPointer } from 'src/ts/stores.svelte';
@@ -8,6 +8,7 @@
     import { serverChatDisplayActive } from 'src/ts/core/pluginUiClient';
     import { get } from 'svelte/store';
     import { scrollWithinContainer } from './scrollWithin';
+    import { takeScriptPress } from './scriptPress';
     
     const getCurrentChatRoomId = () => {
         const charId = get(selectedCharID);
@@ -292,6 +293,9 @@
         // Only auto-scroll if it's the same chat and new messages were added
         if(isSameChat && messages.length > previousLength){
             const lastMsg = messages[messages.length - 1];
+            if(lastMsg?.role === 'user' && takeScriptPress(currentChatRoomId)){
+                void tick().then(() => requestAnimationFrame(scrollLatestIntoChatScreen));
+            }
             if(lastMsg && lastMsg.role === 'char' && DBState.db.autoScrollToNewMessage){
                 if(wasAtBottom || DBState.db.alwaysScrollToNewMessage){
                     setTimeout(() => {

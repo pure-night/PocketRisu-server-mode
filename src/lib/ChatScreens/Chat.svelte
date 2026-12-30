@@ -11,6 +11,7 @@
     import { runTrigger } from 'src/ts/process/triggers'
     import { useServerTriggers, sendTrigger, type CoreTriggerRequest } from 'src/ts/core/coreClient'
     import { chatDisplayLookup } from 'src/ts/core/pluginUiClient'
+    import { noteScriptPress } from './scriptPress'
     import { sayTTS } from "src/ts/process/tts"
     import { DBState, ReloadChatPointer, CurrentTriggerIdStore, popupStore } from 'src/ts/stores.svelte'
 
@@ -43,6 +44,8 @@
     let editTranslationKey: string | null = null
     let chatBodyRevision = $state(0)
     let bodyRoot:HTMLElement|null = $state(null)
+    // What the body last showed, kept across the {#key} below.
+    const shownBody = { text: '', html: '' }
 
     // A chat image that fails to load (often one that has not reached this
     // page yet) is loaded again at once, twice more a little later, and then
@@ -392,6 +395,7 @@
         const triggerId = origin.getAttribute('risu-id')
         const btnEvent = origin.getAttribute('risu-btn')
         const triggerOrigin = getTriggerOrigin(currentChar)
+        if (triggerName || btnEvent) noteScriptPress(triggerOrigin.chat?.id)
 
         if (useServerTriggers() && (triggerName || btnEvent)) {
             await runTriggerOnServer(currentChar.chaId, triggerOrigin.chat?.id, triggerName ?
@@ -660,6 +664,7 @@
                     {msgDisplay}
                     {name}
                     {bodyRoot}
+                    shown={shownBody}
                     renderRevision={chatBodyRevision}
                     {isStreaming}
                     modelShortName={

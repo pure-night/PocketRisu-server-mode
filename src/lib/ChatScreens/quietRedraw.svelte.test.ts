@@ -2,6 +2,7 @@ import { expect, test, vi } from 'vitest'
 import { mount, tick, unmount } from 'svelte'
 import { displayRecovered } from 'src/ts/core/pluginUiClient'
 import ChatBody from './ChatBody.svelte'
+import { noteScriptPress, takeScriptPress } from './scriptPress'
 
 let drawn = '<b>regex</b>'
 let hold: Promise<void> | null = null
@@ -136,4 +137,46 @@ test('the saved copy of a previewed reply shows at once', async () => {
         wait = undefined
         await unmount(saved)
     }
+})
+
+test('a redraw keeps the drawn message until the new one is ready, but not another text', async () => {
+    const target = document.createElement('div')
+    const shown = { text: '', html: '' }
+    const props = { character: 'c', msgDisplay: 'reply', role: 'char', idx: 0, shown,
+        translated: false, translating: false, retranslate: false, modelShortName: '' }
+    let release = () => {}
+    drawn = '<b>before</b>'
+    const first = mount(ChatBody, { target, props })
+    await settle()
+    await unmount(first)
+    hold = new Promise(resolve => { release = resolve })
+    wait = new Promise(() => {})
+    drawn = '<b>after</b>'
+    const second = mount(ChatBody, { target, props })
+    await settle()
+    expect(target.innerHTML).toContain('<b>before</b>')
+    release()
+    await settle()
+    expect(target.textContent).toBe('after')
+    await unmount(second)
+    hold = new Promise(resolve => { release = resolve })
+    const other = mount(ChatBody, { target, props: { ...props, msgDisplay: 'edited' } })
+    try {
+        await settle()
+        expect(target.textContent).toBe('')
+    } finally {
+        release()
+        hold = null
+        wait = undefined
+        await unmount(other)
+    }
+})
+
+test('only the first message after a press in that chat takes the press', () => {
+    noteScriptPress('a')
+    expect(takeScriptPress('b')).toBe(false)
+    expect(takeScriptPress('a')).toBe(true)
+    expect(takeScriptPress('a')).toBe(false)
+    noteScriptPress(undefined)
+    expect(takeScriptPress(null)).toBe(false)
 })
