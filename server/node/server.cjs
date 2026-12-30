@@ -3079,7 +3079,7 @@ async function runProxyStreamJob(job, arg) {
     const bodyBuffer = arg.bodyBase64 ? Buffer.from(arg.bodyBase64, 'base64') : undefined;
 
     try {
-        const upstreamResponse = await requestLocalTargetStream(targetUrl, {
+        const upstreamResponse = await requestLocalTargetStream(await resolveLocalTarget(targetUrl), {
             method: arg.method,
             headers,
             bodyBuffer,
@@ -4072,7 +4072,7 @@ const reverseProxyFunc = async (req, res, next) => {
             }
         }
         // make request to original server
-        originalResponse = await fetch(urlParam, {
+        originalResponse = await fetch(await resolveLocalTarget(urlParam), {
             method: req.method,
             headers: header,
             body: requestBody,
@@ -4202,7 +4202,7 @@ const reverseProxyFunc_get = async (req, res, next) => {
         header['x-forwarded-for'] = req.ip
     }
         // make request to original server
-        originalResponse = await fetch(urlParam, {
+        originalResponse = await fetch(await resolveLocalTarget(urlParam), {
             method: 'GET',
             headers: header,
             signal: idle.signal
@@ -4535,6 +4535,7 @@ app.delete('/proxy-stream-jobs/:jobId', async (req, res, next) => {
 // that disconnects mid-generation can recover the response. All logic lives
 // in model-jobs.cjs; registers /api/model-jobs* with /proxy2-level auth.
 const { createModelJobs } = require('./model-jobs.cjs');
+const { resolveLocalTarget } = require('./local-address.cjs');
 const modelJobs = createModelJobs({ saveDir: savePath, logger });
 modelJobs.registerRoutes(app, { auth: checkProxyAuth });
 
@@ -7621,6 +7622,8 @@ coreHost = createCoreHost({
         return true;
     },
     startCore: () => coreLauncher?.start(),
+    findReply: (chatId, since) => modelJobs.findCoreReply(chatId, since),
+    dropReply: (id) => modelJobs.deleteJob(id),
 });
 coreHost.attachRoutes(app);
 
@@ -11686,6 +11689,8 @@ function startCoreLauncher(proto, port) {
         isSetUp: () => !!password && !!kvSize('database/database.bin'),
         browserDir: path.join(process.cwd(), 'browser'),
         getTimezone: coreHost.getTimezone,
+        onOutage: coreHost.noteOutage,
+        onDialog: coreHost.askDialog,
         logger: console,
     });
     coreLauncher.start();

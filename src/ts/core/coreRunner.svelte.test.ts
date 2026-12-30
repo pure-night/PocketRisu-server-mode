@@ -118,8 +118,8 @@ vi.mock('../plugins/apiV3/v3.svelte', () => ({
 }))
 vi.mock('./pluginUiCore', () => ({
     handlePluginUiMessage: vi.fn(),
-    setPluginUiSender: vi.fn(), setPluginUiContextHandler: vi.fn(),
-    setPluginUiCoreJobChat: vi.fn(), setPluginUiDisplayRunner: vi.fn(),
+    setPluginUiSender: vi.fn(), setPluginUiContextHandler: vi.fn(), setCoreCallHandler: vi.fn(), callPage: vi.fn(),
+    setPluginUiCoreJobChat: vi.fn(), resumeDeferredDisplay: vi.fn(), setPluginUiDisplayRunner: vi.fn(),
     setPluginUiDisplayLookup: mocks.lookup, setServerChatScreen: mocks.screen,
 }))
 

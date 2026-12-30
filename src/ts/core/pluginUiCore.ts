@@ -12,6 +12,8 @@ import { unpackBatch } from './sharedNodes'
 import { ReceivedTexts, SentTexts } from './sharedTexts'
 import { syncSafeLocalStorage } from 'src/ts/plugins/pluginSafeClass'
 import { providerSnapshot } from 'src/ts/plugins/pluginProviders.svelte'
+import { createCoreCallHost, type CoreCallHandler } from './coreCallHost'
+import { isJobCallPending, runFromPhone } from './phoneCall'
 import type { PhoneDevice } from 'src/ts/plugins/apiV3/frameMirror'
 import { readPersistentJson, writePersistentJson } from 'src/ts/storage/persistentKv'
 import { additionalChatMenu, additionalFloatingActionButtons, additionalHamburgerMenu, additionalSettingsMenu, chatPanelStore, DBState, type MenuDef } from 'src/ts/stores.svelte'
@@ -59,6 +61,11 @@ export function setPluginUiSender(fn: ((msg: Record<string, unknown>) => void) |
 
 export function setPluginUiCoreJobChat(fn: () => string | null) {
     coreJobChat = fn
+}
+
+const callHost = createCoreCallHost((msg) => send(msg))
+export function setCoreCallHandler(name: string, handler: CoreCallHandler) {
+    callHost.handle(name, handler)
 }
 
 export function setPluginUiDisplayRunner(fn: (data: string) => Promise<string>) {
@@ -181,12 +188,23 @@ export async function phoneRect(node: Node): Promise<DOMRect> {
     return shadowRect(node)
 }
 
+// Messages of the open chat that plugins could not draw because the core was
+// working on another chat. The phone draws them again once that is over.
+let displayDeferred = false
+
+export function resumeDeferredDisplay() {
+    if (!displayDeferred || isCoreJobActive()) return
+    displayDeferred = false
+    if (phoneConnected) send({ op: 'display-ready' })
+}
+
 export function isCoreJobActive(): boolean {
     return coreJobChat() !== null
 }
 
-export function getPinnedPhoneIndices() {
-    if (phoneContext === undefined || isCoreJobActive()) return null
+// forJob: asked by a hook the running reply waits for.
+export function getPinnedPhoneIndices(forJob = true) {
+    if (phoneContext === undefined || (forJob && isCoreJobActive())) return null
     if (phoneContext === null) return { charIdx: -1, chatIdx: -1 }
     const { chaId, chatId } = phoneContext
     const chars = DBState.db.characters
@@ -357,6 +375,7 @@ export function handlePluginUiMessage(msg: any) {
         phoneConnected = false
         phoneSession = ''
         phoneContext = undefined
+        callHost.phoneGone()
         resetSentAssets()
         forgetSharedTexts()
         ctxReady = Promise.resolve()
@@ -367,6 +386,10 @@ export function handlePluginUiMessage(msg: any) {
         pickedFiles.clear()
         for (const finish of [...pendingRects.values()]) finish()
         for (const frame of frames.values()) postToFrame(frame, { kind: 'close' })
+        for (const [id, call] of pagePending) {
+            pagePending.delete(id)
+            call.reject(new Error('The page is not connected'))
+        }
         for (const [id, resolve] of pendingAlerts) {
             pendingAlerts.delete(id)
             resolve(null)
@@ -405,13 +428,21 @@ export function handlePluginUiMessage(msg: any) {
         return
     }
     if (msg.op === 'ev') {
-        dispatchPhoneEvent(msg)
+        runFromPhone(() => dispatchPhoneEvent(msg))
         return
     }
     if (msg.op === 'focus') {
         if (phoneConnected && msg.session === phoneSession) setPseudo('focus', msg.focus)
         return
     }
+    if (msg.op === 'page-answer') {
+        const call = pagePending.get(msg.reqId)
+        pagePending.delete(msg.reqId)
+        if (typeof msg.error === 'string') call?.reject(new Error(msg.error))
+        else call?.resolve(msg.data)
+        return
+    }
+    if (callHost.receive(msg, () => phoneContext ?? null)) return
     if (msg.op === 'menu' && typeof msg.id === 'string') {
         const session = phoneSession
         if (msg.session !== undefined && msg.session !== session) return
@@ -421,11 +452,12 @@ export function handlePluginUiMessage(msg: any) {
             const item = findMenu(msg.id, msg.menu)
             if (!item || (msg.token !== undefined && msg.token !== menuToken(item))) return
             const active = coreJobChat()
-            if (active !== null && phoneContext && active !== phoneContext.chatId) {
+            // A plugin busy with that reply would take this for a part of it.
+            if (active !== null && phoneContext && active !== phoneContext.chatId && isJobCallPending()) {
                 send({ op: 'menu-chat-busy', session })
                 return
             }
-            return item.callback()
+            return runFromPhone(() => item.callback())
         }, () => {
             if (phoneConnected && session === phoneSession && ready === ctxReady) send({ op: 'menu-chat-failed', session })
         }).catch(err => {
@@ -455,6 +487,16 @@ export function handlePluginUiMessage(msg: any) {
     if (msg.op === 'fev' && typeof msg.frame === 'string') {
         const frame = frames.get(msg.frame)
         if (frame?.shown) postToFrame(frame, { ...msg, kind: 'ev' })
+        return
+    }
+    if (msg.op === 'frame-dom' && typeof msg.frame === 'string') {
+        const frame = frames.get(msg.frame)
+        if (frame?.shown) postToFrame(frame, { kind: 'dom', batch: msg.batch })
+        return
+    }
+    if ((msg.op === 'file-taken' || msg.op === 'media-source') && typeof msg.frame === 'string') {
+        const frame = frames.get(msg.frame)
+        if (frame) postToFrame(frame, { kind: msg.op, reqId: msg.reqId, source: msg.source })
         return
     }
     if (msg.op === 'rects-result') {
@@ -505,8 +547,8 @@ export function handlePluginUiMessage(msg: any) {
                 ctx.chatId !== target.chatId) return data
             const result = await displayLookup?.(target, data)
             if (ready !== ctxReady || session !== phoneSession) return data
-            const active = coreJobChat()
-            return result ?? (active !== null && active !== ctx.chatId ? data : null)
+            // No finished picture: the phone draws the message itself.
+            return result ?? null
         }).catch(err => {
             console.error('[pluginUi] display lookup failed', err)
             return data
@@ -527,8 +569,11 @@ export function handlePluginUiMessage(msg: any) {
         ctxReady
             .then(() => {
                 const active = coreJobChat()
-                if (session !== phoneSession || ctx?.chaId !== phoneContext?.chaId || ctx?.chatId !== phoneContext?.chatId ||
-                    (active !== null && active !== ctx?.chatId)) return data
+                if (session !== phoneSession || ctx?.chaId !== phoneContext?.chaId || ctx?.chatId !== phoneContext?.chatId) return data
+                if (active !== null && active !== ctx?.chatId) {
+                    displayDeferred = true
+                    return data
+                }
                 return run(data)
             })
             .then((out) => sendDisplayResult(reqId, session, data, out))
@@ -651,7 +696,7 @@ function receivePickedFiles(msg: any) {
             }
             return { name: f.name, type: f.type, lastModified: f.lastModified, data: data.buffer }
         })
-        frame.iframe.contentWindow?.postMessage({ type: 'PUI_FRAME_IN', kind: 'files', reqId: msg.reqId, files: out, drop: msg.drop }, '*', out.map((f) => f.data))
+        frame.iframe.contentWindow?.postMessage({ type: 'PUI_FRAME_IN', kind: 'files', reqId: msg.reqId, files: out, drop: msg.drop, paste: msg.paste }, '*', out.map((f) => f.data))
     }
 }
 
@@ -691,6 +736,7 @@ export function pluginFrameHidden(name: string) {
 
 export function pluginFrameRemoved(name: string) {
     pluginFrameHidden(name)
+    if (phoneConnected && frames.has(name)) send({ op: 'frame-gone', frame: name })
     frames.delete(name)
 }
 
@@ -749,6 +795,19 @@ export function handlePluginFrameMessage(name: string, data: any) {
 }
 
 // ---- alerts from plugins: shown on the phone while it is connected ----
+
+// ---- things only the device can do: its folders, a new browser tab ----
+let pageSeq = 0
+const pagePending = new Map<number, { resolve: (v: any) => void; reject: (err: Error) => void }>()
+
+export function callPage(name: string, args?: unknown): Promise<any> {
+    if (!phoneConnected || !sender) return Promise.reject(new Error('The page is not connected'))
+    const reqId = ++pageSeq
+    return new Promise((resolve, reject) => {
+        pagePending.set(reqId, { resolve, reject })
+        send({ op: 'page-call', reqId, name, args })
+    })
+}
 
 const pendingAlerts = new Map<number, (answer: string | null) => void>()
 let alertSeq = 0

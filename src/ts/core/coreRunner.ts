@@ -23,7 +23,11 @@ import { translate, translateHTML } from '../translator/translator'
 import { createCoreEmotionPublisher } from './coreEmotion'
 import { generateServerAutoSuggestions, hasConfirmedCharSuggestTarget, shouldServerAutoSuggest } from '../process/autoSuggest'
 import { buildPoEntryPrompt, deriveTranslatedPoFileName, parsePoFile, rebuildPoFile } from '../process/files/poFile'
-import { setCoreTtsHandlers, type CoreTtsDispatchPayload } from '../process/tts'
+import { runPostprocessorPipeline, setCoreTtsHandlers, type CoreTtsDispatchPayload } from '../process/tts'
+import { getTTSPreprocessors, runHookPipeline } from '../process/ttsHooks'
+import { requestChatData } from '../process/request/request'
+import { registeredCustomPluginMCPs } from '../process/mcp/pluginmcp'
+import { fromBase64, toBase64 } from './coreCalls'
 import { previewBody, previewFormated, sendChat } from '../process/index.svelte'
 import {
     chatGenKey,
@@ -51,7 +55,8 @@ import { loadPluginCodes, pluginCodeAtHand } from '../plugins/pluginCode'
 import { v3ScriptHandlers } from '../plugins/apiV3/v3.svelte'
 import { noteCoreJobState } from './coreJobWaiters'
 import { hasPluginRequestSince, isPluginWorking, sincePluginWork } from "../plugins/apiV3/pluginWork"
-import { handlePluginUiMessage, setPluginUiContextHandler, setPluginUiCoreJobChat, setPluginUiDisplayLookup, setPluginUiDisplayRunner, setPluginUiSender } from './pluginUiCore'
+import { takeOverReply } from './replyTakeover'
+import { handlePluginUiMessage, resumeDeferredDisplay, setCoreCallHandler, setPluginUiContextHandler, setPluginUiCoreJobChat, setPluginUiDisplayLookup, setPluginUiDisplayRunner, setPluginUiSender } from './pluginUiCore'
 import {
     getActiveCorePermissionRequests,
     invalidatePluginPermissionCache,
@@ -106,6 +111,9 @@ interface SendJobRequest {
     text: string
     mode: SendMode
     pluginSend?: boolean
+    continueInput?: boolean
+    // The provider's reply the server kept when the previous core died.
+    resumeReply?: string
     trigger?: TriggerRequest
 }
 
@@ -128,7 +136,7 @@ type JobState = 'started' | 'done' | 'error' | 'aborted'
 
 // Dialogs a chat trigger's script can open (Lua alertNormal, alertError,
 // alertInput, alertSelect, alertConfirm).
-const RELAYED_ALERT_TYPES = new Set(['normal', 'error', 'input', 'select', 'ask'])
+const RELAYED_ALERT_TYPES = new Set(['normal', 'error', 'input', 'select', 'ask', 'tos'])
 const pendingCoreAlerts = new Map<string, (answer: string) => void>()
 
 interface RunningJob {
@@ -153,6 +161,11 @@ interface RunningJob {
     edited?: boolean
     // Other message lists the chat may be restored to (pre-reroll copy).
     editLists?: () => any[][]
+    // Messages the user added on a device meanwhile: never the reply.
+    addedIds?: Set<string>
+    // Errors raised so far (alertError), and those already shown on the phone.
+    alertErrors?: Map<{ type: string; msg: string }, boolean>
+    alertErrorTimer?: ReturnType<typeof setTimeout>
 }
 
 export interface CoreRunnerHandle {
@@ -162,6 +175,7 @@ export interface CoreRunnerHandle {
 }
 
 const RECONNECT_DELAY_MS = 2000
+const ALERT_ERROR_DELAY_MS = 1000
 const STREAM_POLL_INTERVAL_MS = 300
 
 // The caller handles a failure of either promise itself.
@@ -412,6 +426,31 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
         return data
     })
 
+    // Requests of the page, made here because the plugins are here.
+    setCoreCallHandler('model', async ({ arg, model }, { signal, viewer }) => {
+        await applyPendingRemoteDbEvents().catch(() => {})
+        const target = resolveActiveChat(getDatabase().characters, viewer)
+        if (target) await ensureChatHydrated(target.char.chats, target.chatIdx, target.char.chaId)
+        const char = target?.char ?? null
+        const chat = target?.char.chats[target.chatIdx] ?? null
+        return requestChatData({ ...arg, viewer: { char, chat } }, model, signal)
+    })
+    setCoreCallHandler('tts-before', (ctx) => runHookPipeline(getTTSPreprocessors(), ctx))
+    setCoreCallHandler('tts-after', async (ctx) => {
+        const audio = fromBase64(ctx.audio)
+        const res = await runPostprocessorPipeline(audio, ctx.mimeType, ctx)
+        return { audio: res.audio === audio ? null : toBase64(res.audio), mimeType: res.mimeType, skip: res.skip }
+    })
+
+    const pluginMcp = (url: string) => {
+        const client = registeredCustomPluginMCPs.get(url)
+        if (!client) throw new Error(`No plugin tools at ${url}`)
+        return client
+    }
+    setCoreCallHandler('mcp-info', ({ url }) => pluginMcp(url).checkHandshake())
+    setCoreCallHandler('mcp-tools', ({ url }) => pluginMcp(url).getToolList())
+    setCoreCallHandler('mcp-call', ({ url, name, args }) => pluginMcp(url).callTool(name, args))
+
     setCorePermissionRelay((msg) => {
         if (msg.type === 'permission-resolved' && pluginStartupPending) {
             pluginHooksReadyAfter = Date.now() + PLUGIN_SETTLE_MS
@@ -431,10 +470,13 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
     ): Promise<string | undefined> {
         if (signal.aborted || disposed || !hasConnectedTtsReceivers()) return undefined
         const id = v4()
+        // Replies are not read by themselves now, so a script asked for this.
+        const asked = getDatabase().ttsAutoSpeech ? {} : { asked: true }
         if (payload.kind === 'device') {
             sendEvent({
                 type: 'tts',
                 id,
+                ...asked,
                 kind: 'device',
                 chaId,
                 chatId,
@@ -467,6 +509,7 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
             sendEvent({
                 type: 'tts',
                 id,
+                ...asked,
                 kind: 'audio',
                 chaId,
                 chatId,
@@ -796,6 +839,10 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
         if (job) {
             const found = findHydratedChat(chaId, chatId)
             if (!found) throw new Error(`Chat is unavailable: ${chatId}`)
+            job.addedIds ??= new Set()
+            for (const op of ops) {
+                if (op?.kind === 'insert' && typeof op.message?.chatId === 'string') job.addedIds.add(op.message.chatId)
+            }
             const applied = applyChatEdits(found.chat, ops, job.editLists?.() ?? [])
             job.edited = true
             return
@@ -849,6 +896,24 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
         if (found) found.char.chats[found.chatIdx] = normalizeChat(result.chat)
     }
 
+    function showErrorOnPhone(msg: string) {
+        sendEvent({ type: 'core-alert', alertId: v4(), alert: { type: 'error', msg }, wait: false })
+    }
+
+    /** Shows the job's errors on the phone, except those it reports another way. */
+    function showAlertErrors(job: RunningJob, reported: (string | undefined)[] = []) {
+        for (const [alert, shown] of job.alertErrors ?? []) {
+            if (shown || reported.includes(alert.msg)) continue
+            job.alertErrors!.set(alert, true)
+            sendEvent({ type: 'core-alert', alertId: v4(), alert, wait: false })
+        }
+    }
+
+    function alertErrorShown(job: RunningJob, msg: string): boolean {
+        for (const [alert, shown] of job.alertErrors ?? []) if (shown && alert.msg === msg) return true
+        return false
+    }
+
     async function executeSendJob(req: SendJobRequest): Promise<void> {
         const { jobId, chaId, chatId, text, mode } = req
         const genKey = chatGenKey(chatId)
@@ -878,6 +943,8 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 closeOrphanedChatStatuses(chatId, state === 'aborted' ? 'aborted' : 'failed')
             }
             if (completion?.generated) lastReply = { startedAt, endedAt: Date.now() }
+            clearTimeout(current.alertErrorTimer)
+            showAlertErrors(current, [error, completion?.emotionError])
             reportJob(jobId, state, error, current.reloadDisplay, completion)
         }
 
@@ -960,7 +1027,20 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
             }
 
             if (mode === 'trigger' && req.trigger) {
-                await runChatTrigger(char, activeChat, req.trigger)
+                // "/speak" in a button or manual trigger is heard on the phone.
+                const clearTriggerTts = setCoreTtsHandlers(
+                    async (payload) => {
+                        const relayErr = await dispatchCoreTts(chaId, chatId, payload, abortController.signal)
+                        if (relayErr) showErrorOnPhone(relayErr)
+                    },
+                    showErrorOnPhone,
+                    hasConnectedTtsReceivers,
+                )
+                try {
+                    await runChatTrigger(char, activeChat, req.trigger)
+                } finally {
+                    clearTriggerTts()
+                }
                 await persistResult()
                 finalize('done')
                 return
@@ -985,7 +1065,11 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
             }
 
             let continueInputId: string | undefined
-            if (mode === 'send') {
+            if (mode === 'send' && req.resumeReply) {
+                // The message was saved before the reply was asked for.
+                savedInputs.add(jobId)
+                sendEvent({ type: 'input-saved', jobId })
+            } else if (mode === 'send') {
                 try {
                     if (req.pluginSend) {
                         // V3 sendChat('') starts generation without a new row.
@@ -1048,6 +1132,7 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 continueInputId = appendEmptyInput(DBState.db.characters[charIdx].chats[chatIdx])
             }
 
+            const continuesInput = mode === 'send' && req.continueInput === true
             const currentMsgs = DBState.db.characters[charIdx].chats[chatIdx].message
             const msgCountBeforeSend = currentMsgs.length
             const prevLast = currentMsgs[msgCountBeforeSend - 1]
@@ -1060,10 +1145,13 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 if (!found) return
                 const msgs = found.chat.message
                 if (!Array.isArray(msgs) || msgs.length === 0) return
-                const last = msgs[msgs.length - 1]
-                if (!last || last.role !== 'char' || typeof last.data !== 'string') return
+                let at = msgs.length - 1
+                while (at >= 0 && current.addedIds?.has(msgs[at]?.chatId ?? '')) at--
+                const last = msgs[at]
+                // A continued input keeps its row, and its role until the end.
+                if (!last || (last.role !== 'char' && !continuesInput) || typeof last.data !== 'string') return
                 const isNewOrUpdated =
-                    msgs.length > msgCountBeforeSend ||
+                    at + 1 > msgCountBeforeSend ||
                     (last.chatId ?? '') !== prevLastChatId ||
                     last.data !== prevLastData
                 // Output triggers and plugins can still run for minutes after this.
@@ -1074,6 +1162,7 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 sendEvent({
                     type: 'stream', jobId, chaId, chatId, text: last.data,
                     ...(continueInputId ? { separateContinuation: true } : {}),
+                    ...(continuesInput ? { continuesInput: true } : {}),
                     ...(complete ? { complete: true } : {}),
                 })
             }, STREAM_POLL_INTERVAL_MS)
@@ -1127,7 +1216,17 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 hasConnectedTtsReceivers,
             )
             try {
-                const sendPromise = sendChat(-1, {
+                const sendPromise = req.resumeReply ? takeOverReply(
+                    req.resumeReply,
+                    () => findHydratedChat(chaId, chatId),
+                    abortController.signal,
+                ).then((id) => {
+                    outputs.add(id)
+                    const written = findHydratedChat(chaId, chatId)?.chat.message.find((m) => m?.chatId === id)
+                    // As the live path does with the row a continuation starts in.
+                    if (written && id === continueInputId) Object.assign(written, { role: 'char', saying: chaId })
+                    return true
+                }) : sendChat(-1, {
                     signal: abortController.signal,
                     onOutputMessage: (id) => {
                         outputs.add(id)
@@ -1137,6 +1236,9 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                         completionInfo = info
                     },
                     ...(mode === 'continue' ? { continue: true, continueInputId } : {}),
+                    // Text in the box when "continue" was pressed: the message is
+                    // added first, then continued, as in the original.
+                    ...(continuesInput ? { continue: true } : {}),
                     // Inline errors bypass the normal alert listener.
                     onGenerationError: (error) => {
                         if (running === current) capturedAlertError = error
@@ -1170,7 +1272,7 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
 
             if (generated && !detached && !abortController.signal.aborted && !runError && capturedAlertError) {
                 if (char.viewScreen === 'emotion' || char.viewScreen === 'imggen') {
-                    emotionError = capturedAlertError
+                    if (!alertErrorShown(current, capturedAlertError)) emotionError = capturedAlertError
                 }
             }
 
@@ -1304,7 +1406,7 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 finalize('aborted')
             } else if (runError) {
                 finalize('error', errorToString(runError))
-            } else if (!generated && capturedAlertError) {
+            } else if (!generated && capturedAlertError && !alertErrorShown(current, capturedAlertError)) {
                 finalize('error', capturedAlertError)
             } else if (generated) {
                 const info = completionInfo ?? {
@@ -2319,6 +2421,7 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 } else {
                     await executeSendJob(next)
                 }
+                resumeDeferredDisplay()
                 selectionPending = activeChat !== undefined
             }
         } finally {
@@ -2514,6 +2617,8 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 text: resolvedMode === 'send' ? text : '',
                 mode: resolvedMode,
                 pluginSend: msg.pluginSend === true,
+                ...(msg.continueInput === true ? { continueInput: true } : {}),
+                ...(typeof msg.resumeReply === 'string' ? { resumeReply: msg.resumeReply } : {}),
                 ...(resolvedMode === 'trigger' ? { trigger } : {}),
             })
             void drainQueue()
@@ -2698,10 +2803,20 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
     return {
         relayAlert(alert: { type: string; msg: string }): Promise<string> | null {
             const job = running
-            if (!job || !ws || ws.readyState !== WebSocket.OPEN) return null
+            if (!ws || ws.readyState !== WebSocket.OPEN) return null
+            // Outside a reply only what waits for an answer is asked, while someone is there to answer.
+            if (!job && (sseClientCount <= 0 || alert.type === 'normal' || alert.type === 'error')) return null
             if (!RELAYED_ALERT_TYPES.has(alert.type)) return null
-            // A send that fails already reports its error to the phone.
-            if (alert.type === 'error' && !job.trigger) return null
+            // A send that fails right after reports this error itself. One that
+            // goes on (a script's error) shows it now, as the original does.
+            if (job && alert.type === 'error' && !job.trigger) {
+                if (job.reported) return null
+                job.alertErrors ??= new Map()
+                job.alertErrors.set(alert, false)
+                clearTimeout(job.alertErrorTimer)
+                job.alertErrorTimer = setTimeout(() => showAlertErrors(job), ALERT_ERROR_DELAY_MS)
+                return null
+            }
             const alertId = v4()
             if (alert.type === 'normal' || alert.type === 'error') {
                 // Shown on the phone; nothing waits for it here.
@@ -2709,17 +2824,17 @@ export function startCoreRunner(opts: { coreKey: string, corePage?: string }): C
                 return null
             }
             return new Promise<string>((resolve) => {
-                const signal = job.abortController.signal
+                const signal = job?.abortController.signal
                 const done = (answer: string) => {
                     pendingCoreAlerts.delete(alertId)
-                    signal.removeEventListener('abort', onAbort)
+                    signal?.removeEventListener('abort', onAbort)
                     resolve(answer)
                 }
                 const onAbort = () => {
                     sendEvent({ type: 'core-alert-resolved', alertId })
                     done('')
                 }
-                signal.addEventListener('abort', onAbort)
+                signal?.addEventListener('abort', onAbort)
                 pendingCoreAlerts.set(alertId, done)
                 sendEvent({ type: 'core-alert', alertId, alert, wait: true })
             })

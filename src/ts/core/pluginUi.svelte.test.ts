@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, expect, test, vi } from 'vitest'
 import { get, writable } from 'svelte/store'
+import { beginJobCall } from './phoneCall'
 import type { ChatPanelDef, MenuDef } from '../stores.svelte'
 import { LLMFlags, LLMFormat, LLMProvider, LLMTokenizer, type LLMModel } from '../model/types'
 import { getModelInfo, getModelList } from '../model/modellist'
@@ -212,7 +213,7 @@ test('typing a number sends one final value and preserves stepper changes', asyn
     expect(sent()).toHaveLength(1)
     const events = sent()[0].events
     if (!Array.isArray(events)) throw new Error('Expected a batch of number field events')
-    expect(events.filter(e => e.evType === 'input')).toEqual([{ evType: 'input', value: '123' }])
+    expect(events.filter(e => e.evType === 'input')).toMatchObject([{ evType: 'input', value: '123' }])
     field.value = '124'
     field.dispatchEvent(new Event('input', { bubbles: true }))
     field.dispatchEvent(new Event('change', { bubbles: true }))
@@ -285,9 +286,13 @@ test('a menu cannot target another job or silently use the last selection after 
     const click = { op: 'menu', id: 'run', menu: 'chat' }
     handlePluginUiMessage({ op: 'ctx', chaId: 'c', chatId: 'b' })
     setPluginUiCoreJobChat(() => 'a')
+    const answered = beginJobCall()
     handlePluginUiMessage(click)
     await Promise.resolve()
+    answered()
     expect(getPinnedPhoneIndices()).toBeNull()
+    // Outside that reply's hooks a plugin still gets the chat on the screen.
+    expect(getPinnedPhoneIndices(false)).toEqual({ charIdx: 0, chatIdx: 0 })
     expect(onClick).not.toHaveBeenCalled()
     expect(incoming.at(-1)?.op).toBe('menu-chat-busy')
     setPluginUiCoreJobChat(() => null)
@@ -600,12 +605,13 @@ test('files dropped on a plugin window go to the plugin with the place they land
     const start = outgoing.length
     const sent = () => outgoing.slice(start).filter(m => m.frame === frame).map(m => m.op === 'fev' ? m.evType : m.op)
     try {
-        // A drag of the window's own things is left alone.
         expect(drag('dragover', ['text/plain']).defaultPrevented).toBe(false)
-        drag('dragstart')
-        expect(drag('drop').defaultPrevented).toBe(false)
+        // Something of the window itself: the plugin gets each step.
+        drag('dragstart', [], [])
+        expect(drag('drop').defaultPrevented).toBe(true)
         drag('dragend')
-        expect(sent()).toEqual([])
+        expect(sent()).toEqual(['dragstart', 'drop', 'dragend'])
+        outgoing.length = start
 
         drag('dragenter')
         expect(drag('dragover').defaultPrevented).toBe(true)

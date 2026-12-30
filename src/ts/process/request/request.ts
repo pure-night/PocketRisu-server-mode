@@ -44,6 +44,7 @@ import { expandAdapterMessages, toAdapterMessage, toolResponseText } from "./mod
 import { isLocalNetworkUrl } from "src/ts/network/localNetwork";
 import { createRequestLogScope, recordRequestLog, stripInlineMedia, type RequestLogRoute, type RequestLogSource, type RequestLogUsage } from "src/ts/requestLog";
 import { isCoreRuntime } from "src/ts/core/coreFlag";
+import { requestInCore } from "src/ts/core/coreCalls";
 import {
     startStatus, markPhase, prepareRetryStatus, appendText, endStatus, setStatusTokenCounter, addBadge,
     type EndStatusUsage, type RequestKind,
@@ -54,7 +55,7 @@ export type ToolCall = {
     arguments: string;
 }
 
-interface requestDataArgument{
+export interface requestDataArgument{
     formated: OpenAIChat[]
     bias: {[key:number]:number}
     biasString?: [string,number][]
@@ -93,6 +94,8 @@ interface requestDataArgument{
     // it to the ModelPreset bound to that module (db.moduleModelBindings).
     // Absent for character-owned scripts and normal chat sends.
     moduleId?: string
+    // Core only: the chat open on the page that asked, null when none is.
+    viewer?: { char: character | null, chat: Chat | null }
 }
 
 export interface RequestDataArgumentExtended extends requestDataArgument{
@@ -419,6 +422,9 @@ function replaceAfterStream(
 }
 
 export async function requestChatData(arg:requestDataArgument, model:ModelModeExtended, abortSignal:AbortSignal=null):Promise<requestDataResponse> {
+    // Plugins run in the server core; so does what they take part in.
+    const inCore = isCoreRuntime() ? null : await requestInCore(arg, model, abortSignal)
+    if(inCore) return inCore
     const db = getDatabase()
     const fallBackModels:string[] = safeStructuredClone(db?.fallbackModels?.[model] ?? [])
     const tools = arg.tools ?? (await getTools())
@@ -479,11 +485,11 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
                 }
                 
                 try{
-                    const currentChar = getCurrentCharacter()
+                    const currentChar = arg.viewer ? arg.viewer.char : getCurrentCharacter()
                     if(currentChar){
                         const perf = performance.now()
                         const d = await runTrigger(currentChar, 'request', {
-                            chat: getCurrentChat(),
+                            chat: arg.viewer ? arg.viewer.chat : getCurrentChat(),
                             displayMode: true,
                             displayData: JSON.stringify(arg.formated)
                         })
@@ -507,7 +513,7 @@ export async function requestChatData(arg:requestDataArgument, model:ModelModeEx
                     ...arg,
                     staticModel: fallBackModels[fallbackIndex],
                     tools: tools,
-                }, model, abortSignal, undefined, statusCtx)
+                }, model, abortSignal, arg.viewer?.chat, statusCtx)
 
                 // A ModelPreset response that already executed tools must be returned
                 // as-is and NEVER re-run: the side effects (possibly writes) are done.

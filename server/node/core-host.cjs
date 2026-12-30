@@ -47,6 +47,9 @@ const MAX_PERSISTED_BATCHES = 30;
 const MAX_BATCH_FAILURES = 25;
 const MAX_BATCH_PAYLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_BATCH_ITEMS = 1000;
+const RESUMABLE_MODES = new Set(['send', 'reroll', 'continue']);
+// How long a kept reply waits for Chromium to come back.
+const REPLY_TAKEOVER_MS = 5 * 60_000;
 const VALID_SEND_MODES = new Set(['send', 'reroll', 'continue', 'trigger', 'suggest']);
 const VALID_BATCH_KINDS = new Set(['po', 'multisend']);
 const VALID_BATCH_STAGES = new Set(['input', 'generate', 'postprocess', 'save']);
@@ -351,7 +354,7 @@ function writeCoreKeyFile(savePath, coreKey) {
     return keyPath;
 }
 
-function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, onTimezoneChange = null, draftStore = null, getActiveChat = null, stopCore = null, startCore = null, sleepAfterMs = SLEEP_AFTER_MS, wakeTimeoutMs = WAKE_TIMEOUT_MS, idleReloadAfterMs = IDLE_RELOAD_AFTER_MS, idleCheckIntervalMs = IDLE_CHECK_INTERVAL_MS }) {
+function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = null, getLauncherStatus = null, refreshCoreToken = null, onTimezoneChange = null, draftStore = null, getActiveChat = null, stopCore = null, startCore = null, findReply = null, dropReply = null, sleepAfterMs = SLEEP_AFTER_MS, wakeTimeoutMs = WAKE_TIMEOUT_MS, idleReloadAfterMs = IDLE_RELOAD_AFTER_MS, idleCheckIntervalMs = IDLE_CHECK_INTERVAL_MS }) {
     if (!savePath) throw new Error('createCoreHost requires savePath');
     if (typeof checkAuth !== 'function') throw new Error('createCoreHost requires checkAuth');
 
@@ -584,6 +587,8 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
     const pendingPreviews = new Map();  // requestId -> { resolve, reject, timer }
     const pendingPermissions = new Map(); // key -> { key, pluginName, permission, at }
     const pendingCoreAlerts = new Map(); // alertId -> dialog a script in the core is waiting on
+    const nativeDialogs = new Map();   // alertId -> answers a browser dialog of a plugin window
+    let outage = null;                 // what the clients were told about a Chromium that went down
     const pluginUiTickets = new Map(); // ticket -> expiresAt
     let lastUsedAt = Date.now();
     let usedSinceIdleReload = false;
@@ -685,10 +690,90 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
 
     // With no phone connected a script's dialog is closed with an empty answer.
     function dropPendingCoreAlerts() {
-        for (const alertId of pendingCoreAlerts.keys()) {
-            sendToCore({ type: 'core-alert-answer', alertId, answer: '' });
-        }
+        for (const alertId of pendingCoreAlerts.keys()) answerCoreAlert(alertId, '');
         pendingCoreAlerts.clear();
+    }
+
+    function answerCoreAlert(alertId, answer) {
+        const dialog = nativeDialogs.get(alertId);
+        if (!dialog) return sendToCore({ type: 'core-alert-answer', alertId, answer });
+        nativeDialogs.delete(alertId);
+        dialog(answer);
+    }
+
+    // A browser dialog of a plugin window. Null: nobody is there to answer it.
+    function askDialog({ type, message, defaultPrompt }) {
+        if (sseClients.size === 0 || !['alert', 'confirm', 'prompt'].includes(type)) return Promise.resolve(null);
+        const alertId = crypto.randomUUID();
+        const payload = { type: 'core-alert', alertId, alert: { type: `native-${type}`, msg: message, defaultPrompt }, wait: true };
+        return new Promise((resolve) => {
+            nativeDialogs.set(alertId, (answer) => {
+                try {
+                    const parsed = JSON.parse(answer);
+                    resolve({ accept: parsed?.accept === true, text: typeof parsed?.text === 'string' ? parsed.text : '' });
+                } catch {
+                    resolve(null);
+                }
+            });
+            pendingCoreAlerts.set(alertId, payload);
+            broadcastSse(payload);
+        });
+    }
+
+    // Tells the clients that the server's Chromium went down or came back.
+    function noteOutage(kind) {
+        outage = { type: 'core-outage', state: outage ? 'failing' : kind };
+        broadcastSse(outage);
+    }
+
+    // The provider's reply goes on (or is kept) in this server when Chromium
+    // dies, so the next core can take it over instead of asking again.
+    function findJobReply(job) {
+        if (!findReply || !RESUMABLE_MODES.has(job.mode) || (job.resumed ?? 0) >= 2) return null;
+        try {
+            const reply = findReply(job.chatId, job.startedAt);
+            // The part before an automatic continuation was only in the core.
+            return reply && (!reply.isContinue || job.mode === 'continue' || job.continueInput) ? reply : null;
+        } catch (err) {
+            logger.warn?.('[CoreHost] Could not look for a kept reply:', err?.message || err);
+            return null;
+        }
+    }
+
+    function interruptJob(job, reason) {
+        const reply = findJobReply(job);
+        // Left running, it would refuse the next message of this chat.
+        if (reply?.status === 'running') {
+            try { dropReply?.(reply.id); } catch { /* it ends by itself */ }
+        }
+        finishJob(job, reason === 'aborted' ? 'aborted' : 'error', reason === 'aborted' ? undefined : reason);
+    }
+
+    // Ends what a lost core was doing, except replies the next one can finish.
+    function endLostJobs(lostAt) {
+        const wait = Date.now() - lostAt < REPLY_TAKEOVER_MS;
+        for (const job of Array.from(jobsById.values())) {
+            if (wait && findJobReply(job)) job.awaitingCore = true;
+            else interruptJob(job, 'Core disconnected');
+        }
+        clearActiveRequestStatuses();
+        if (jobsById.size) {
+            reconnectTimer = setTimeout(() => endLostJobs(lostAt), CORE_RECONNECT_GRACE_MS);
+            reconnectTimer.unref();
+        }
+    }
+
+    function resumeJobs(jobs) {
+        for (const { job, reply } of jobs) {
+            job.resumed = (job.resumed ?? 0) + 1;
+            delete job.awaitingCore;
+            delete job.streamText;
+            sendToCore({
+                type: 'send', jobId: job.jobId, chaId: job.chaId, chatId: job.chatId, mode: job.mode, text: '',
+                resumeReply: reply.id, ...(job.continueInput ? { continueInput: true } : {}),
+            });
+            broadcastSse({ type: 'core-outage', state: 'resuming' });
+        }
     }
 
     function notifySseClients() {
@@ -1209,6 +1294,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             const chaId = clampString(msg.chaId, 128).trim();
             const chatId = clampString(msg.chatId, 128).trim();
             if (!id || !chaId || !chatId) return;
+            const asked = msg.asked === true ? { asked: true } : {};
             // Live-only: never retain or replay auto TTS when no device is connected.
             if (sseClients.size === 0) {
                 if (msg.kind === 'audio' && typeof msg.clipId === 'string') {
@@ -1232,6 +1318,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     ttsMode: msg.ttsMode,
                     text,
                     ...(voice ? { voice } : {}),
+                    ...asked,
                 });
                 return;
             }
@@ -1255,6 +1342,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     audioUrl: `/api/core/tts/${clipId}`,
                     mimeType: clip.mimeType,
                     ...(volume !== undefined ? { volume } : {}),
+                    ...asked,
                 });
                 return;
             }
@@ -1317,9 +1405,11 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             job.streamText = text;
             job.streamComplete = complete;
             if (job.mode === 'continue' && msg.separateContinuation === true) job.separateContinuation = true;
+            if (msg.continuesInput === true) job.continuesInput = true;
             if (update) broadcastSse({
                 type: 'stream', jobId, chaId, chatId, ...update,
                 ...(job.separateContinuation ? { separateContinuation: true } : {}),
+                ...(job.continuesInput ? { continuesInput: true } : {}),
                 ...(complete ? { complete: true } : {}),
             });
             return;
@@ -1430,6 +1520,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 chatId,
                 mode: resolvedMode,
                 ...(trigger?.kind === 'manual' ? { manualTrigger: true } : {}),
+                ...(resolvedMode === 'send' && req.body.continueInput === true && text ? { continueInput: true } : {}),
                 state: 'queued',
                 startedAt: Date.now(),
             };
@@ -1444,6 +1535,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                 mode: resolvedMode,
                 text: resolvedMode === 'send' ? text : '',
                 ...(resolvedMode === 'send' && req.body.pluginSend === true && isCoreRequest(req) ? { pluginSend: true } : {}),
+                ...(job.continueInput ? { continueInput: true } : {}),
                 ...(trigger ? { trigger } : {}),
             });
             if (!sent) {
@@ -1501,6 +1593,10 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             }
 
             if (!isCoreConnected()) {
+                if (job.awaitingCore) {
+                    interruptJob(job, 'aborted');
+                    return res.json({ ok: true, jobId: job.jobId });
+                }
                 return res.status(503).json({ error: 'Core is not connected' });
             }
 
@@ -1851,6 +1947,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     writeSseEvent(res, {
                         type: 'stream', jobId: job.jobId, chaId: job.chaId, chatId: job.chatId, text: job.streamText,
                         ...(job.separateContinuation ? { separateContinuation: true } : {}),
+                        ...(job.continuesInput ? { continuesInput: true } : {}),
                         ...(job.streamComplete ? { complete: true } : {}),
                     });
                 }
@@ -1866,6 +1963,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     permission: perm.permission,
                 });
             }
+            if (outage) writeSseEvent(res, outage);
             for (const pending of pendingCoreAlerts.values()) {
                 writeSseEvent(res, pending);
             }
@@ -2032,7 +2130,7 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
             // First answer wins; later ones (another device) are ignored.
             if (!pendingCoreAlerts.delete(alertId)) return res.json({ ok: false });
             broadcastSse({ type: 'core-alert-resolved', alertId });
-            sendToCore({ type: 'core-alert-answer', alertId, answer: answer ?? '' });
+            answerCoreAlert(alertId, answer ?? '');
             return res.json({ ok: true });
         });
 
@@ -2202,8 +2300,15 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     // The same Chromium can reconnect with running or completed
                     // work. A fresh runtime has neither; never dispatch it twice.
                     const resumed = new Set(Array.isArray(msg.jobs) ? msg.jobs : []);
+                    const takeovers = [];
                     for (const job of Array.from(jobsById.values())) {
-                        if (!resumed.has(job.jobId)) finishJob(job, 'error', 'Core restarted');
+                        if (resumed.has(job.jobId)) {
+                            delete job.awaitingCore;
+                            continue;
+                        }
+                        const reply = findJobReply(job);
+                        if (reply) takeovers.push({ job, reply });
+                        else finishJob(job, 'error', 'Core restarted');
                     }
                     if (resumed.size === 0) {
                         clearActiveRequestStatuses();
@@ -2229,6 +2334,11 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                         ws.close(1011, 'Failed to send ack');
                         return;
                     }
+                    if (outage) {
+                        outage = null;
+                        broadcastSse({ type: 'core-outage', state: 'recovered' });
+                    }
+                    resumeJobs(takeovers);
                     // The data was replaced while this page was loading.
                     reloadStalePage();
                     wakeDone?.();
@@ -2273,14 +2383,10 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
                     logger.warn?.('[CoreHost] Core WebSocket disconnected');
                     rejectAllPendingPreviews('Core disconnected');
                     for (const alertId of pendingCoreAlerts.keys()) broadcastSse({ type: 'core-alert-resolved', alertId });
-                    pendingCoreAlerts.clear();
+                    dropPendingCoreAlerts();
                     if (jobsById.size || activeRequestStatuses.size) {
-                        reconnectTimer = setTimeout(() => {
-                            for (const job of Array.from(jobsById.values())) {
-                                finishJob(job, 'error', 'Core disconnected');
-                            }
-                            clearActiveRequestStatuses();
-                        }, CORE_RECONNECT_GRACE_MS);
+                        const lostAt = Date.now();
+                        reconnectTimer = setTimeout(() => endLostJobs(lostAt), CORE_RECONNECT_GRACE_MS);
                         reconnectTimer.unref();
                     }
                 }
@@ -2308,6 +2414,8 @@ function createCoreHost({ savePath, checkAuth, logger = console, getDbEtag = nul
         reloadStaleCore,
         isChatBusy,
         notifyActiveChat,
+        noteOutage,
+        askDialog,
         attachRoutes,
         attachWebSocket,
     };

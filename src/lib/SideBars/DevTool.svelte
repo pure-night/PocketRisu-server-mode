@@ -6,7 +6,7 @@
     import { previewChatGuardToast, previewPersistFailureToast } from "src/ts/globalApi.svelte";
     import { alertClear, alertMd, alertWait, notifyError } from "src/ts/alert";
     import { alertStore } from "src/ts/stores.svelte";
-    import { previewCurrentChat } from "src/ts/core/coreClient";
+    import { ensureCoreConnected, previewCurrentChat, send, waitForJobEnd } from "src/ts/core/coreClient";
     import Accordion from "../UI/Accordion.svelte";
     import { getCharToken, getChatToken } from "src/ts/tokenizer";
     import { tokenizePreset } from "src/ts/process/prompt";
@@ -112,6 +112,22 @@
     }
     
     let autopilot = $state([])
+
+    // The server writes the replies, with the plugins.
+    async function runAutopilotInCore(){
+        for(const text of [...autopilot]){
+            const char = DBState.db.characters[$selectedCharID]
+            const chat = char.chats[char.chatPage]
+            chat.message.push({ role: 'user', data: text })
+            try {
+                const { jobId } = await send(char.chaId, chat.id, '')
+                await waitForJobEnd(chat.id, jobId)
+            } catch (error) {
+                notifyError(String(error?.message ?? error))
+                return
+            }
+        }
+    }
 </script>
 
 <Accordion styled name={"Variables"}>
@@ -218,6 +234,10 @@
     </div>
     <Button className="mt-2" onclick={async () => {
         if($doingChat){
+            return
+        }
+        if(await ensureCoreConnected()){
+            await runAutopilotInCore()
             return
         }
         for(let i=0;i<autopilot.length;i++){

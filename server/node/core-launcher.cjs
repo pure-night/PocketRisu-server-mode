@@ -1,10 +1,15 @@
 'use strict'
 
 const fs = require('fs')
+const { browserHostRules, dockerHost, listeningPorts } = require('./local-address.cjs')
 const os = require('os')
 const path = require('path')
 const { spawn } = require('child_process')
 const { browserPlatform, findDownloadedBrowser, downloadBrowser } = require('./core-browser.cjs')
+
+// Known long before the first launch, which waits for the server to listen.
+let hostOutside = null
+void dockerHost().then((host) => { hostOutside = host })
 
 const LOG_PREFIX = '[CoreLauncher]'
 const CDP_COMMAND_TIMEOUT_MS = 15_000
@@ -220,7 +225,7 @@ function createCdpPipeClient(writePipe, readPipe, onEvent, onPipeError) {
     }
 }
 
-function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, isSetUp = () => true, browserDir = null, getTimezone = () => null, logger = console }) {
+function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, isSetUp = () => true, browserDir = null, getTimezone = () => null, onOutage = null, onDialog = null, logger = console }) {
     const disabled = String(process.env.RISU_CORE_LAUNCH || '').trim().toLowerCase() === 'off'
 
     let state = disabled ? 'disabled' : 'stopped'
@@ -345,14 +350,45 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
             } else if (now - disconnectedSince >= DISCONNECT_GRACE_MS) {
                 lastError = 'Core not connected for 90s'
                 logger.warn?.(`${LOG_PREFIX} ${lastError}; restarting Chromium`)
-                requestRestart(run)
+                requestRestart(run, 'unresponsive')
             }
         }, HEALTH_CHECK_INTERVAL_MS)
         healthTimer.unref?.()
     }
 
+    function reportOutage(kind) {
+        try {
+            onOutage?.(kind)
+        } catch (err) {
+            logger.warn?.(`${LOG_PREFIX} Could not report the outage: ${err?.message || err}`)
+        }
+    }
+
+    // confirm(), prompt() and alert() of a plugin window: shown on the client.
+    // The plugin's script stands still until the answer, as in any browser.
+    async function answerDialog(run, params, sessionId) {
+        run.openDialogs = (run.openDialogs || 0) + 1
+        let answer = null
+        try {
+            answer = await onDialog?.({
+                type: params.type,
+                message: String(params.message ?? ''),
+                defaultPrompt: String(params.defaultPrompt ?? ''),
+            })
+        } catch (err) {
+            logger.warn?.(`${LOG_PREFIX} Could not show a plugin dialog: ${err?.message || err}`)
+        } finally {
+            run.openDialogs--
+            run.probeMisses = 0
+        }
+        if (stopped || run.terminated || run.killing) return
+        const reply = { accept: answer?.accept === true }
+        if (params.type === 'prompt' && reply.accept) reply.promptText = String(answer.text ?? '')
+        run.cdp?.send('Page.handleJavaScriptDialog', reply, sessionId ?? run.pageSessionId).catch(() => {})
+    }
+
     function probePage(run, now) {
-        if (!run.cdp || !run.pageSessionId || run.probeInFlight) return
+        if (!run.cdp || !run.pageSessionId || run.probeInFlight || run.openDialogs) return
         if (now - (run.lastProbeAt || 0) < PAGE_PROBE_INTERVAL_MS) return
         run.lastProbeAt = now
         run.probeInFlight = true
@@ -368,12 +404,13 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
             run.probeMisses = 0
         }, (err) => {
             if (stopped || run.terminated || run.killing || currentRun !== run) return
+            if (run.openDialogs) return
             run.probeMisses = (run.probeMisses || 0) + 1
             logger.warn?.(`${LOG_PREFIX} Core page did not respond (${run.probeMisses}/${PAGE_PROBE_MAX_MISSES}): ${err?.message || err}`)
             if (run.probeMisses >= PAGE_PROBE_MAX_MISSES) {
                 lastError = 'Core page unresponsive'
                 logger.warn?.(`${LOG_PREFIX} ${lastError}; restarting Chromium`)
-                requestRestart(run)
+                requestRestart(run, 'unresponsive')
             }
         }).finally(() => {
             clearTimeout(timer)
@@ -407,9 +444,11 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
         run.killTimer.unref?.()
     }
 
-    function requestRestart(run) {
+    // `outage`: what the clients are told, 'exited' or 'unresponsive'.
+    function requestRestart(run, outage = 'exited') {
         if (stopped || !run || run.terminated || run.killing) return
         state = 'restarting'
+        reportOutage(outage)
         killRun(run)
     }
 
@@ -463,6 +502,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
             return
         }
 
+        if (!run.killing) reportOutage('exited')
         const abnormal = !run.killing || (code !== 0 && code !== null) || !!signal
         if (abnormal) {
             const detail = `code=${code ?? 'null'}, signal=${signal ?? 'null'}`
@@ -485,7 +525,7 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
         const { method, params = {}, sessionId } = msg
 
         if (method === 'Page.javascriptDialogOpening') {
-            run.cdp?.send('Page.handleJavaScriptDialog', { accept: false }, sessionId ?? run.pageSessionId).catch(() => {})
+            void answerDialog(run, params, sessionId)
             return
         }
 
@@ -640,6 +680,8 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
                 '--disable-gpu',
                 '--disable-extensions',
                 '--mute-audio',
+                // Sounds of plugins are played on the phone; here they only have to run.
+                '--autoplay-policy=no-user-gesture-required',
                 '--disable-background-timer-throttling',
                 '--disable-renderer-backgrounding',
                 '--disable-backgrounding-occluded-windows',
@@ -660,6 +702,8 @@ function createCoreLauncher({ getCoreUrl, mintToken, coreKey, isCoreConnected, i
             if (isHttpsUrl(coreUrl)) {
                 args.push('--ignore-certificate-errors')
             }
+            const hostRules = browserHostRules(hostOutside, [Number(new URL(coreUrl).port) || (isHttpsUrl(coreUrl) ? 443 : 80), ...(hostOutside ? listeningPorts() : [])])
+            if (hostRules) args.push(`--host-resolver-rules=${hostRules}`)
             args.push('about:blank')
 
             const timezone = getTimezone()

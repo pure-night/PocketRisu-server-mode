@@ -10,6 +10,7 @@
 // See .agent/notes/model-preset-server-side-requests.md (v2 design).
 
 const Database = require('better-sqlite3');
+const { resolveLocalTarget } = require('./local-address.cjs');
 const path = require('path');
 const fs = require('fs');
 const fsp = require('fs/promises');
@@ -269,6 +270,12 @@ function createModelJobs(opts = {}) {
     const stmtListUnclaimed = db.prepare(`
         SELECT * FROM model_jobs WHERE status IN ('done', 'failed') AND claimed = 0 AND kind = 'main' ORDER BY created_at ASC
     `);
+    // The reply a restarted core takes over. A claimed one counts too: the core
+    // claims it when it has read it, which is before the chat is saved.
+    const stmtCoreReply = db.prepare(`
+        SELECT * FROM model_jobs WHERE chat_id = ? AND kind = 'core' AND created_at >= ? AND status IN ('running', 'done')
+        ORDER BY created_at DESC LIMIT 1
+    `);
     const stmtMarkRunningFailed = db.prepare(`
         UPDATE model_jobs SET status = 'failed', error = ?, ended_at = ? WHERE status = 'running'
     `);
@@ -393,6 +400,11 @@ function createModelJobs(opts = {}) {
         return rows.map((row) => rowToJson(row, activeJobs.get(row.id)));
     }
 
+    function findCoreReply(chatId, since) {
+        const row = stmtCoreReply.get(chatId, since);
+        return row ? rowToJson(row, activeJobs.get(row.id)) : null;
+    }
+
     function deleteJobFiles(jobId) {
         try { fs.unlinkSync(journalPath(jobId)); } catch { /* already gone */ }
     }
@@ -462,7 +474,7 @@ function createModelJobs(opts = {}) {
         ws.on('error', (err) => { writeError = writeError || err; });
         let error = null;
         try {
-            const upstream = await requestUpstreamStream(arg.targetUrl, {
+            const upstream = await requestUpstreamStream(await resolveLocalTarget(arg.targetUrl), {
                 method: arg.method,
                 headers: arg.headers,
                 bodyBuffer: arg.bodyBuffer,
@@ -849,6 +861,7 @@ function createModelJobs(opts = {}) {
         listJobs,
         claimJob,
         deleteJob,
+        findCoreReply,
         streamJob,
         registerPendingSend,
         clearPendingSend,

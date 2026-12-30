@@ -6,6 +6,7 @@ import { language } from "src/lang";
 import { sleep } from "../util";
 import { runVITS } from "./transformers";
 import { isCoreRuntime } from "../core/coreFlag";
+import { ttsAfterInCore, ttsBeforeInCore } from 'src/ts/core/coreCalls'
 import {
     getTTSPreprocessors,
     getTTSPostprocessors,
@@ -104,11 +105,15 @@ let sourceNode:AudioBufferSourceNode = null
  * Returns the final audio bytes (possibly replaced by a hook), the final
  * mimeType, and whether a hook requested a skip.
  */
-async function runPostprocessorPipeline(
+export async function runPostprocessorPipeline(
     audio: ArrayBuffer,
     mimeType: string,
     ctx: { ttsMode: string; characterId: string },
 ): Promise<{ audio: ArrayBuffer; mimeType: string; skip: boolean }> {
+    if (!isCoreRuntime()) {
+        const inCore = await ttsAfterInCore({ audio, mimeType, ...ctx })
+        if (inCore) return inCore
+    }
     const hooks = getTTSPostprocessors();
     if (hooks.length === 0) return { audio, mimeType, skip: false };
 
@@ -252,10 +257,9 @@ export async function sayTTS(character:character,text:string) {
             }
         }
 
-        const beforeResult = await runHookPipeline<BeforeTTSContext, BeforeTTSResult>(
-            getTTSPreprocessors(),
-            { text, ttsMode: character.ttsMode ?? '', characterId: character.chaId },
-        );
+        const beforeContext: BeforeTTSContext = { text, ttsMode: character.ttsMode ?? '', characterId: character.chaId }
+        const beforeResult = (isCoreRuntime() ? null : await ttsBeforeInCore(beforeContext))
+            ?? await runHookPipeline<BeforeTTSContext, BeforeTTSResult>(getTTSPreprocessors(), beforeContext);
         if (beforeResult.skip) {
             return;
         }

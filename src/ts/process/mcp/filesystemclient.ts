@@ -1,5 +1,11 @@
 import { MCPClientLike } from "./internalmcp";
 import type { MCPTool, RPCToolCallContent } from "./mcplib";
+import { isCoreRuntime } from "src/ts/core/coreFlag";
+
+async function onDevice(name: string, args?: unknown) {
+    const { callPage } = await import("src/ts/core/pluginUiCore");
+    return callPage(name, args);
+}
 
 export class FileSystemClient extends MCPClientLike {
     private directoryHandle: FileSystemDirectoryHandle | null = null;
@@ -12,6 +18,8 @@ export class FileSystemClient extends MCPClientLike {
         this.serverInfo.instructions = "FProvides file system access using the File System Access API";
     }
 
+    get ready() { return this.initialized }
+
     async checkHandshake() {
         if (!this.initialized) {
             await this.initializeDirectory();
@@ -21,6 +29,11 @@ export class FileSystemClient extends MCPClientLike {
     }
 
     private async initializeDirectory(): Promise<void> {
+        // The folder is on the user's device, and so is the picker.
+        if (isCoreRuntime()) {
+            await onDevice('folder-open')
+            return
+        }
         if (!('showDirectoryPicker' in window)) {
             throw new Error("File System Access API is not supported in this browser. Please use a compatible browser like Chrome or Edge.");
         }
@@ -251,6 +264,7 @@ export class FileSystemClient extends MCPClientLike {
 
     async callTool(toolName: string, args: any): Promise<RPCToolCallContent[]> {
         try {
+            if (isCoreRuntime()) return await onDevice('folder-tool', { name: toolName, args })
             switch (toolName) {
                 case "fs_read_file":
                     return await this.readFile(args.path);

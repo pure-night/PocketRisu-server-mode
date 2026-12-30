@@ -53,6 +53,7 @@ async function mountGuest(html: string) {
         navigator: win.navigator,
         URL: { createObjectURL: () => 'blob:test', revokeObjectURL: () => {} },
         MutationObserver: win.MutationObserver,
+        EventTarget: win.EventTarget,
         Document: win.Document,
         ShadowRoot: win.ShadowRoot,
         Node: win.Node,

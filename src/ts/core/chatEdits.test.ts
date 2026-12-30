@@ -69,8 +69,23 @@ describe('chat edits during a core job', () => {
         const { ops } = diffChatEdits(base, local, {
             streamedText: new WeakSet([continued]),
             removedByApp: new WeakSet([rerolled]),
+            skip: (m) => String(m.chatId).startsWith('__core_stream__'),
         })
         expect(ops).toEqual([])
+    })
+
+    it('a message put in while a reply is written stays, once', () => {
+        const local = chat([{ role: 'user', data: 'q', chatId: 'a' }])
+        const base = createChatEditBaseline(local)
+        local.message.push({ role: 'user', data: 'added' } as any)
+        const { ops, next } = diffChatEdits(base, local)
+        expect(ops).toMatchObject([{ kind: 'insert', message: { role: 'user', data: 'added' } }])
+        expect(diffChatEdits(next, local).ops).toEqual([])
+
+        const core = chat([{ role: 'user', data: 'q', chatId: 'a' }, { role: 'char', data: 'half', chatId: 'r' }])
+        applyChatEdits(core, ops)
+        applyChatEdits(core, ops)
+        expect(core.message.map((m: any) => m.data)).toEqual(['q', 'half', 'added'])
     })
 
     it('also edits the pre-reroll copy the core restores on failure', () => {

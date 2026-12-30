@@ -81,12 +81,20 @@ const pluginChannel = new Map<string, Function>();
 
 // In the core, "the current chat" for a plugin is the chat open on the phone,
 // unless the core is running a job (then the job's chat is selected).
-function pinnedPhoneIndices(): { charIdx: number, chatIdx: number } | null {
-    return isCoreRuntime() ? getPinnedPhoneIndices() : null
+// A job owns only the hooks it waits for: the plugin's window can be used in
+// another chat meanwhile.
+function answersJob(pluginName: string): boolean {
+    return isCoreJobActive() && (v3PluginInstances.find(p => p.name === pluginName)?.host.jobCalls ?? 0) > 0
 }
-// A job owns its target; otherwise use the live phone or the retained selection.
-function pluginCharIdx(): number {
-    return pinnedPhoneIndices()?.charIdx ?? get(selectedCharID)
+function currentChatOf(pluginName: string) {
+    const pinnedPhoneIndices = () => isCoreRuntime() ? getPinnedPhoneIndices(answersJob(pluginName)) : null
+    const pluginCharIdx = (): number => pinnedPhoneIndices()?.charIdx ?? get(selectedCharID)
+    const pluginChatIdx = (charIdx: number): number | undefined => {
+        const pinned = pinnedPhoneIndices()
+        if(pinned && pinned.charIdx === charIdx) return pinned.chatIdx
+        return DBState.db.characters?.[charIdx]?.chatPage
+    }
+    return { pinnedPhoneIndices, pluginCharIdx, pluginChatIdx }
 }
 // Saving follows only the selected character's edits, so a plugin write to any
 // other one is queued by hand.
@@ -100,7 +108,8 @@ function saveUnselectedCharacter(charIdx: number) {
 // In the core a plugin's sendChat becomes a server chat job, like a send from
 // the phone: it is queued, shown on the phone and saved like any other. The
 // chat is the current one (the job's, or the one last open on the phone).
-async function sendChatAsServerJob(message: string): Promise<boolean> {
+async function sendChatAsServerJob(message: string, pluginName: string): Promise<boolean> {
+    const { pluginCharIdx, pluginChatIdx } = currentChatOf(pluginName)
     const charIdx = pluginCharIdx()
     const char = DBState.db.characters?.[charIdx]
     if(!char?.chaId){
@@ -110,7 +119,7 @@ async function sendChatAsServerJob(message: string): Promise<boolean> {
     if(!chat?.id){
         throw new Error("No active chat found")
     }
-    const insideJob = isCoreJobActive()
+    const insideJob = answersJob(pluginName)
     if (!await flushSaves()) throw new Error(language.archiveSaveFailed)
     const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     const token = await forageStorage.createAuth()
@@ -133,11 +142,6 @@ async function sendChatAsServerJob(message: string): Promise<boolean> {
     // original call, which returned once the reply was done.
     if(insideJob) return true
     return (await waitForCoreJob(body.jobId)) === 'done'
-}
-function pluginChatIdx(charIdx: number): number | undefined {
-    const pinned = pinnedPhoneIndices()
-    if(pinned && pinned.charIdx === charIdx) return pinned.chatIdx
-    return DBState.db.characters?.[charIdx]?.chatPage
 }
 const pressHandlerEvents = new Set(['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'])
 type TrackedEventListener = {
@@ -1059,6 +1063,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
             await write(...args)
         }
     }
+    const { pinnedPhoneIndices, pluginCharIdx, pluginChatIdx } = currentChatOf(plugin.name)
     // Same character as oldApis.getChar/setChar, but with lazy assets filled
     // on read and the manifest kept on an assets-unchanged write (#80).
     const characterSnapshot = (idx: number) => {
@@ -1994,7 +1999,7 @@ const makeRisuaiAPIV3 = (iframe:HTMLIFrameElement,plugin:RisuPlugin) => {
 
             if(isCoreRuntime()){
                 if (origin !== currentTarget()) throw new Error('Chat changed before sendChat was authorized')
-                return await sendChatAsServerJob(message);
+                return await sendChatAsServerJob(message, plugin.name);
             }
 
             if(get(doingChat)){
@@ -2161,6 +2166,7 @@ export async function executePluginV3(plugin:RisuPlugin){
         name: plugin.name,
         host
     });
+    if (isCoreRuntime()) host.isJobRunning = isCoreJobActive;
     host.run(iframe, plugin.script);
     console.log(`[RisuAI Plugin: ${plugin.name}] Loaded API V3 plugin.`);
 }

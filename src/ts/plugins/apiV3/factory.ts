@@ -1,5 +1,6 @@
 import { v4 } from "uuid";
 import { beginPluginWork } from "./pluginWork";
+import { beginJobCall, isFromPhone } from "src/ts/core/phoneCall";
 
 type MsgType =
     | 'CALL_ROOT'
@@ -517,6 +518,9 @@ export class SandboxHost {
     // plugin's code, and where the frame's relay messages go.
     public guestPrelude = '';
     public onFrameMessage: ((data: any) => void) | null = null;
+    // Core only: hooks a running reply waits for (see core/phoneCall.ts).
+    public isJobRunning: (() => boolean) | null = null;
+    public jobCalls = 0;
     private csp = `connect-src 'none'; script-src 'nonce-${this.nonce}' 'wasm-unsafe-eval'; frame-src 'none'; object-src 'none'; style-src * 'unsafe-inline'; default-src 'none'; img-src * data: blob:; font-src * data: blob:; media-src * data: blob:; base-uri 'none';`;
 
     private instanceRegistry = new Map<string, any>();
@@ -698,9 +702,24 @@ export class SandboxHost {
                         this.iframe.contentWindow?.postMessage(message, '*', transferables);
                     });
                     const pending = this.pendingCallbacks.get(reqId);
+                    let endJobCall: (() => void) | undefined;
+                    if (pending && this.isJobRunning?.() && !isFromPhone()) {
+                        const end = beginJobCall();
+                        this.jobCalls++;
+                        endJobCall = () => {
+                            if (!endJobCall) return;
+                            endJobCall = undefined;
+                            this.jobCalls--;
+                            end();
+                        };
+                        void call.catch(() => {}).then(() => endJobCall?.());
+                    }
                     if (pending) {
                         pending.call = call;
-                        forgetCallback.set(call, () => this.pendingCallbacks.delete(reqId));
+                        forgetCallback.set(call, () => {
+                            endJobCall?.();
+                            return this.pendingCallbacks.delete(reqId);
+                        });
                     }
                     return call;
                 };

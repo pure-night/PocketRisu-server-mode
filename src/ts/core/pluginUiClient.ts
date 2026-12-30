@@ -6,6 +6,7 @@
 // are run by the core.
 
 import { get, writable } from 'svelte/store'
+import { v4 } from 'uuid'
 import { DomMirror, type DomBatch } from 'src/ts/plugins/apiV3/domSync'
 import { applyProviderSnapshot } from 'src/ts/plugins/pluginProviders.svelte'
 import { isNodeServer } from 'src/ts/platform'
@@ -395,6 +396,10 @@ function handleMessage(raw: string) {
         closeFrame(msg.frame)
         return
     }
+    if (msg.op === 'frame-gone' && typeof msg.frame === 'string') {
+        stopFrameSounds(msg.frame)
+        return
+    }
     if (msg.op === 'frame-asset' && typeof msg.id === 'string' && typeof msg.data === 'string') {
         storeFrameAsset(msg.id, msg.data)
         return
@@ -417,6 +422,7 @@ function handleMessage(raw: string) {
             void saveDownload(String(data.name ?? 'download'), String(data.url ?? ''))
             return
         }
+        if (receiveFramePiece(msg.frame, data)) return
         if (data?.kind === 'pick-file') {
             showFilePicker(msg.frame, data)
             return
@@ -428,6 +434,25 @@ function handleMessage(raw: string) {
     }
     if (msg.op === 'alert') {
         showAlert(msg)
+        return
+    }
+    if (msg.op === 'page-call') {
+        void import('./pageCalls')
+            .then((m) => m.runPageCall(msg.name, msg.args))
+            .then((data) => {
+                const answer = { op: 'page-answer', reqId: msg.reqId, data: data ?? null }
+                if (JSON.stringify(answer).length > MAX_ANSWER_CHARS) throw new Error('The result is too large')
+                send(answer)
+            })
+            .catch((err) => send({ op: 'page-answer', reqId: msg.reqId, error: String((err as Error)?.message ?? err) }))
+        return
+    }
+    if (msg.op === 'call-answer') {
+        receiveCallAnswer(msg)
+        return
+    }
+    if (msg.op === 'display-ready') {
+        displayRecovered.update((v) => v + 1)
         return
     }
     if (msg.op === 'display-result') {
@@ -513,6 +538,7 @@ async function openSocket() {
         // windows bring theirs again. (Same socket resyncs keep them.)
         clearFrameAssets()
         recoverMissedDisplay()
+        resumeCalls()
         settleWaiters(true)
     })
     socket.addEventListener('message', (ev) => {
@@ -608,6 +634,71 @@ function waitOpen(): Promise<boolean> {
         }
         openWaiters.push(done)
     })
+}
+
+// ---- work done by the core for this page (see coreCalls.ts) ----
+
+type PendingCall = {
+    seen: number
+    answer: (v: unknown) => void
+    fail: (err: Error) => void
+    finish: () => void
+    onChunk?: (chunk: any) => void
+}
+const pendingCalls = new Map<string, PendingCall>()
+// The server closes the connection above 32 MB; text can take 3 bytes a letter.
+const MAX_ANSWER_CHARS = 10_000_000
+
+export async function canCallCore(): Promise<boolean> {
+    return started && await waitOpen()
+}
+
+export function callCore(name: string, args: unknown, options: { signal?: AbortSignal | null; onChunk?: (chunk: any) => void } = {}) {
+    const id = v4()
+    let answer!: (v: unknown) => void
+    let finish!: () => void
+    let failAnswer!: (err: Error) => void
+    let failEnd!: (err: Error) => void
+    const answered = new Promise<unknown>((resolve, reject) => { answer = resolve; failAnswer = reject })
+    const finished = new Promise<void>((resolve, reject) => { finish = resolve; failEnd = reject })
+    finished.catch(() => {})
+    const fail = (err: Error) => {
+        pendingCalls.delete(id)
+        failAnswer(err)
+        failEnd(err)
+    }
+    const abort = () => {
+        if (!pendingCalls.has(id)) return
+        send({ op: 'call-stop', id })
+        fail(new Error('Aborted'))
+    }
+    pendingCalls.set(id, { seen: 0, answer, fail, finish, onChunk: options.onChunk })
+    if (options.signal?.aborted) abort()
+    else {
+        options.signal?.addEventListener('abort', abort, { once: true })
+        sendCtx()
+        if (!send({ op: 'call', id, name, args })) fail(new Error(language.coreReplyInterrupted))
+    }
+    return { answer: answered, finished, abort }
+}
+
+function receiveCallAnswer(msg: any) {
+    const call = pendingCalls.get(msg.id)
+    if (!call) return
+    if (msg.kind === 'lost') return call.fail(new Error(language.coreReplyInterrupted))
+    if (msg.seq < call.seen) return // sent again after a reconnect
+    call.seen = msg.seq + 1
+    if (msg.kind === 'answer') call.answer(msg.data)
+    else if (msg.kind === 'chunk') call.onChunk?.(msg.data)
+    else if (msg.kind === 'error') call.fail(new Error(String(msg.error)))
+    if (msg.last !== true) return
+    pendingCalls.delete(msg.id)
+    call.finish()
+    send({ op: 'call-stop', id: msg.id })
+}
+
+function resumeCalls() {
+    for (const [id, call] of pendingCalls) send({ op: 'call-resume', id, seen: call.seen })
 }
 
 // Registered in pluginV2.editdisplay: the core runs the V3 plugins' display
@@ -791,12 +882,26 @@ type PhoneFrame = {
     fileDragOver?: string
     // Scroll positions the core set here, and when the user last scrolled each element.
     fromCore: Map<Element, { top: number; left: number }>
+    // Events the plugin listens for that are not sent otherwise.
+    wants: Set<string>
+    // Count of the user's edits, so an answer to an older one never undoes a newer.
+    edits: number
+    held: Map<Element, { value: string; edits: number }>
+    lastSelection: string
+    selectionTimer?: ReturnType<typeof setTimeout>
+    watched: WeakSet<Element>
+    wheelTaken: WeakSet<Element>
+    // Pressing these leaves the focus where it is.
+    keepsFocus: WeakSet<Element>
+    // The plugin is moving the focus, not the user.
+    focusing: boolean
     userScrolled: Map<Element, number>
     scrollTimers: Map<Element, ReturnType<typeof setTimeout>>
 }
 const frames = new Map<string, PhoneFrame>()
-const FRAME_EVENTS = [...EVENT_TYPES, 'compositionstart', 'compositionend', 'focusout', 'input', 'change', 'keydown', 'keyup', 'submit', 'cancel'] as const
+const FRAME_EVENTS = [...EVENT_TYPES, 'compositionstart', 'compositionend', 'focusin', 'focusout', 'input', 'change', 'keydown', 'keyup', 'submit', 'cancel'] as const
 const FRAME_MOVES = ['pointermove', 'mousemove'] as const
+const FRAME_OVERS = ['pointerover', 'pointerout', 'mouseover', 'mouseout'] as const
 const FRAME_DRAGS = ['dragstart', 'dragend', 'dragenter', 'dragover', 'dragleave', 'drop'] as const
 const FRAME_TOUCHES = ['touchstart', 'touchmove', 'touchend', 'touchcancel'] as const
 let alertOpen = false
@@ -825,7 +930,7 @@ function openFrame(name: string) {
     el.setAttribute('allowTransparency', 'true')
     el.style.cssText = 'position:fixed;top:0;left:0;width:100%;height:100%;border:none;background:transparent;display:block'
     applyFrameLayer(el)
-    const frame: PhoneFrame = { name, el, mirror: null, pending: [], pressed: 0, clickedCheckable: new WeakSet(), fromCore: new Map(), userScrolled: new Map(), scrollTimers: new Map() }
+    const frame: PhoneFrame = { name, el, mirror: null, pending: [], pressed: 0, clickedCheckable: new WeakSet(), fromCore: new Map(), wants: new Set(), edits: 0, held: new Map(), lastSelection: 'null', watched: new WeakSet(), wheelTaken: new WeakSet(), keepsFocus: new WeakSet(), focusing: false, userScrolled: new Map(), scrollTimers: new Map() }
     frames.set(name, frame)
     el.addEventListener('load', () => {
         const doc = el.contentDocument
@@ -833,7 +938,10 @@ function openFrame(name: string) {
         frame.mirror = new DomMirror({
             doc,
             prefix: 'q',
-            send: () => {},
+            // Only editable elements the user types into are watched (see watchEditable).
+            send: (batch) => {
+                if (frames.get(name) === frame) send({ op: 'frame-dom', frame: name, batch })
+            },
             styleText: true,
             sanitize: true,
             flushDelayMs: 1000,
@@ -851,6 +959,12 @@ function openFrame(name: string) {
         for (const type of FRAME_MOVES) {
             doc.addEventListener(type, (e) => onFrameMove(frame, e), { capture: true, passive: true })
         }
+        for (const type of FRAME_OVERS) {
+            doc.addEventListener(type, (e) => onFrameOver(frame, e as PointerEvent), { capture: true, passive: true })
+        }
+        doc.addEventListener('wheel', (e) => onFrameWheel(frame, e), { capture: true, passive: false })
+        doc.addEventListener('paste', (e) => onFramePaste(frame, e), { capture: true })
+        doc.addEventListener('selectionchange', () => onFrameSelection(frame))
         for (const type of FRAME_DRAGS) {
             doc.addEventListener(type, (e) => onFrameDrag(frame, e as DragEvent), { capture: true })
         }
@@ -915,6 +1029,7 @@ function closeFrame(name: string) {
     clearFileRequests(name)
     for (const timer of frame.scrollTimers.values()) clearTimeout(timer)
     frame.scrollTimers.clear()
+    clearTimeout(frame.selectionTimer)
     dropQueuedMoves(`${name}:`)
     for (const [el, pic] of canvasPictures) if (pic.frame === name) dropCanvasPicture(el)
     frames.delete(name)
@@ -1048,8 +1163,38 @@ function applyFrameData(frame: PhoneFrame, data: any) {
         else { el.scrollTop = top; el.scrollLeft = left }
         return
     }
+    if (data?.kind === 'wants' && Array.isArray(data.types)) {
+        for (const type of data.types) frame.wants.add(String(type))
+        return
+    }
+    if (data?.kind === 'wheel-taken' && typeof data.id === 'string') {
+        const el = m.nodeOf.get(data.id) as Element | undefined
+        if (el && data.taken) frame.wheelTaken.add(el)
+        else if (el) frame.wheelTaken.delete(el)
+        return
+    }
+    if ((data?.kind === 'focus' || data?.kind === 'blur') && typeof data.id === 'string') {
+        const el = m.nodeOf.get(data.id) as HTMLElement | undefined
+        if (data.kind === 'focus') focusForPlugin(frame, el, data.sel, !!data.preventScroll)
+        else el?.blur?.()
+        return
+    }
+    if (data?.kind === 'keeps-focus' && typeof data.id === 'string') {
+        const el = m.nodeOf.get(data.id) as Element | undefined
+        if (!el) return
+        if (!data.keeps) {
+            frame.keepsFocus.delete(el)
+            return
+        }
+        frame.keepsFocus.add(el)
+        const field = typeof data.field === 'string' ? m.nodeOf.get(data.field) as HTMLElement | undefined : undefined
+        if (field) focusForPlugin(frame, field, data.sel, true)
+        return
+    }
     if (data?.kind === 'props' && data.props && typeof data.props === 'object') {
         const active = frame.el.contentDocument?.activeElement
+        // An answer to the user's latest edit may change what they typed.
+        const current = data.n === frame.edits && !frame.edit && !frame.composing
         for (const [id, v] of Object.entries(data.props as Record<string, string>)) {
             const el = m.nodeOf.get(id) as any
             if (!el) continue
@@ -1057,11 +1202,16 @@ function applyFrameData(frame: PhoneFrame, data: any) {
                 el.checked = v === '1'
                 continue
             }
+            if (!('value' in el)) continue
             // Not under the user's fingers: what they type is newer.
-            if (el === active || el === frame.edit?.field || el === frame.composing ||
-                el.getRootNode?.().activeElement === el) continue
-            if ('value' in el) el.value = v
+            if (!current && (el === active || el === frame.edit?.field || el === frame.composing ||
+                el.getRootNode?.().activeElement === el)) {
+                if (data.n === frame.edits) frame.held.set(el, { value: v, edits: data.n })
+                continue
+            }
+            setFieldValue(el, v)
         }
+        if (data.sel && current) showFrameSelection(frame, data.sel)
     }
 }
 
@@ -1071,12 +1221,117 @@ function eventTarget(e: Event): any {
     return (e.composedPath?.()[0] ?? e.target) as any
 }
 
+// Setting a value moves the caret to the end; keep it where it was.
+function setFieldValue(el: any, value: string) {
+    if (el.value === value) return
+    let start: number | null = null
+    let end: number | null = null
+    if (el.getRootNode?.().activeElement === el) {
+        try { start = el.selectionStart; end = el.selectionEnd } catch {}
+    }
+    el.value = value
+    if (typeof start === 'number') {
+        try { el.setSelectionRange(start, end) } catch {}
+    }
+}
+
+function applyHeldValue(frame: PhoneFrame, el: Element) {
+    const held = frame.held.get(el)
+    frame.held.delete(el)
+    if (held && held.edits === frame.edits && !frame.edit && !frame.composing) setFieldValue(el, held.value)
+}
+
+function isEditable(el: any): el is HTMLElement {
+    return el?.isContentEditable === true
+}
+
+function deepActive(doc: Document | null | undefined): any {
+    let el = doc?.activeElement ?? null
+    while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement
+    return el && el !== doc?.body ? el : null
+}
+
+// Where the caret is, in terms both sides know (see readSelection in frameMirror).
+function frameSelection(frame: PhoneFrame): Record<string, unknown> | null {
+    const doc = frame.el.contentDocument
+    const el = deepActive(doc)
+    const id = el && frame.mirror?.getId(el)
+    if (!id) return null
+    if (el.localName === 'textarea' || (el.localName === 'input' && el.type !== 'file')) {
+        try {
+            return typeof el.selectionStart === 'number' ? { t: id, s: el.selectionStart, e: el.selectionEnd, d: el.selectionDirection ?? 'none' } : null
+        } catch { return null }
+    }
+    if (!isEditable(el)) return null
+    const sel = doc!.getSelection()
+    if (!sel?.anchorNode || !sel.focusNode || !el.contains(sel.anchorNode) || !el.contains(sel.focusNode)) return null
+    const a = frame.mirror!.pointOf(sel.anchorNode, sel.anchorOffset)
+    const f = frame.mirror!.pointOf(sel.focusNode, sel.focusOffset)
+    return a && f ? { t: id, a, f } : null
+}
+
+// The caret when it moved since it was last sent.
+function movedSelection(frame: PhoneFrame): Record<string, unknown> | undefined {
+    const sel = frameSelection(frame)
+    const text = JSON.stringify(sel)
+    if (!sel || text === frame.lastSelection) return undefined
+    frame.lastSelection = text
+    return sel
+}
+
+// The core already has this focus and caret: nothing to tell it.
+function focusForPlugin(frame: PhoneFrame, el: HTMLElement | undefined, sel: any, preventScroll: boolean) {
+    if (!el?.focus) return
+    frame.focusing = true
+    try {
+        el.focus({ preventScroll })
+    } finally {
+        frame.focusing = false
+    }
+    watchEditable(frame, el)
+    if (sel) showFrameSelection(frame, sel)
+    frame.lastSelection = JSON.stringify(frameSelection(frame))
+}
+
+function showFrameSelection(frame: PhoneFrame, sel: any) {
+    const el = frame.mirror?.nodeOf.get(sel.t) as any
+    const doc = frame.el.contentDocument
+    if (!el || deepActive(doc) !== el) return
+    try {
+        if (typeof sel.s === 'number') el.setSelectionRange(sel.s, sel.e, sel.d)
+        else {
+            const a = frame.mirror!.pointAt(sel.a)
+            const f = frame.mirror!.pointAt(sel.f)
+            if (a && f) doc!.getSelection()?.setBaseAndExtent(a.node, a.offset, f.node, f.offset)
+        }
+    } catch {}
+    frame.lastSelection = JSON.stringify(frameSelection(frame))
+}
+
+function onFrameSelection(frame: PhoneFrame) {
+    clearTimeout(frame.selectionTimer)
+    frame.selectionTimer = setTimeout(() => {
+        // Typing carries the caret with it.
+        if (frame.edit || frame.composing || frames.get(frame.name) !== frame) return
+        const sel = movedSelection(frame)
+        if (sel) send({ op: 'fev', frame: frame.name, evType: 'select', target: sel.t, sel })
+    }, 80)
+}
+
+function watchEditable(frame: PhoneFrame, el: Element) {
+    if (!isEditable(el) || frame.watched.has(el)) return
+    frame.watched.add(el)
+    frame.mirror?.watch(el)
+}
+
 type FrameEdit = {
-    field: HTMLInputElement | HTMLTextAreaElement
+    field: HTMLElement
     target: string
     started: number
     keys: Record<string, unknown>[]
     inputAt?: number
+    inputType?: string
+    data?: string | null
     timer?: ReturnType<typeof setTimeout>
 }
 
@@ -1091,11 +1346,19 @@ function flushFrameEdit(frame: PhoneFrame) {
     if (!edit || frame.composing === edit.field) return
     clearTimeout(edit.timer)
     frame.edit = undefined
-    const { field, target, keys, inputAt } = edit
+    const { target, keys, inputAt } = edit
+    const field = edit.field as HTMLInputElement
     if (!field.isConnected || frame.mirror?.nodeOf.get(target) !== field || frames.get(frame.name) !== frame) return
     // Read the value and length flags together, once, after the final edit.
     if (inputAt !== undefined) {
-        const input: Record<string, unknown> = { evType: 'input', value: field.value }
+        const input: Record<string, unknown> = { evType: 'input', n: ++frame.edits }
+        const typed = isEditable(edit.field)
+        if (typed) frame.mirror!.flush()
+        else input.value = field.value
+        const sel = movedSelection(frame)
+        if (sel) input.sel = sel
+        if (edit.inputType) input.inputType = edit.inputType
+        if (typeof edit.data === 'string') input.data = edit.data
         if (field.validity?.tooShort) input.tooShort = true
         if (field.validity?.tooLong) input.tooLong = true
         keys.splice(inputAt, 0, input)
@@ -1108,7 +1371,7 @@ function flushFrameEdit(frame: PhoneFrame) {
 // as the latest value. Shortcuts, Enter and pointer actions are ordering barriers.
 function bufferFrameEdit(frame: PhoneFrame, e: Event, field: any): boolean {
     if (frame.edit && frame.edit.field !== field) flushFrameEdit(frame)
-    const text = field?.localName === 'textarea' || (field?.localName === 'input' &&
+    const text = isEditable(field) || field?.localName === 'textarea' || (field?.localName === 'input' &&
         ['text', 'search', 'email', 'url', 'tel', 'password', 'number'].includes(field.type))
     const keyboard = e.type === 'keydown' || e.type === 'keyup'
     const key = e as KeyboardEvent
@@ -1122,7 +1385,10 @@ function bufferFrameEdit(frame: PhoneFrame, e: Event, field: any): boolean {
     const ordinaryKey = keyboard && !key.ctrlKey && !key.altKey && !key.metaKey &&
         (key.key?.length === 1 || key.key === 'Backspace' || key.key === 'Delete')
     if (text && (e.type === 'input' || e.type === 'compositionend' || ordinaryKey)) {
-        if (e.type === 'compositionend') frame.composing = undefined
+        if (e.type === 'compositionend') {
+            frame.composing = undefined
+            applyHeldValue(frame, field)
+        }
         const target = frame.mirror?.getId(field)
         if (!target || !isOpen()) return true
         if (ordinaryKey && field.type === 'password') return true
@@ -1131,6 +1397,8 @@ function bufferFrameEdit(frame: PhoneFrame, e: Event, field: any): boolean {
             edit.keys.push({ evType: e.type, key: key.key, code: key.code, repeat: key.repeat, shiftKey: key.shiftKey })
         } else {
             edit.inputAt = edit.keys.length
+            edit.inputType = (e as InputEvent).inputType || 'insertText'
+            edit.data = (e as InputEvent).data
         }
         clearTimeout(edit.timer)
         const search = field.type === 'search' || field.getAttribute('role') === 'searchbox'
@@ -1140,12 +1408,98 @@ function bufferFrameEdit(frame: PhoneFrame, e: Event, field: any): boolean {
         return true
     }
     flushFrameEdit(frame)
-    return e.type === 'focusout' || e.type === 'compositionstart' || e.type === 'compositionend'
+    return e.type === 'compositionstart' || e.type === 'compositionend'
+}
+
+function onFrameFocus(frame: PhoneFrame, e: FocusEvent, t: any) {
+    if (frame.focusing) {
+        if (e.type === 'focusout') applyHeldValue(frame, t)
+        return
+    }
+    const target = frame.mirror?.getId(t)
+    if (e.type === 'focusin') {
+        watchEditable(frame, t)
+        if (target) send({ op: 'fev', frame: frame.name, evType: 'focus', target, sel: movedSelection(frame) })
+        return
+    }
+    applyHeldValue(frame, t)
+    // Focus going to another element is told by that one.
+    if (target && !e.relatedTarget) send({ op: 'fev', frame: frame.name, evType: 'blur', target })
+}
+
+function onFrameOver(frame: PhoneFrame, e: PointerEvent) {
+    if (!frame.wants.has('over') || !frame.mirror) return
+    send({
+        op: 'fev', frame: frame.name, evType: e.type,
+        target: frameIdOf(frame, eventTarget(e)), related: frameIdOf(frame, e.relatedTarget as Node | null),
+        x: e.clientX, y: e.clientY, buttons: e.buttons, pointerId: e.pointerId, pointerType: e.pointerType,
+        altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey,
+    })
+}
+
+// Several turns of the wheel within one screen update go as one.
+const pendingWheel = new Map<string, { x: number; y: number }>()
+
+function onFrameWheel(frame: PhoneFrame, e: WheelEvent) {
+    if (!frame.wants.has('wheel') || !frame.mirror) return
+    const node = eventTarget(e) as Element
+    const target = frameIdOf(frame, node)
+    const taken = !!target && frame.wheelTaken.has(frame.mirror.nodeOf.get(target) as Element)
+    if (taken && e.cancelable) e.preventDefault()
+    const key = `${frame.name}:wheel:${target}`
+    const sum = pendingWheel.get(key) ?? { x: 0, y: 0 }
+    sum.x += e.deltaX
+    sum.y += e.deltaY
+    pendingWheel.set(key, sum)
+    const payload = {
+        op: 'fev', frame: frame.name, evType: 'wheel', target, taken,
+        x: e.clientX, y: e.clientY, buttons: e.buttons, deltaMode: e.deltaMode,
+        altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey,
+    }
+    queueMove(key, () => {
+        pendingWheel.delete(key)
+        send({ ...payload, deltaX: sum.x, deltaY: sum.y })
+    })
+}
+
+// A plugin that listens for pasting decides itself what comes of it.
+function onFramePaste(frame: PhoneFrame, e: ClipboardEvent) {
+    const data = e.clipboardData
+    if (!frame.wants.has('paste') || !frame.mirror || !data) return
+    const target = frameIdOf(frame, eventTarget(e))
+    if (!target) return
+    const files = Array.from(data.files ?? [])
+    const at = { target, sel: undefined as unknown, text: data.getData('text/plain'), html: data.getData('text/html') }
+    if (!files.length && !at.text && !at.html) return
+    e.preventDefault()
+    flushFrameEdit(frame)
+    at.sel = movedSelection(frame)
+    if (!files.length) {
+        send({ op: 'fev', frame: frame.name, evType: 'paste', ...at })
+        return
+    }
+    if (at.sel) send({ op: 'fev', frame: frame.name, evType: 'select', target, sel: at.sel })
+    if (!tooManyBytes(files)) sendFilesTo(frame.name, `paste-${++dropSeq}`, files, { paste: at })
+}
+
+function sendFilesTo(name: string, reqId: string, files: File[], where: { drop?: object; paste?: object }, failed?: () => void) {
+    const transfer = { frame: name }
+    fileTransfers.add(transfer)
+    void sendPickedFiles(transfer, reqId, files, where).catch(() => {
+        if (!fileTransfers.has(transfer)) return
+        send({ op: 'file-pick', frame: name, reqId, files: null })
+        failed?.()
+    }).finally(() => fileTransfers.delete(transfer))
 }
 
 function onFrameEvent(frame: PhoneFrame, e: Event) {
     const t = eventTarget(e)
     if (frames.get(frame.name) !== frame || bufferFrameEdit(frame, e, t)) return
+    if (e.type === 'focusin' || e.type === 'focusout') {
+        onFrameFocus(frame, e as FocusEvent, t)
+        return
+    }
+    if (e.type === 'pointerup' || e.type === 'keydown') wakeFrameAudio()
     if (e.type === 'pointerdown') {
         frame.pressed++
         frame.ownDrag = false
@@ -1155,6 +1509,7 @@ function onFrameEvent(frame: PhoneFrame, e: Event) {
     } else if (e.type === 'mouseup') {
         flushQueuedMove(`${frame.name}:mousemove`)
     }
+    if (e.type === 'mousedown' && frame.keepsFocus.has(t)) e.preventDefault()
     // Links and forms would navigate this frame away; the core acts on them.
     if (e.type === 'cancel') {
         if (t?.localName !== 'dialog') return
@@ -1225,7 +1580,10 @@ function onFrameEvent(frame: PhoneFrame, e: Event) {
         msg.repeat = !!me.repeat
         msg.isComposing = !!me.isComposing
     }
+    const sel = movedSelection(frame)
+    if (sel) msg.sel = sel
     if (e.type === 'input' || e.type === 'change') {
+        if (!isCheckable) msg.n = ++frame.edits
         if (isCheckable) msg.checked = !!t?.checked
         else {
             msg.value = String(t?.value ?? '')
@@ -1255,6 +1613,204 @@ async function saveDownload(name: string, url: string) {
         a.remove()
     } catch (err) {
         console.warn('[pluginUi] download failed', err)
+    }
+}
+
+// ---- big files, copied text and sounds from plugin frames ----
+
+const incomingFiles = new Map<string, { name: string; type: string; parts: Blob[] }>()
+
+// True when the message was one of these.
+function receiveFramePiece(frame: string, data: any): boolean {
+    const key = `${frame}:${data?.reqId}`
+    switch (data?.kind) {
+        case 'file-start':
+            incomingFiles.set(key, { name: String(data.name ?? 'download'), type: String(data.type ?? ''), parts: [] })
+            return true
+        case 'file-piece': {
+            const piece = dataUrlBlob(`data:application/octet-stream;base64,${data.data}`)
+            if (piece) incomingFiles.get(key)?.parts.push(piece)
+            send({ op: 'file-taken', frame, reqId: data.reqId })
+            return true
+        }
+        case 'file-end': {
+            const file = incomingFiles.get(key)
+            incomingFiles.delete(key)
+            if (file) saveBlob(file.name, new Blob(file.parts, { type: file.type }))
+            return true
+        }
+        case 'copy':
+            void copyForPlugin(String(data.text ?? ''), String(data.html ?? ''))
+            return true
+        case 'media':
+            playFrameMedia(frame, data)
+            return true
+        case 'media-source':
+            keepMediaSource(frame, data)
+            return true
+        case 'pcm':
+            playFramePcm(frame, data)
+            return true
+    }
+    return false
+}
+
+function saveBlob(name: string, blob: Blob) {
+    const url = URL.createObjectURL(blob)
+    const a = document.createElement('a')
+    a.href = url
+    a.download = name
+    document.body.appendChild(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 60_000)
+}
+
+function copyByCommand(text: string, html: string): boolean {
+    const area = document.createElement('textarea')
+    area.value = text || ' '
+    area.style.cssText = 'position:fixed;top:0;left:0;opacity:0'
+    const onCopy = (e: ClipboardEvent) => {
+        e.preventDefault()
+        e.stopImmediatePropagation()
+        e.clipboardData?.setData('text/plain', text)
+        if (html) e.clipboardData?.setData('text/html', html)
+    }
+    const focused = document.activeElement as HTMLElement | null
+    document.body.appendChild(area)
+    document.addEventListener('copy', onCopy, true)
+    try {
+        area.select()
+        return document.execCommand('copy')
+    } catch {
+        return false
+    } finally {
+        document.removeEventListener('copy', onCopy, true)
+        area.remove()
+        focused?.focus?.({ preventScroll: true })
+    }
+}
+
+async function copyForPlugin(text: string, html: string) {
+    try {
+        if (html && typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+            await navigator.clipboard.write([new ClipboardItem({
+                'text/plain': new Blob([text], { type: 'text/plain' }),
+                'text/html': new Blob([html], { type: 'text/html' }),
+            })])
+            return
+        }
+        if (navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text)
+            return
+        }
+    } catch {}
+    if (copyByCommand(text, html)) return
+    // This browser copies only during a tap, and the plugin's answer came after it.
+    const copy = await alertConfirm(language.pluginCopyConfirm)
+    if (copy && !copyByCommand(text, html)) await navigator.clipboard?.writeText(text).catch(() => {})
+}
+
+type FrameMedia = { el: HTMLMediaElement; url: string }
+const frameMedia = new Map<string, FrameMedia>()
+const mediaSources = new Map<string, string>()
+const mediaWaiting = new Map<string, any>()
+
+function keepMediaSource(frame: string, data: any) {
+    if (typeof data.src !== 'string' || !/^(data:|https?:|\/)/i.test(data.src)) return
+    const key = `${frame}:${data.source}`
+    const blob = data.src.startsWith('data:') ? dataUrlBlob(data.src) : null
+    mediaSources.set(key, blob ? URL.createObjectURL(blob) : data.src)
+    if (mediaSources.size > 96) {
+        const [oldest, url] = mediaSources.entries().next().value!
+        mediaSources.delete(oldest)
+        if (url.startsWith('blob:')) setTimeout(() => URL.revokeObjectURL(url), 60_000)
+    }
+    const waiting = mediaWaiting.get(key)
+    mediaWaiting.delete(key)
+    if (waiting) playFrameMedia(frame, waiting)
+}
+
+function playFrameMedia(frame: string, data: any) {
+    if (data.src) keepMediaSource(frame, data)
+    const key = `${frame}:${data.id}`
+    let media = frameMedia.get(key)
+    if (!data.playing) {
+        mediaWaiting.delete(`${frame}:${data.source}`)
+        media?.el.pause()
+        return
+    }
+    const url = mediaSources.get(`${frame}:${data.source}`)
+    if (!url) {
+        mediaWaiting.set(`${frame}:${data.source}`, data)
+        send({ op: 'media-source', frame, source: data.source })
+        return
+    }
+    const shown = typeof data.node === 'string' ? frames.get(frame)?.mirror?.nodeOf.get(data.node) as HTMLMediaElement | undefined : undefined
+    if (!media || media.url !== url || (shown && media.el !== shown)) {
+        media?.el.pause()
+        media = { el: shown && typeof shown.play === 'function' ? shown : new Audio(url), url }
+        const own = media
+        own.el.addEventListener('ended', () => { if (frameMedia.get(key) === own) frameMedia.delete(key) }, { once: true })
+        frameMedia.set(key, media)
+    }
+    const { el } = media
+    el.volume = Math.max(0, Math.min(1, Number(data.volume) || 0))
+    el.muted = !!data.muted
+    el.loop = !!data.loop
+    el.playbackRate = Number(data.rate) || 1
+    const time = Number(data.time) || 0
+    if (Math.abs(el.currentTime - time) > 0.4) el.currentTime = time
+    if (el.paused) void el.play().catch(() => {})
+}
+
+let pcmContext: AudioContext | null = null
+const pcmNext = new Map<string, number>()
+
+function wakeFrameAudio() {
+    if (pcmContext?.state === 'suspended') void pcmContext.resume().catch(() => {})
+}
+
+function playFramePcm(frame: string, data: any) {
+    try {
+        pcmContext ??= new AudioContext()
+        wakeFrameAudio()
+        const bin = atob(String(data.data ?? ''))
+        const bytes = new Uint8Array(bin.length)
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+        const pcm = new Int16Array(bytes.buffer)
+        const buffer = pcmContext.createBuffer(2, pcm.length / 2, Number(data.rate) || 48000)
+        for (let ch = 0; ch < 2; ch++) {
+            const out = buffer.getChannelData(ch)
+            for (let i = 0; i < out.length; i++) out[i] = pcm[2 * i + ch] / 32768
+        }
+        const key = `${frame}:${data.id}`
+        const now = pcmContext.currentTime
+        const next = pcmNext.get(key) ?? 0
+        // Pieces follow each other without a gap; after a pause there is a little room for late ones.
+        const at = next > now ? next : now + 0.08
+        if (at > now + 1) return // far behind: catch up
+        const source = pcmContext.createBufferSource()
+        source.buffer = buffer
+        source.connect(pcmContext.destination)
+        source.start(at)
+        pcmNext.set(key, at + buffer.duration)
+    } catch {}
+}
+
+// The plugin is gone, or the core started again.
+function stopFrameSounds(frame?: string) {
+    for (const [key, media] of frameMedia) {
+        if (frame !== undefined && !key.startsWith(`${frame}:`)) continue
+        media.el.pause()
+        frameMedia.delete(key)
+    }
+    for (const map of [mediaSources, mediaWaiting, incomingFiles, pcmNext] as Map<string, any>[]) {
+        for (const [key, value] of map) {
+            if (frame !== undefined && !key.startsWith(`${frame}:`)) continue
+            map.delete(key)
+            if (typeof value === 'string' && value.startsWith('blob:')) URL.revokeObjectURL(value)
+        }
     }
 }
 
@@ -1291,7 +1847,7 @@ function deepTouchTarget(t: Touch): Node | null {
 
 function onFrameMove(frame: PhoneFrame, e: Event) {
     const me = e as PointerEvent
-    if (!frame.mirror || (frame.pressed <= 0 && !(me.buttons > 0))) return
+    if (!frame.mirror || (frame.pressed <= 0 && !(me.buttons > 0) && !frame.wants.has('move'))) return
     const payload = {
         op: 'fev',
         frame: frame.name,
@@ -1307,15 +1863,33 @@ function onFrameMove(frame: PhoneFrame, e: Event) {
 }
 
 // Files dragged in from outside. The hover events let the plugin mark its drop
-// area; the files themselves follow the drop the way picked files do. Drags
-// that start inside the window stay here, as before.
+// area; the files themselves follow the drop the way picked files do.
 function onFrameDrag(frame: PhoneFrame, e: DragEvent) {
     if (e.type === 'dragstart' || e.type === 'dragend') {
+        flushFrameEdit(frame)
+        flushQueuedMove(`${frame.name}:dragover`)
         frame.ownDrag = e.type === 'dragstart'
+        // Some browsers drag nothing that carries no data.
+        if (frame.ownDrag && !e.dataTransfer?.types.length) {
+            try { e.dataTransfer?.setData('application/x-plugin-drag', '1') } catch {}
+        }
+        sendOwnDrag(frame, e)
         return
     }
     const data = e.dataTransfer
-    if (frame.ownDrag || !data || !Array.from(data.types ?? []).includes('Files')) return
+    if (frame.ownDrag) {
+        // Text dropped into a field is the browser's work.
+        const t = eventTarget(e)
+        if (t?.localName === 'textarea' || t?.localName === 'input' || isEditable(t)) return
+        if (e.type !== 'dragleave') e.preventDefault()
+        if (e.type === 'dragover') queueMove(`${frame.name}:dragover`, ownDragSender(frame, e))
+        else {
+            flushQueuedMove(`${frame.name}:dragover`)
+            sendOwnDrag(frame, e)
+        }
+        return
+    }
+    if (!data || !Array.from(data.types ?? []).includes('Files')) return
     // Without this the browser would open the file in place of the window.
     if (e.type !== 'dragleave') e.preventDefault()
     if (e.type === 'dragover') data.dropEffect = 'copy'
@@ -1348,14 +1922,20 @@ function onFrameDrag(frame: PhoneFrame, e: DragEvent) {
         leave()
         return
     }
-    const transfer = { frame: frame.name }
-    const reqId = `drop-${++dropSeq}`
-    fileTransfers.add(transfer)
-    void sendPickedFiles(transfer, reqId, files, at).catch(() => {
-        if (!fileTransfers.has(transfer)) return
-        send({ op: 'file-pick', frame: frame.name, reqId, files: null })
-        leave()
-    }).finally(() => fileTransfers.delete(transfer))
+    sendFilesTo(frame.name, `drop-${++dropSeq}`, files, { drop: at }, leave)
+}
+
+// Something of the window itself is dragged: the plugin gets every step.
+function ownDragSender(frame: PhoneFrame, e: DragEvent) {
+    const msg = {
+        op: 'fev', frame: frame.name, evType: e.type, own: true, target: frameIdOf(frame, eventTarget(e) as Node),
+        x: e.clientX, y: e.clientY, altKey: e.altKey, ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, metaKey: e.metaKey,
+    }
+    return () => { if (frames.get(frame.name) === frame) send(msg) }
+}
+
+function sendOwnDrag(frame: PhoneFrame, e: DragEvent) {
+    ownDragSender(frame, e)()
 }
 
 function onFrameTouch(frame: PhoneFrame, e: TouchEvent) {
@@ -1465,8 +2045,8 @@ function clearFileRequests(frame?: string) {
 }
 
 // Files go in pieces, so one message stays small whatever the file size.
-// `drop` says where dropped files landed; picked files go to their input.
-async function sendPickedFiles(transfer: { frame: string }, reqId: unknown, chosen: File[], drop?: object) {
+// `where` says where dropped or pasted files landed; picked files go to their input.
+async function sendPickedFiles(transfer: { frame: string }, reqId: unknown, chosen: File[], where?: { drop?: object; paste?: object }) {
     const frameName = transfer.frame
     const base = { frame: frameName, reqId }
     if (!send({ op: 'file-pick-start', ...base, files: chosen.map((f) => ({ name: f.name, type: f.type, lastModified: f.lastModified, size: f.size })) })) return
@@ -1481,7 +2061,7 @@ async function sendPickedFiles(transfer: { frame: string }, reqId: unknown, chos
             if (!send({ op: 'file-pick-chunk', ...base, file: i, data: toBase64(bytes) })) return
         }
     }
-    send({ op: 'file-pick-end', ...base, drop })
+    send({ op: 'file-pick-end', ...base, ...where })
 }
 
 // A picker opens only from the user's own tap. Elsewhere the tap that made

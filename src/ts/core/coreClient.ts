@@ -12,8 +12,9 @@ import {
 } from '../storage/chatStorage'
 import { createChatEditBaseline, diffChatEdits, type ChatEditBaseline } from './chatEdits'
 import { applyPendingRemoteDbEvents, downloadFile, enqueueRemoteDbEvent, flushSaves, forageStorage, isSessionDeactivated } from '../globalApi.svelte'
-import { notifyError, waitAlert } from '../alert'
+import { notifyError, notifyInfo, waitAlert } from '../alert'
 import { alertStore, CharEmotion, chatDeselected, claimLoadingOverlay, loadedStore, ReloadGUIPointer, selectedCharID } from '../stores.svelte'
+import { updateColorScheme, updateTextThemeAndCSS } from '../gui/colorscheme'
 import { isCoreRuntime } from './coreFlag'
 import { isNodeServer } from '../platform'
 import { applyStreamEvent } from './streamText'
@@ -122,7 +123,7 @@ const SSE_REPLY_WITHIN_MS = 3_000
 const TEMP_STREAM_PREFIX = '__core_stream__'
 // The next delta and a chat loaded after the last delta both need this snapshot.
 const streamTexts = new Map<string, {
-    chaId: string, chatId: string, text: string, separateContinuation: boolean, complete: boolean
+    chaId: string, chatId: string, text: string, separateContinuation: boolean, continuesInput: boolean, complete: boolean
     saved?: boolean
 }>()
 
@@ -389,10 +390,10 @@ function isTabSessionDeactivated(): boolean {
     return sessionDeactivated || (typeof isSessionDeactivated === 'function' && isSessionDeactivated())
 }
 
-function resolveActiveLiveTtsCharacter(chaId: string, chatId: string, ttsMode: string) {
+function resolveActiveLiveTtsCharacter(chaId: string, chatId: string, ttsMode: string, asked: boolean) {
     if (isCoreRuntime() || !started || isTabSessionDeactivated()) return null
     const db = getDatabase()
-    if (!db?.ttsAutoSpeech) return null
+    if (!db?.ttsAutoSpeech && !asked) return null
     if (chatDeselected && get(chatDeselected)) return null
     const charIdx = get(selectedCharID)
     if (typeof charIdx !== 'number' || charIdx < 0) return null
@@ -412,13 +413,15 @@ async function handleLiveTtsEvent(event: any): Promise<void> {
     const eventTtsMode = typeof event?.ttsMode === 'string' ? event.ttsMode.trim() : ''
     if (!id || !chaId || !chatId || !eventTtsMode) return
 
-    const char = resolveActiveLiveTtsCharacter(chaId, chatId, eventTtsMode)
+    // "/speak" of a script is heard with automatic reading off, too.
+    const asked = event.asked === true
+    const char = resolveActiveLiveTtsCharacter(chaId, chatId, eventTtsMode, asked)
     if (!char) return
     // Downloads, decoding and local synthesis can outlive the receiving tab
     // session. Recheck at playback time, even after returning to the same room.
     const stream = sseAbort
     const canPlay = () => !!stream && stream === sseAbort && !stream.signal.aborted &&
-        !!resolveActiveLiveTtsCharacter(chaId, chatId, eventTtsMode)
+        !!resolveActiveLiveTtsCharacter(chaId, chatId, eventTtsMode, asked)
 
     if (playedTtsEventIds.has(id)) return
     playedTtsEventIds.add(id)
@@ -514,7 +517,31 @@ function rememberJobs() {
     }
 }
 
+// The server's reasons for a request that ended with its Chromium.
+const INTERRUPTED_ERRORS = new Set(['Core restarted', 'Core disconnected', 'Server restarted'])
+let shownOutage: string | null = null
+
+function showOutage(state: unknown) {
+    const texts: Record<string, string> = {
+        exited: language.coreOutageExited,
+        unresponsive: language.coreOutageUnresponsive,
+        failing: language.coreOutageFailing,
+        recovered: language.coreOutageRecovered,
+        resuming: language.coreReplyResuming,
+    }
+    if (typeof state !== 'string' || !texts[state]) return
+    // A reconnect repeats the current state.
+    if (state !== 'resuming') {
+        if (shownOutage === state) return
+        shownOutage = state === 'recovered' ? null : state
+        void pollCoreStatus()
+    }
+    if (state === 'recovered' || state === 'resuming') notifyInfo(texts[state])
+    else notifyError(texts[state])
+}
+
 function reportJobFailure(jobId: string, error: string) {
+    if (INTERRUPTED_ERRORS.has(error)) error = language.coreReplyInterrupted
     if (document.visibilityState === 'hidden') {
         // A background tab may still receive SSE but its toast expires unseen.
         deferredErrors.set(jobId, error)
@@ -552,6 +579,8 @@ export function isCoreWorkingOn(chatId: string): boolean {
     return get(coreJobs).has(chatId) || pendingSendChatIds.has(chatId)
 }
 
+const isStreamPreview = (m: any) => typeof m?.chatId === 'string' && m.chatId.startsWith(TEMP_STREAM_PREFIX)
+
 function resetEditBaseline(chaId: string, chatId: string): void {
     const found = findLoadedChat(chaId, chatId)
     if (!found || !isCoreWorkingOn(chatId)) {
@@ -560,7 +589,7 @@ function resetEditBaseline(chaId: string, chatId: string): void {
     }
     editBaselines.set(chatId, {
         chaId,
-        base: createChatEditBaseline(found.chat, (m) => typeof m?.chatId === 'string' && m.chatId.startsWith(TEMP_STREAM_PREFIX)),
+        base: createChatEditBaseline(found.chat, isStreamPreview),
     })
 }
 
@@ -612,7 +641,7 @@ function flushChatEdits(chatId: string, keepalive = false): Promise<void> {
         if (!entry) return
         const found = findLoadedChat(entry.chaId, chatId)
         if (!found || found.chat !== entry.base.chat) return
-        const { ops, next } = diffChatEdits(entry.base, found.chat, { removedByApp: removedByPreview, streamedText: streamedTexts })
+        const { ops, next } = diffChatEdits(entry.base, found.chat, { removedByApp: removedByPreview, streamedText: streamedTexts, skip: isStreamPreview })
         if (!ops.length) {
             entry.base = next
             return
@@ -839,7 +868,7 @@ function retireStream(chatId: string, revision: string): void {
 function applyStreamText(jobId: string): void {
     const stream = streamTexts.get(jobId)
     if (!stream || stream.saved) return
-    const { chaId, chatId, text, separateContinuation, complete } = stream
+    const { chaId, chatId, text, separateContinuation, continuesInput, complete } = stream
     const activeJob = get(coreJobs).get(chatId)
     if (!activeJob || activeJob.jobId !== jobId || activeJob.chaId !== chaId) return
 
@@ -859,6 +888,20 @@ function applyStreamText(jobId: string): void {
             }
         }
         if (target) {
+            streamedTexts.add(target)
+            target.data = text
+            found.chat.isStreaming = true
+            found.chat.streamComplete = complete
+            found.char.reloadKeys += 1
+            return
+        }
+    }
+
+    if (continuesInput) {
+        // The reply is written after the text just sent, in the same message.
+        // Until that message arrives here, the preview row shows both.
+        const target = msgs[msgs.length - 1]
+        if (target && !isStreamPreview(target) && (streamedTexts.has(target) || (target.role === 'user' && text.startsWith(target.data)))) {
             streamedTexts.add(target)
             target.data = text
             found.chat.isStreaming = true
@@ -1196,13 +1239,23 @@ function handleSseEvent(event: any): void {
             void connectEventStream()
             return
         }
-        streamTexts.set(jobId, { chaId, chatId, text, separateContinuation: event.separateContinuation === true, complete: event.complete === true })
+        streamTexts.set(jobId, { chaId, chatId, text, separateContinuation: event.separateContinuation === true,
+            continuesInput: event.continuesInput === true, complete: event.complete === true })
         applyStreamText(jobId)
         return
     }
 
     if (event.type === 'db-patch' || event.type === 'asset-manifest') {
+        const themeBefore = event.type === 'db-patch' && event.origin === 'core' ? themeText() : null
         enqueueRemoteDbEvent(event)
+        if (themeBefore !== null) {
+            // A plugin in the core may have changed the colors.
+            void applyPendingRemoteDbEvents().then(() => {
+                if (themeText() === themeBefore) return
+                updateColorScheme()
+                updateTextThemeAndCSS()
+            }).catch(() => {})
+        }
         if (event.type === 'db-patch' && event.origin === 'core' && Date.now() <= redrawOnDbPatchUntil) {
             redrawOnDbPatchUntil = 0
             void applyPendingRemoteDbEvents().then(redrawChats)
@@ -1244,6 +1297,11 @@ function handleSseEvent(event: any): void {
         if (typeof key === 'string' && typeof pluginName === 'string' && typeof permission === 'string') {
             void handleCorePermissionRequest(key, pluginName, permission)
         }
+        return
+    }
+
+    if (event.type === 'core-outage') {
+        showOutage(event.state)
         return
     }
 
@@ -1588,6 +1646,15 @@ async function showCoreAlert(alertId: string, alert: Record<string, unknown>, wa
     seenCoreAlerts.add(alertId)
     // One dialog at a time, as on this device.
     await waitAlert()
+    if (typeof alert.type === 'string' && alert.type.startsWith('native-')) {
+        // A browser closes the dialogs of a page in the background by itself.
+        while (document.visibilityState === 'hidden') {
+            await new Promise((resolve) => document.addEventListener('visibilitychange', resolve, { once: true }))
+        }
+        if (resolvedCoreAlerts.has(alertId)) return
+        await answerCoreAlert(alertId, showNativeDialog(alert))
+        return
+    }
     if (resolvedCoreAlerts.has(alertId)) return
     const value = { ...alert } as any
     shownCoreAlert = { alertId, value }
@@ -1597,12 +1664,28 @@ async function showCoreAlert(alertId: string, alert: Record<string, unknown>, wa
     if (shownCoreAlert?.alertId === alertId) shownCoreAlert = null
     if (resolvedCoreAlerts.has(alertId)) return
     const answer = get(alertStore).msg
+    await answerCoreAlert(alertId, typeof answer === 'string' ? answer : '')
+}
+
+// confirm(), prompt() and alert() of a plugin window, as the browser shows them.
+function showNativeDialog(alert: Record<string, unknown>): string {
+    const msg = String(alert.msg ?? '')
+    if (alert.type === 'native-prompt') {
+        const text = window.prompt(msg, String(alert.defaultPrompt ?? ''))
+        return JSON.stringify({ accept: text !== null, text: text ?? '' })
+    }
+    if (alert.type === 'native-confirm') return JSON.stringify({ accept: window.confirm(msg) })
+    window.alert(msg)
+    return JSON.stringify({ accept: true })
+}
+
+async function answerCoreAlert(alertId: string, answer: string): Promise<void> {
     try {
         await fetch('/api/core/alert-answer', {
             method: 'POST',
             headers: await buildAuthHeaders({ 'Content-Type': 'application/json' }),
             credentials: 'same-origin',
-            body: JSON.stringify({ alertId, answer: typeof answer === 'string' ? answer : '' }),
+            body: JSON.stringify({ alertId, answer }),
         })
     } catch (err) {
         console.warn('[coreClient] failed to answer core dialog:', err)
@@ -1616,6 +1699,11 @@ function resolveCoreAlert(alertId: string) {
         shownCoreAlert = null
         alertStore.set({ type: 'none', msg: '' })
     }
+}
+
+function themeText(): string {
+    const db = getDatabase()
+    return JSON.stringify([db.colorSchemeName, db.colorScheme, db.textTheme, db.customTextTheme, db.font, db.customFont, db.customCSS])
 }
 
 type ChatPreview = { kind: 'body'; prompt: unknown } | { kind: 'messages'; messages: OpenAIChat[] }
@@ -1721,6 +1809,7 @@ export async function send(
     trigger?: CoreTriggerRequest,
     draft?: SubmittedDraft,
     waitForTrigger = false,
+    continueInput = false,
 ): Promise<{ jobId: string }> {
     if (syncingChatIds.has(chatId) || retryChats.has(chatId)) await syncChatFromServer(chaId, chatId)
     if (retryChats.has(chatId)) throw new Error(language.coreChatSyncFailed)
@@ -1745,6 +1834,7 @@ export async function send(
             body: JSON.stringify({
                 chaId, chatId, text, mode, waitForInput: mode === 'send' && !!text,
                 submissionId: draft?.submissionId, trigger, ...(waitForTrigger ? { waitForTrigger } : {}),
+                ...(continueInput ? { continueInput } : {}),
             }),
         })
     } catch (err) {
@@ -1789,6 +1879,25 @@ export async function send(
     rememberJobs()
     noteChatHydrated(chaId, chatId)
     return { jobId }
+}
+
+// Settles when the job is over, however it ended.
+export function waitForJobEnd(chatId: string, jobId: string): Promise<void> {
+    return new Promise((resolve) => {
+        let unsubscribe: (() => void) | undefined
+        let done = false
+        unsubscribe = coreJobs.subscribe((jobs) => {
+            if (done || jobs.get(chatId)?.jobId === jobId) return
+            done = true
+            queueMicrotask(() => unsubscribe?.())
+            // What the job wrote is loaded before the next message goes out.
+            const settle = async () => {
+                while (syncingChatIds.has(chatId)) await new Promise((r) => setTimeout(r, 50))
+                resolve()
+            }
+            void settle()
+        })
+    })
 }
 
 export async function sendBatch(req: CoreBatchRequest): Promise<{ jobId: string; batch: CoreBatchInfo }> {

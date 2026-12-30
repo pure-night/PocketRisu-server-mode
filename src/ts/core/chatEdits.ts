@@ -1,4 +1,5 @@
 import { applyOperation, compare, type Operation } from 'fast-json-patch'
+import { v4 } from 'uuid'
 
 // Edits made on a device while the core works on the same chat.
 //
@@ -11,6 +12,8 @@ export type ChatEditOp =
     | { kind: 'message'; id?: string; index: number; role?: string; data?: string; patch: Operation[] }
     | { kind: 'delete'; id?: string; index: number; role?: string; data?: string }
     | { kind: 'chat'; patch: Operation[] }
+    // Added at the end of the chat, the only place this app adds messages.
+    | { kind: 'insert'; message: Record<string, unknown> }
 
 // Chat fields that are never sent: messages go per message, and list
 // metadata (name, folder, modules) is saved with the database as usual.
@@ -56,6 +59,8 @@ export interface ChatEditDiffOptions {
     removedByApp?: { has(msg: object): boolean }
     // Messages whose text the stream writes (continue), as in the original.
     streamedText?: { has(msg: object): boolean }
+    // Rows the device shows on its own (the reply preview).
+    skip?: (msg: any) => boolean
 }
 
 /** The user's changes since the baseline, and the baseline once they are sent. */
@@ -84,6 +89,15 @@ export function diffChatEdits(base: ChatEditBaseline, chat: any, opts: ChatEditD
         const patch = compare(before, JSON.parse(json)).filter(op =>
             op.path !== '/chatId' && !(streamed && op.path === '/data'))
         if (patch.length) ops.push({ kind: 'message', ...where, patch })
+    }
+    const known = new Set(base.messages.map(entry => entry.ref))
+    for (const msg of current) {
+        if (!msg || typeof msg !== 'object' || known.has(msg) || opts.skip?.(msg)) continue
+        // Both sides need the same ID, or sending it again would add it twice.
+        msg.chatId ||= v4()
+        const json = JSON.stringify(msg)
+        messages.push({ ref: msg, json })
+        ops.push({ kind: 'insert', message: JSON.parse(json) })
     }
     const fields = chatFields(chat)
     if (fields !== base.fields) {
@@ -136,6 +150,17 @@ export function applyChatEdits(chat: any, ops: ChatEditOp[], extraLists: any[][]
             if (!Array.isArray(op.patch)) continue
             if (op.patch.some(p => p?.path?.startsWith?.('/scriptstate/'))) chat.scriptstate ??= {}
             applied += applyEach(chat, op.patch, path => !SKIPPED_CHAT_FIELDS.has(path.split('/')[1] ?? ''))
+            continue
+        }
+        if (op.kind === 'insert') {
+            const id = op.message?.chatId
+            if (typeof id !== 'string' || !id || typeof op.message.data !== 'string' ||
+                (op.message.role !== 'user' && op.message.role !== 'char')) continue
+            for (const list of [messageList(chat), ...extraLists]) {
+                if (!Array.isArray(list) || list.some(m => m?.chatId === id)) continue
+                list.push(structuredClone(op.message))
+                applied++
+            }
             continue
         }
         if (op.kind !== 'message' && op.kind !== 'delete') continue

@@ -13,6 +13,9 @@ services:
       - 6001:6001
     volumes:
       - risuai-save:/app/save
+    extra_hosts:
+      # Lets "localhost" addresses reach programs on this computer (Linux needs it).
+      - host.docker.internal:host-gateway
 
 volumes:
   risuai-save:

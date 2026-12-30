@@ -113,6 +113,45 @@ export class DomMirror {
         return this.idOf.get(node)
     }
 
+    // On a side that only applies: also send what the user changes in here.
+    watch(root: Node) {
+        this.observer.observe(root, { childList: true, attributes: true, characterData: true, subtree: true })
+    }
+
+    // A caret position the other side can find: [text id, offset], or
+    // [element id, id of the child after it].
+    pointOf(node: Node, offset: number): [string, number | string | null] | null {
+        const id = this.idOf.get(node)
+        if (!id) return null
+        if (node.nodeType === Node.TEXT_NODE) return [id, offset]
+        for (let n: Node | null = node.childNodes[offset] ?? null; n; n = n.nextSibling) {
+            const next = this.idOf.get(n)
+            if (next) return [id, next]
+        }
+        return [id, null]
+    }
+
+    pointAt(point: unknown): { node: Node; offset: number } | null {
+        if (!Array.isArray(point)) return null
+        const node = this.nodeOf.get(point[0])
+        if (!node) return null
+        if (node.nodeType === Node.TEXT_NODE) {
+            return { node, offset: Math.min(Number(point[1]) || 0, (node as Text).data.length) }
+        }
+        const next = typeof point[1] === 'string' ? this.nodeOf.get(point[1]) : undefined
+        const at = next ? Array.prototype.indexOf.call(node.childNodes, next) : -1
+        return { node, offset: at < 0 ? node.childNodes.length : at }
+    }
+
+    // Nodes the remote made count as this side's own from now on.
+    adoptRemote() {
+        for (const [id, node] of Array.from(this.nodeOf)) {
+            if (this.isLocal(id) || this.FIXED_IDS.includes(id)) continue
+            this.nodeOf.delete(id)
+            this.idOf.delete(node)
+        }
+    }
+
     private isLocal(id: string) {
         return id.startsWith(this.opts.prefix)
     }
@@ -445,7 +484,7 @@ export class DomMirror {
                 if (!n.isConnected) this.forget(n)
             }
         }
-        if (batch.snap) {
+        if (batch.snap && this.started) {
             // The remote has none of our nodes yet: send them.
             for (const id of ['head', 'body']) {
                 const n = this.nodeOf.get(id)

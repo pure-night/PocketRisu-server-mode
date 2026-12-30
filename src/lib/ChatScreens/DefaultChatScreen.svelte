@@ -592,7 +592,7 @@
             const draft = rawText ? stageChatDraft(chaId, chatId, { m: rawText, t: translation }, v4()) : undefined
             coreSendInFlight = true
             try {
-                await coreSend(chaId, chatId, rawText, mode, undefined, draft)
+                await coreSend(chaId, chatId, rawText, mode, undefined, draft, false, continueResponse && !isContinue)
                 if (!isContinue && draftChaId === chaId && draftChatId === chatId && messageInput === rawText && messageInputTranslate === translation) {
                     messageInput = ''
                     messageInputTranslate = ''

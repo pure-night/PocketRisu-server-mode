@@ -1,6 +1,7 @@
 import { v4 } from "uuid"
 import { fetchNative, openURL } from "../../globalApi.svelte"
 import { alertInput, alertTOS } from "../../alert";
+import { isCoreRuntime } from "../../core/coreFlag";
 
 export type MCPPrompt = {
     name: string;              // Unique identifier for the prompt
@@ -757,7 +758,9 @@ export class MCPClient{
         authUrl.searchParams.set("code_challenge", code_challenge)
         authUrl.searchParams.set("code_challenge_method", "S256")
 
-        openURL(authUrl.toString())
+        // The login page opens on the user's device.
+        if(isCoreRuntime()) await (await import('../../core/pluginUiCore')).callPage('open-url', authUrl.toString())
+        else openURL(authUrl.toString())
         const code = await alertInput("Input Authorization Code")
 
         const authHelperResponse = await fetchNative("https://account.sionyw.com/oauthhelper/api", {

@@ -887,6 +887,10 @@ test('P3 live auto TTS plays device and external audio once, respects disabled s
     await new Promise(r => setTimeout(r, 15))
     expect(mocks.playAudioTts).toHaveBeenCalledOnce()
     expect(mayPlay()).toBe(false)
+    // ... except speech a script asked for ("/speak").
+    sse.push({ type: 'tts', id: 'tts-asked', asked: true, kind: 'audio', chaId: 'char', chatId: 'chat', ttsMode: 'openai',
+        audioUrl: '/api/core/tts/clip-1', mimeType: 'audio/mpeg' })
+    await vi.waitFor(() => expect(mocks.playAudioTts).toHaveBeenCalledTimes(2))
     mocks.db.ttsAutoSpeech = true
     expect(mayPlay()).toBe(true)
     sse.close()

@@ -7,6 +7,7 @@ import { v4 } from "uuid";
 import type { MCPClientLike } from "./internalmcp";
 import { sleep } from "src/ts/util";
 import { registeredCustomPluginMCPs } from "./pluginmcp";
+import { pluginMcpInCore } from "src/ts/core/coreCalls";
 import { makeEncodedStorageKey, readPersistentJson, writePersistentJson } from "src/ts/storage/persistentKv";
 
 export type MCPToolWithURL = MCPTool & {
@@ -69,7 +70,7 @@ export async function initializeMCPs(additionalMCPs?:string[]) {
             }
 
             if(mcp.startsWith('plugin:')){
-                const customMCP = registeredCustomPluginMCPs.get(mcp);
+                const customMCP = registeredCustomPluginMCPs.get(mcp) ?? await pluginMcpInCore(mcp);
                 if(customMCP){
                     MCPs[mcp] = customMCP;
                     await MCPs[mcp].checkHandshake();
