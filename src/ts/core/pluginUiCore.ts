@@ -91,7 +91,8 @@ export function setServerChatScreen(screen: HTMLElement | null) {
 
 export function getPluginShadowDocument(): Document {
     if (!shadowDoc) {
-        shadowDoc = document.implementation.createHTMLDocument('')
+        // Plugins read the page title to tell which app they run in (same as index.html).
+        shadowDoc = document.implementation.createHTMLDocument('PocketRisu')
         mirror = new DomMirror({
             doc: shadowDoc,
             prefix: 's',
